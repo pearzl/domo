@@ -150,21 +150,19 @@ pub(super) async fn build_prompt_data(
             JOB_ROLE_VERIFIER => {
                 let branch = task.and_then(|task| task.branch.clone());
                 if let Some(branch) = branch {
-                    git::diff_between(
-                        &paths::project_repo(&workspace),
-                        &project.base_branch,
-                        &branch,
-                    )
-                    .await
-                    .unwrap_or_default()
+                    let from = verifier_base_branch(state, project, task).await;
+                    git::diff_summary_between(&paths::project_repo(&workspace), &from, &branch, 20)
+                        .await
+                        .unwrap_or_default()
                 } else {
                     String::new()
                 }
             }
-            JOB_ROLE_SUMMARY | JOB_ROLE_ACCEPTANCE => git::diff_between(
+            JOB_ROLE_SUMMARY | JOB_ROLE_ACCEPTANCE => git::diff_summary_between(
                 &paths::project_repo(&workspace),
                 &project.base_branch,
                 &project.branch,
+                20,
             )
             .await
             .unwrap_or_default(),
@@ -232,6 +230,29 @@ pub(super) async fn build_prompt_data(
         project_assumptions,
         confirm_mode: project.confirm_mode.clone(),
     })
+}
+
+/// Verifier diffs must start from the branch the task was cut from, not the
+/// project base. Otherwise the prompt carries every earlier project commit.
+async fn verifier_base_branch(
+    state: &AppState,
+    project: &ProjectRow,
+    task: Option<&TaskRow>,
+) -> String {
+    if let Some(parent_id) = task.and_then(|task| task.parent_id.as_deref()) {
+        let parent_branch: Option<String> =
+            sqlx::query_scalar("SELECT branch FROM tasks WHERE id = ? AND project_id = ?")
+                .bind(parent_id)
+                .bind(&project.id)
+                .fetch_one(&state.db)
+                .await
+                .ok()
+                .flatten();
+        if let Some(branch) = parent_branch {
+            return branch;
+        }
+    }
+    project.branch.clone()
 }
 
 pub(super) fn build_context(

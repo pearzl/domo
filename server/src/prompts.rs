@@ -95,6 +95,9 @@ const MAX_PLANNER_DIGEST_CHARS: usize = 800;
 const MAX_TASK_STATE_CHARS: usize = 8_000;
 const MAX_TASK_SUMMARY_CHARS: usize = 240;
 const MAX_PROJECT_SUMMARY_CHARS: usize = 1_200;
+const MAX_ACCEPTANCE_RESULT_CHARS: usize = 12_000;
+const MAX_FEEDBACK_CHARS: usize = 4_000;
+const MAX_REVIEW_MESSAGE_CHARS: usize = 500;
 
 fn clip(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
@@ -103,6 +106,21 @@ fn clip(text: &str, limit: usize) -> String {
         clipped.push('…');
     }
     clipped
+}
+
+fn task_result_lines(tasks: &[SummaryTaskInfo], empty: &str, budget: usize) -> String {
+    let items: Vec<String> = tasks
+        .iter()
+        .map(|task| {
+            let summary = if task.summary.trim().is_empty() {
+                empty.to_string()
+            } else {
+                clip(task.summary.trim(), MAX_TASK_SUMMARY_CHARS)
+            };
+            format!("{} {}：{}", task.key, task.title, summary)
+        })
+        .collect();
+    joined(&items, budget)
 }
 
 fn joined(items: &[String], limit: usize) -> String {
@@ -157,7 +175,7 @@ pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> 
     if let Some(inputs) = inputs {
         prompt.push_str(&format!(
             "\n## 交付契约\n{}\n",
-            contract_context(inputs.contract)
+            contract_context(data, inputs.contract)
         ));
         prompt.push_str(&shared_context(data, inputs.shared));
         prompt.push_str(&artifact_context(data, inputs.artifacts));
@@ -170,32 +188,98 @@ pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> 
 }
 
 /// The contract is a versioned snapshot, but only its stable project-level parts
-/// belong in the prompt. Task text and status come from the task records, so the
-/// historical task list and replan impact must not compete with them.
-fn contract_context(contract: &serde_json::Value) -> String {
+/// belong in the prompt. Task text and status come from the frozen task entry for
+/// execution roles, and the historical task list and replan impact never compete
+/// with the current task records.
+fn contract_context(data: &PromptData, contract: &serde_json::Value) -> String {
     let proposal = contract.get("proposal");
-    let acceptance = proposal
-        .and_then(|value| value.get("acceptance"))
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
-    let assumptions = proposal
-        .and_then(|value| value.get("assumptions"))
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!([]));
     let mut snapshot = serde_json::json!({
         "id": contract.get("id"),
         "goal": contract.get("goal"),
-        "acceptance": acceptance,
-        "assumptions": assumptions,
     });
+    match data.role.as_str() {
+        JOB_ROLE_EXECUTOR | JOB_ROLE_VERIFIER => {
+            snapshot["acceptance"] = proposal
+                .and_then(|value| value.get("acceptance"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            snapshot["assumptions"] = proposal
+                .and_then(|value| value.get("assumptions"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            snapshot["note"] = serde_json::json!(
+                "任务描述与验收以任务章节为准；属于本契约的任务使用契约冻结版，派生任务使用任务记录。其他任务与重规划影响不注入。"
+            );
+        }
+        JOB_ROLE_ACCEPTANCE => {
+            snapshot["note"] = serde_json::json!(
+                "项目验收条目、关键假设和已完成任务见本项目验收章节，不在契约中重复。"
+            );
+        }
+        JOB_ROLE_SUMMARY => {
+            snapshot["note"] =
+                serde_json::json!("项目验收结论和已完成任务见本报告章节，不在契约中重复。");
+        }
+        _ => {
+            snapshot["acceptance"] = proposal
+                .and_then(|value| value.get("acceptance"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            snapshot["assumptions"] = proposal
+                .and_then(|value| value.get("assumptions"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+        }
+    }
     if proposal.is_none_or(|value| value.is_null()) {
         snapshot["note"] = serde_json::json!(
             "当前契约未包含方案正文；按项目目标与任务记录核实，不推断既有验收结论。"
         );
     }
-    format!(
-        "当前版本契约，仅含项目目标、项目级验收和关键假设；任务描述、任务验收与依赖以任务记录为准，历史任务清单和重规划影响不再重复注入：\n{snapshot}"
-    )
+    format!("当前版本契约，只含本轮需要稳定复用的项目级字段：\n{snapshot}")
+}
+
+/// Task records carry execution state, while the confirmed contract carries the
+/// description and acceptance the task will be judged against. Prefer the frozen
+/// contract entry for execution and verification roles.
+pub fn apply_contract_task(data: &mut PromptData, contract: &serde_json::Value) {
+    if !matches!(data.role.as_str(), JOB_ROLE_EXECUTOR | JOB_ROLE_VERIFIER) {
+        return;
+    }
+    let Some(task) = data.task.as_mut() else {
+        return;
+    };
+    let Some(frozen) = contract
+        .get("proposal")
+        .and_then(|value| value.get("tasks"))
+        .and_then(|value| value.as_array())
+        .and_then(|tasks| {
+            tasks.iter().find(|item| {
+                item.get("key").and_then(|key| key.as_str()) == Some(task.key.as_str())
+            })
+        })
+    else {
+        return;
+    };
+    if let Some(title) = frozen.get("title").and_then(|value| value.as_str()) {
+        if !title.trim().is_empty() {
+            task.title = title.to_string();
+        }
+    }
+    if let Some(description) = frozen.get("description").and_then(|value| value.as_str()) {
+        if !description.trim().is_empty() {
+            task.description = description.to_string();
+        }
+    }
+    if let Some(acceptance) = frozen.get("acceptance").and_then(|value| value.as_array()) {
+        let items: Vec<String> = acceptance
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect();
+        if !items.is_empty() {
+            task.acceptance = items;
+        }
+    }
 }
 
 /// Resource indexes locate important results; role, task scope and explicit user
@@ -582,7 +666,7 @@ pub fn merge_prompt(
     result_path: &str,
     initial: &str,
 ) -> String {
-    format!("# 本次作业\n合入冲突处理者：完成用户已授权的项目合入，不创建任务或改变交付范围。\n\n## 输入\n- 项目：{project_name}\n- 项目原提交：{original}\n- 目标分支：{target_branch} @ {base}\n- 隔离工作目录：{cwd}\n- DOMO 尝试 rebase 的结果：{initial}\n\n## 运行权限与工作要求\n- 检查隔离目录当前 rebase 状态；已完成时核对结果，未完成时逐步解决冲突，保留项目与目标的有效修改及线性历史。\n- 只修改隔离目录的冲突文件；允许对明确解决的文件执行 git add，并使用 git -c core.editor=true rebase --continue 继续。不得修改其他工作区、切换分支、推送或重置历史。\n- 运行与冲突涉及行为相关的安全检查，说明实际结果和未验证项；无法继续时保留现场并报告具体阻塞。\n- DOMO 核对引用后直接继续合入，本流程不另行派发验收或确认；不要把此流程描述成已完成独立验收。\n{}{}\n## 结果文件\n用文件工具向 {result_path} 写入一个完整 JSON 对象并确认可读取，stdout 不作为结果协议。二选一：\n{{\"kind\":\"done\",\"summary\":\"解决的冲突、检查结果与风险\"}}\n{{\"kind\":\"failed\",\"reason\":\"具体阻塞与解除条件\"}}\n", long_command_rules(), output_boundary_rules())
+    format!("# 本次作业\n合入冲突处理者：完成用户已授权的项目合入，不创建任务或改变交付范围。\n\n## 输入\n- 项目：{project_name}\n- 项目原提交：{original}\n- 目标分支：{target_branch} @ {base}\n- 隔离工作目录：{cwd}\n- DOMO 尝试 rebase 的结果：{}\n\n## 运行权限与工作要求\n- 检查隔离目录当前 rebase 状态；已完成时核对结果，未完成时逐步解决冲突，保留项目与目标的有效修改及线性历史。\n- 只修改隔离目录的冲突文件；允许对明确解决的文件执行 git add，并使用 git -c core.editor=true rebase --continue 继续。不得修改其他工作区、切换分支、推送或重置历史。\n- 运行与冲突涉及行为相关的安全检查，说明实际结果和未验证项；无法继续时保留现场并报告具体阻塞。\n- DOMO 核对引用后直接继续合入，本流程不另行派发验收或确认；不要把此流程描述成已完成独立验收。\n{}{}\n## 结果文件\n用文件工具向 {result_path} 写入一个完整 JSON 对象并确认可读取，stdout 不作为结果协议。二选一：\n{{\"kind\":\"done\",\"summary\":\"解决的冲突、检查结果与风险\"}}\n{{\"kind\":\"failed\",\"reason\":\"具体阻塞与解除条件\"}}\n", clip(initial, MAX_FEEDBACK_CHARS), long_command_rules(), output_boundary_rules())
 }
 
 /// Conversation messages are display records, not a prompt format. A planner
@@ -805,34 +889,27 @@ fn executor_prompt(data: &PromptData) -> String {
     } else {
         data.dependencies
             .iter()
-            .map(|dep| {
-                format!(
-                    "- {} {}：{}",
-                    dep.key,
-                    dep.title,
-                    if dep.summary.is_empty() {
-                        "已完成"
-                    } else {
-                        &dep.summary
-                    }
-                )
-            })
+            .map(|dep| format!("- {} {}（成果已在当前分支，按需查看）", dep.key, dep.title))
             .collect::<Vec<_>>()
             .join("\n")
     };
     let issues = if data.verifier_issues.is_empty() {
         "（暂无待处理验收问题）".to_string()
     } else {
-        data.verifier_issues
-            .iter()
-            .map(|issue| format!("- {issue}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        clip(
+            &data
+                .verifier_issues
+                .iter()
+                .map(|issue| format!("- {issue}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MAX_FEEDBACK_CHARS,
+        )
     };
     let guidance = if task.guidance.trim().is_empty() {
         "（暂无执行指导）".to_string()
     } else {
-        task.guidance.trim().to_string()
+        clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
     };
     let derivation = match &data.derived_from {
         Some(parent) => format!(
@@ -887,12 +964,12 @@ fn executor_prompt(data: &PromptData) -> String {
         "- 合并冲突状态下，编辑冲突文件消除标记并保留有效修改；DOMO 负责暂存、提交和合并，再次派发验收。\n"
     };
     format!(
-        "第 {} 次执行。\n\
+        "## 执行轮次\n第 {} 次执行。\n\
          {}\
          \n## 任务\n{} - {}\n\n{}\n\
          \n## 当前执行指导\n{}\n\
          \n## 验收标准\n{}\n\
-         \n## 前置任务结果\n{}\n\
+         \n## 前置任务（成果已在当前分支）\n{}\n\
           \n## 当前待处理反馈（必须逐条处理）\n{}\n\
          {}\
          \n## 执行要求\n\
@@ -949,16 +1026,20 @@ fn verifier_prompt(data: &PromptData) -> String {
     let issues = if data.verifier_issues.is_empty() {
         "（暂无待复核问题）".to_string()
     } else {
-        data.verifier_issues
-            .iter()
-            .map(|issue| format!("- {issue}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        clip(
+            &data
+                .verifier_issues
+                .iter()
+                .map(|issue| format!("- {issue}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MAX_FEEDBACK_CHARS,
+        )
     };
     let guidance = if task.guidance.trim().is_empty() {
         "（暂无执行指导）".to_string()
     } else {
-        task.guidance.trim().to_string()
+        clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
     };
     let (opening, workspace_note) = if plain_workspace(data) {
         (
@@ -972,7 +1053,7 @@ fn verifier_prompt(data: &PromptData) -> String {
         )
     };
     format!(
-        "{opening}\n\
+        "## 验收位置\n{opening}\n\
          \n## 任务\n{} - {}\n\n{}\n\
          \n## 当前执行指导\n{}\n\
          \n## 验收标准\n{}\n\
@@ -1002,16 +1083,42 @@ fn verifier_prompt(data: &PromptData) -> String {
 }
 
 fn dialogue_history(data: &PromptData) -> String {
-    let mut history = String::new();
-    for message in &data.messages {
-        if message.role != "user" {
-            continue;
+    let blocks: Vec<String> = data
+        .messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(|message| {
+            format!(
+                "\n[用户]\n{}\n",
+                clip(message.content.trim(), MAX_MESSAGE_CHARS)
+            )
+        })
+        .collect();
+    if blocks.is_empty() {
+        return "\n（暂无对话）\n".into();
+    }
+    let block_count = blocks.len();
+    let total: usize = blocks.iter().map(|block| block.chars().count()).sum();
+    let mut kept = Vec::new();
+    if total > MAX_HISTORY_CHARS {
+        let mut used = 0;
+        for block in blocks.iter().rev() {
+            let size = block.chars().count();
+            if used + size > MAX_HISTORY_CHARS {
+                break;
+            }
+            used += size;
+            kept.push(block.clone());
         }
-        history.push_str(&format!("\n[用户]\n{}\n", message.content));
+        kept.reverse();
+    } else {
+        kept = blocks;
     }
-    if history.is_empty() {
-        history.push_str("\n（暂无对话）\n");
+    let mut history = String::new();
+    if kept.len() < block_count {
+        history.push_str("（较早对话已省略，仅保留最近记录。）\n");
     }
+    history.extend(kept);
     history
 }
 
@@ -1029,47 +1136,36 @@ fn acceptance_criteria(data: &PromptData) -> String {
 }
 
 fn acceptance_prompt(data: &PromptData) -> String {
-    let tasks = data
-        .completed_tasks
-        .iter()
-        .map(|task| {
-            format!(
-                "- {} {}：{}",
-                task.key,
-                task.title,
-                if task.summary.is_empty() {
-                    "已完成"
-                } else {
-                    &task.summary
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tasks = task_result_lines(&data.completed_tasks, "已完成", MAX_TASK_STATE_CHARS / 2);
     let canceled = if data.canceled_tasks.is_empty() {
         "（没有被取消的任务）".to_string()
     } else {
-        data.canceled_tasks
-            .iter()
-            .map(|task| format!("- {} {}：{}", task.key, task.title, task.summary))
-            .collect::<Vec<_>>()
-            .join("\n")
+        task_result_lines(&data.canceled_tasks, "已取消", MAX_TASK_STATE_CHARS / 4)
     };
     let summary = data
         .project_summary
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|value| format!("\n## 项目方案摘要\n{value}\n"))
+        .map(|value| {
+            format!(
+                "\n## 项目方案摘要\n{}\n",
+                clip(value, MAX_PROJECT_SUMMARY_CHARS)
+            )
+        })
         .unwrap_or_default();
     let assumptions = if data.project_assumptions.is_empty() {
         "（方案未记录关键假设）".to_string()
     } else {
-        data.project_assumptions
-            .iter()
-            .map(|item| format!("- {item}"))
-            .collect::<Vec<_>>()
-            .join("\n")
+        clip(
+            &data
+                .project_assumptions
+                .iter()
+                .map(|item| format!("- {item}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MAX_FEEDBACK_CHARS,
+        )
     };
     let replan = data
         .replan_reason
@@ -1092,13 +1188,13 @@ fn acceptance_prompt(data: &PromptData) -> String {
         )
     };
     format!(
-        "{completion_note}\n\
+        "## 验收范围\n{completion_note}\n\
          {}\
          \n## 项目验收条目\n{}\
          \n## 关键假设与范围\n{}\
          \n## 已完成任务\n{}\
-         \n## 已取消任务\n{}\
-         \n## {workspace_label}\n{}\
+         \n## 未完成或已取消任务（不计为完成交付）\n{}\
+\n## {workspace_label}\n{}\
          \n## 项目对话\n{}\
          {}\
          \n## 验收要求\n\
@@ -1127,32 +1223,15 @@ fn acceptance_prompt(data: &PromptData) -> String {
 }
 
 fn summary_prompt(data: &PromptData) -> String {
-    let tasks = data
-        .summary_tasks
-        .iter()
-        .map(|task| {
-            format!(
-                "- {} {}：{}",
-                task.key,
-                task.title,
-                if task.summary.is_empty() {
-                    "（未提供结果摘要）"
-                } else {
-                    &task.summary
-                }
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let tasks = task_result_lines(
+        &data.summary_tasks,
+        "（未提供结果摘要）",
+        MAX_TASK_STATE_CHARS / 2,
+    );
     let canceled = if data.canceled_tasks.is_empty() {
         String::new()
     } else {
-        let items = data
-            .canceled_tasks
-            .iter()
-            .map(|task| format!("- {} {}：{}", task.key, task.title, task.summary))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let items = task_result_lines(&data.canceled_tasks, "已取消", MAX_TASK_STATE_CHARS / 4);
         format!("\n## 未保留或已取消任务（不计为完成交付）\n{items}\n")
     };
     let reviews: Vec<&MessageRow> = data
@@ -1163,12 +1242,21 @@ fn summary_prompt(data: &PromptData) -> String {
     let feedback = if reviews.is_empty() {
         String::new()
     } else {
-        let items = reviews
-            .iter()
-            .enumerate()
-            .map(|(index, message)| format!("{}. {}", index + 1, message.content))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let items = clip(
+            &reviews
+                .iter()
+                .enumerate()
+                .map(|(index, message)| {
+                    format!(
+                        "{}. {}",
+                        index + 1,
+                        clip(message.content.trim(), MAX_REVIEW_MESSAGE_CHARS)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MAX_FEEDBACK_CHARS,
+        );
         format!(
             "\n## 人工对报告的评议记录（共 {} 条，必须逐条回应）\n{items}\n",
             reviews.len()
@@ -1180,7 +1268,13 @@ fn summary_prompt(data: &PromptData) -> String {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|result| {
-            format!("\n## 项目验收结论\n```json\n{result}\n```\n")
+            let clipped = clip(result, MAX_ACCEPTANCE_RESULT_CHARS);
+            let note = if result.chars().count() > MAX_ACCEPTANCE_RESULT_CHARS {
+                "（验收记录已截断，完整内容见作业目录 context.json。）"
+            } else {
+                ""
+            };
+            format!("\n## 项目验收结论\n```json\n{clipped}\n```\n{note}")
         })
         .unwrap_or_else(|| "\n## 项目验收结论\n（未提供验收记录，只能报告可核查的事实，不能宣称整体验收已通过。）\n".into());
     let decision = if data
@@ -1201,7 +1295,7 @@ fn summary_prompt(data: &PromptData) -> String {
         )
     };
     format!(
-        "{completion_note}\n\
+        "## 报告范围\n{completion_note}\n\
          \n## 已完成任务结果\n{}\n\
          {canceled}\
          \n## {workspace_label}\n{}\n\
@@ -2365,6 +2459,123 @@ mod tests {
         assert!(!prompt.contains("方案摘要不应进入契约"));
         assert!(!prompt.contains("replan_impact"));
         assert!(!prompt.contains("canceled_task_keys"));
+    }
+
+    #[test]
+    fn contract_task_overrides_task_record_for_execution_roles() {
+        let mut data = sample_data(JOB_ROLE_EXECUTOR);
+        let contract = serde_json::json!({
+            "id": 9,
+            "goal": "当前目标",
+            "proposal": {
+                "acceptance": ["项目验收"],
+                "assumptions": ["关键假设"],
+                "tasks": [{
+                    "key": "T1",
+                    "title": "契约标题",
+                    "description": "契约描述",
+                    "acceptance": ["契约验收"],
+                    "deps": []
+                }]
+            }
+        });
+        apply_contract_task(&mut data, &contract);
+        let task = data.task.as_ref().unwrap();
+        assert_eq!(task.title, "契约标题");
+        assert_eq!(task.description, "契约描述");
+        assert_eq!(task.acceptance, vec!["契约验收"]);
+        assert_eq!(task.guidance, GUIDANCE, "指导属于任务记录，不能被契约覆盖");
+        let prompt = render_with_inputs(
+            &data,
+            Some(&JobInputs {
+                contract: &contract,
+                artifact_version: &serde_json::json!("commit"),
+                shared: &serde_json::json!({}),
+                artifacts: &serde_json::json!({}),
+                review: None,
+            }),
+        );
+        assert!(prompt.contains("契约标题"));
+        assert!(prompt.contains("契约验收"));
+        assert!(!prompt.contains(ACCEPTANCE), "旧验收标准不应残留");
+    }
+
+    #[test]
+    fn acceptance_and_summary_contracts_do_not_repeat_project_criteria() {
+        let mut data = sample_data(JOB_ROLE_ACCEPTANCE);
+        data.acceptance_criteria = vec!["项目验收条目".into()];
+        let contract = serde_json::json!({
+            "id": 9,
+            "goal": "当前目标",
+            "proposal": {
+                "acceptance": ["契约里不应重复的验收"],
+                "assumptions": ["契约里不应重复的假设"]
+            }
+        });
+        let prompt = render_with_inputs(
+            &data,
+            Some(&JobInputs {
+                contract: &contract,
+                artifact_version: &serde_json::json!("commit"),
+                shared: &serde_json::json!({}),
+                artifacts: &serde_json::json!({}),
+                review: None,
+            }),
+        );
+        assert!(prompt.contains("项目验收条目"));
+        assert!(!prompt.contains("契约里不应重复的验收"));
+        assert!(!prompt.contains("契约里不应重复的假设"));
+    }
+
+    #[test]
+    fn role_bodies_start_with_named_sections() {
+        for (role, heading) in [
+            (JOB_ROLE_EXECUTOR, "## 执行轮次"),
+            (JOB_ROLE_VERIFIER, "## 验收位置"),
+            (JOB_ROLE_ACCEPTANCE, "## 验收范围"),
+            (JOB_ROLE_SUMMARY, "## 报告范围"),
+        ] {
+            let prompt = render_role(role);
+            assert!(prompt.contains(heading), "{role} 缺少 {heading}");
+        }
+    }
+
+    #[test]
+    fn executor_dependency_handoff_does_not_copy_result_summary() {
+        let mut data = sample_data(JOB_ROLE_EXECUTOR);
+        data.dependencies[0].summary = "不应出现的完整前置结果".into();
+        let prompt = render(&data);
+        assert!(prompt.contains("成果已在当前分支"));
+        assert!(!prompt.contains("不应出现的完整前置结果"));
+    }
+
+    #[test]
+    fn acceptance_and_summary_payloads_are_bounded() {
+        let long_summary = "任务结果".repeat(500);
+        let mut acceptance = sample_data(JOB_ROLE_ACCEPTANCE);
+        acceptance.completed_tasks = (1..=20)
+            .map(|index| SummaryTaskInfo {
+                key: format!("T{index}"),
+                title: format!("任务{index}"),
+                summary: long_summary.clone(),
+            })
+            .collect();
+        let prompt = render(&acceptance);
+        assert!(prompt.contains("其余"), "超长任务摘要应有省略说明");
+        assert!(
+            prompt.chars().count() < 20_000,
+            "项目验收提示词超出预算: {}",
+            prompt.chars().count()
+        );
+
+        let mut summary = sample_data(JOB_ROLE_SUMMARY);
+        summary.acceptance_result = Some("验收证据".repeat(5000));
+        let prompt = render(&summary);
+        assert!(
+            prompt.chars().count() < 25_000,
+            "总结提示词超出预算: {}",
+            prompt.chars().count()
+        );
     }
 
     #[test]

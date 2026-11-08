@@ -271,8 +271,94 @@ pub async fn commit_all(dir: &Path, message: &str) -> GitResult<bool> {
     Ok(true)
 }
 
-pub async fn diff_between(dir: &Path, from: &str, to: &str) -> GitResult<String> {
-    run_git(dir, &["diff", "--stat", &format!("{from}..{to}")]).await
+/// Verifier and reporting prompts need the scale of a change, not a file-by-file
+/// stat of the whole branch. Keep totals and the largest changes, and point to
+/// the workspace for the complete diff.
+pub async fn diff_summary_between(
+    dir: &Path,
+    from: &str,
+    to: &str,
+    limit: usize,
+) -> GitResult<String> {
+    let raw = run_git(dir, &["diff", "--numstat", &format!("{from}..{to}")]).await?;
+    Ok(summarize_numstat(&raw, limit))
+}
+
+fn summarize_numstat(raw: &str, limit: usize) -> String {
+    const MAX_CHARS: usize = 4_000;
+    struct Entry {
+        path: String,
+        added: u64,
+        deleted: u64,
+        binary: bool,
+    }
+    let mut entries = Vec::new();
+    let mut total_added = 0u64;
+    let mut total_deleted = 0u64;
+    let mut binary_count = 0usize;
+    for line in raw.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(added), Some(deleted), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if path.trim().is_empty() {
+            continue;
+        }
+        let binary = added == "-" || deleted == "-";
+        let added = added.parse::<u64>().unwrap_or(0);
+        let deleted = deleted.parse::<u64>().unwrap_or(0);
+        total_added += added;
+        total_deleted += deleted;
+        if binary {
+            binary_count += 1;
+        }
+        entries.push(Entry {
+            path: path.to_string(),
+            added,
+            deleted,
+            binary,
+        });
+    }
+    if entries.is_empty() {
+        return "（与基线无差异）".to_string();
+    }
+    let total = entries.len();
+    entries.sort_by(|a, b| {
+        (b.added + b.deleted)
+            .cmp(&(a.added + a.deleted))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let binary_note = if binary_count > 0 {
+        format!("（其中 {binary_count} 个二进制）")
+    } else {
+        String::new()
+    };
+    let mut summary = format!(
+        "{total} 个文件变更{binary_note}，+{total_added}/-{total_deleted}；以下按改动量列出前 {} 个：",
+        limit.min(total)
+    );
+    for entry in entries.iter().take(limit) {
+        summary.push_str(&format!(
+            "\n- {} (+{}/-{}{})",
+            entry.path,
+            entry.added,
+            entry.deleted,
+            if entry.binary { "，二进制" } else { "" }
+        ));
+    }
+    if total > limit {
+        summary.push_str(&format!(
+            "\n（其余 {} 个文件未列出；完整差异请在验收工作区运行 git diff --stat）",
+            total - limit
+        ));
+    }
+    let mut chars = summary.chars();
+    let mut clipped: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        clipped.push('…');
+    }
+    clipped
 }
 
 pub async fn reset_hard(dir: &Path) -> GitResult<()> {
@@ -551,6 +637,19 @@ pub async fn abort_rebase(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numstat_summary_keeps_totals_and_largest_files() {
+        let raw = "10\t5\tsrc/a.rs\n2\t1\tsrc/b.rs\n-\t-\tassets/logo.png\n";
+        let summary = summarize_numstat(raw, 2);
+        assert!(summary.contains("3 个文件变更（其中 1 个二进制），+12/-6"));
+        assert!(summary.contains("src/a.rs (+10/-5"));
+        assert!(summary.contains("src/b.rs (+2/-1"));
+        assert!(summary.contains("其余 1 个文件未列出"));
+        let with_binary = summarize_numstat(raw, 3);
+        assert!(with_binary.contains("assets/logo.png"));
+        assert!(with_binary.contains("二进制"));
+    }
 
     #[test]
     fn parse_worktrees_reads_branches_and_detached_entries() {

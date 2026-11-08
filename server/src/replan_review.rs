@@ -549,6 +549,10 @@ async fn apply_family_plan_locked(
     Ok(())
 }
 
+fn take_chars(value: &str, limit: usize) -> String {
+    value.chars().take(limit).collect()
+}
+
 pub async fn context(state: &AppState, job: &JobRow) -> Result<Value> {
     let request = sqlx::query_as::<_, ReviewRequest>(
         "SELECT * FROM replan_requests WHERE review_job_id = ? AND state = 'running'",
@@ -556,29 +560,53 @@ pub async fn context(state: &AppState, job: &JobRow) -> Result<Value> {
     .bind(&job.id)
     .fetch_one(&state.db)
     .await?;
-    let tasks =
-        sqlx::query_as::<_, TaskRow>("SELECT * FROM tasks WHERE project_id = ? AND COALESCE(status, '') != 'canceled' ORDER BY seq")
-            .bind(&job.project_id)
-            .fetch_all(&state.db)
-            .await?;
+    let tasks = if let Some(parent_id) = request.reviewer_task_id.as_deref() {
+        sqlx::query_as::<_, TaskRow>(
+            "SELECT * FROM tasks WHERE project_id = ? AND COALESCE(status, '') != 'canceled' \
+             AND (id = ? OR parent_id = ? OR id = ?) ORDER BY seq",
+        )
+        .bind(&job.project_id)
+        .bind(parent_id)
+        .bind(parent_id)
+        .bind(&request.task_id)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as::<_, TaskRow>(
+            "SELECT * FROM tasks WHERE project_id = ? AND COALESCE(status, '') != 'canceled' ORDER BY seq",
+        )
+        .bind(&job.project_id)
+        .fetch_all(&state.db)
+        .await?
+    };
     let source = sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = ?")
         .bind(&request.source_job_id)
         .fetch_one(&state.db)
         .await?;
     let tasks = tasks.iter().map(|task| json!({"id": task.id, "key": task.key,
-        "title": task.title, "description": task.description, "acceptance": parse_string_list(&task.acceptance),
+        "title": task.title, "description": take_chars(&task.description, 1_000),
+        "acceptance": parse_string_list(&task.acceptance).into_iter().map(|item| take_chars(&item, 500)).collect::<Vec<_>>(),
         "deps": parse_string_list(&task.deps), "parent_id": task.parent_id,
         "stage": task.stage, "status": task.status, "worktree": task.worktree, "branch": task.branch,
         "rejections": task.rejections, "issues": parse_string_list(&task.verifier_issues),
-        "summary": task.result_summary.as_deref().unwrap_or_default().chars().take(2000).collect::<String>(),
+        "summary": task.result_summary.as_deref().map(|value| take_chars(value, 500)).unwrap_or_default(),
     })).collect::<Vec<_>>();
     let history: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT id, role, result, error FROM jobs WHERE task_id = ? AND status != 'running' ORDER BY rowid DESC LIMIT 6")
+        "SELECT id, role, result, error FROM jobs WHERE task_id = ? AND status != 'running' ORDER BY rowid DESC LIMIT 3")
         .bind(&request.task_id).fetch_all(&state.db).await?;
     Ok(
         json!({"request": request, "reviewer": if request.reviewer_task_id.is_some() { "parent" } else { "planner" },
-        "tasks": tasks, "source_job": {"id": source.id, "result": source.result, "error": source.error},
-        "recent_jobs": history.into_iter().map(|(id, role, result, error)| json!({"id": id, "role": role, "result": result, "error": error})).collect::<Vec<_>>()}),
+        "tasks": tasks,
+        "source_job": {
+            "id": source.id,
+            "result": source.result.as_deref().map(|value| take_chars(value, 4_000)),
+            "error": source.error.as_deref().map(|value| take_chars(value, 2_000)),
+        },
+        "recent_jobs": history.into_iter().map(|(id, role, result, error)| json!({
+            "id": id, "role": role,
+            "result": result.as_deref().map(|value| take_chars(value, 2_000)),
+            "error": error.as_deref().map(|value| take_chars(value, 1_000)),
+        })).collect::<Vec<_>>()}),
     )
 }
 

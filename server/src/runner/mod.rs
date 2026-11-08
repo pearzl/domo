@@ -271,7 +271,8 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         fs::write(job_dir.join("config.snapshot"), config).await?;
     }
 
-    let prompt_data = build_prompt_data(state, &project, task.as_ref(), &job, &cwd).await?;
+    let mut prompt_data = build_prompt_data(state, &project, task.as_ref(), &job, &cwd).await?;
+    prompts::apply_contract_task(&mut prompt_data, &contract);
     let artifact_version = if collect {
         let original: serde_json::Value =
             serde_json::from_slice(&fs::read(job_dir.join("context.json")).await?)?;
