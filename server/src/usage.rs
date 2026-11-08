@@ -864,10 +864,12 @@ pub async fn agent_usage(
         .map(|value| value.with_timezone(&Utc));
     let local = at.with_timezone(&Local);
     let (start, end) = window_bounds(&config, local, reset_at);
+    // 列必须与 UsageJobRow 一致：缺列时 sqlx 会在解码阶段直接报错。
     let rows = sqlx::query_as::<_, UsageJobRow>(
-        "SELECT project_id, agent_id, role, input_tokens, output_tokens, \
-         cache_read_tokens, cache_write_tokens, reasoning_tokens, cost, duration_ms, \
-         usage_known, started_at, finished_at, created_at FROM accounting_jobs WHERE agent_id = ?",
+        "SELECT project_id, agent_id, model, task_id, task_key, role, input_tokens, \
+         output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, cost, \
+         duration_ms, usage_known, started_at, finished_at, created_at \
+         FROM accounting_jobs WHERE agent_id = ?",
     )
     .bind(agent_id)
     .fetch_all(pool)

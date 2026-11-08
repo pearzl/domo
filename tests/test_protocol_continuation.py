@@ -67,6 +67,13 @@ if model in ("invalid", "invalid-never"):
     artifact = pathlib.Path.cwd() / "domo_mock" / "T1.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("T1", encoding="utf-8")
+    import subprocess
+    subprocess.run(["git", "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "commit", "-q", "-m", "deliver T1"],
+        check=True,
+    )
     (job_dir / "result.json").write_text('{"kind":"done","summary":"协议纠错后完成","commit_files":["domo_mock/T1.txt"]}', encoding="utf-8")
     sys.exit(0)
 if not marker.exists():
@@ -85,10 +92,17 @@ if role == "executor":
     artifact = pathlib.Path(os.getcwd()) / "domo_mock" / "T1.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("T1", encoding="utf-8")
+    import subprocess
+    subprocess.run(["git", "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "commit", "-q", "-m", "deliver T1"],
+        check=True,
+    )
     result = {"kind": "done", "summary": "继续后完成", "commit_files": ["domo_mock/T1.txt"]}
 elif role == "verifier":
     context = json.loads((job_dir / "context.json").read_text(encoding="utf-8"))
-    result = {"pass": True, "reason": "产物齐全", "issues": [], "evidence": {
+    result = {"result": "pass", "reason": "产物齐全", "issues": [], "evidence": {
         "contract_id": context["contract"]["id"], "artifact_version": context["artifact_version"],
         "artifacts": ["domo_mock/T1.txt"], "risks": [], "human_checks": [],
         "criteria": [{"criterion": item, "passed": True, "checks": [{"method": "检查产物文件", "result": "存在"}]}
@@ -109,20 +123,7 @@ elif role == "analysis":
         "skip_confirmation": True,
     }
 elif role == "project_acceptance":
-    result = {
-        "kind": "project_acceptance",
-        "summary": "项目验收通过",
-        "next_action": "report", "report": "# 报告：完成",
-        "criteria": [{
-            "id": "A1",
-            "source": "proposal_acceptance",
-            "criterion": "产物存在",
-            "verdict": "met",
-            "evidence": ["file: domo_mock/T1.txt"],
-            "gap": "",
-        }],
-        "replan_reason": "",
-    }
+    result = {"result": "deliver", "issues": [], "report": "# 报告：完成"}
 elif role == "summary":
     result = {"kind": "report", "report": "# 报告\\n\\n完成。"}
 else:
@@ -192,6 +193,12 @@ def run_case(temp, repo, env, agents, label, predicate=None):
             and all(task["stage"] == "completed" for task in item["tasks"])
         )
         detail = wait_project(project["id"], check, f"{label} 结束")
+        # 任务阻塞与作业结算是两次写入，按最终结果断言前先等作业全部结算。
+        detail = wait_project(
+            project["id"],
+            lambda item: not any(job["status"] == "running" for job in item["jobs"]),
+            f"{label} 作业结算",
+        )
         return detail, read_log(env["FAKE_OPENCODE_LOG"])
 
 
@@ -315,7 +322,8 @@ def main():
                 assert len(calls) == 2 and calls[0]["session"] == calls[1]["session"], calls
             elif model == "invalid-never":
                 assert len(jobs) == 1 and jobs[0]["failure_kind"] == "protocol", jobs
-                assert len(calls) == 6 and len({entry["session"] for entry in calls}) == 1, calls
+                # 首轮非法结果 + 同一作业内 1 轮协议纠错，仍在原会话内。
+                assert len(calls) == 2 and len({entry["session"] for entry in calls}) == 1, calls
             else:
                 assert len(jobs) == 3 and all(job["failure_kind"] == "task" for job in jobs), jobs
                 assert all(job["failure_summary"]["kind"] == "task" for job in jobs), jobs

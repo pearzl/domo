@@ -66,9 +66,18 @@ def wait_for_report(call, project_id, timeout=120):
                 for job in detail["jobs"]
             )
         ):
-            call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+            call(
+                "POST",
+                f"/api/projects/{project_id}/analysis/confirm",
+                {"proposal": detail["proposal"]},
+            )
             return None
-        if detail["project"]["stage"] == "summarizing" and detail["project"]["report"]:
+        # 报告先落库、再过事件，两个用例都用报告就绪事件做断点，直接等到事件出现。
+        if (
+            detail["project"]["stage"] == "summarizing"
+            and detail["project"]["report"]
+            and any(event["kind"] == "report_ready" for event in detail["events"])
+        ):
             return detail
         return None
 
@@ -84,7 +93,12 @@ def test_acceptance_failure_replans_and_then_reports(temp, repo):
         )
         detail = wait_for_report(call, project_id)
         project = detail["project"]
-        assert project["replan_source"] == "acceptance", project
+        # 项目验收返回执行方案时，替代方案直接保存并在结算后应用。
+        assert project["replan_source"] == "acceptance_plan", project
+        prepared = [
+            event for event in detail["events"] if event["kind"] == "acceptance_plan_prepared"
+        ]
+        assert any("自动重规划 1/10" in event["message"] for event in prepared), prepared
 
         roles = [job["role"] for job in detail["jobs"]]
         assert roles.count("project_acceptance") >= 2, roles
@@ -93,7 +107,7 @@ def test_acceptance_failure_replans_and_then_reports(temp, repo):
         events = detail["events"]
         kinds = [event["kind"] for event in events]
         assert "project_acceptance_failed" in kinds, kinds
-        assert "acceptance_replan" in kinds, kinds
+        assert "acceptance_plan_prepared" in kinds, kinds
         assert "replan_requested" in kinds, kinds
         assert "project_accepted" in kinds, kinds
         assert "report_ready" in kinds, kinds
@@ -106,17 +120,18 @@ def test_acceptance_failure_replans_and_then_reports(temp, repo):
         ]
         assert replan_events, events
 
-        analysis_jobs = sorted(
-            (job for job in detail["jobs"] if job["role"] == "analysis"),
-            key=lambda job: job["created_at"],
-        )
-        replan_prompt = call("GET", f"/api/jobs/{analysis_jobs[-1]['id']}")["prompt"]
-        assert "项目验收" in replan_prompt, replan_prompt
-        assert "mock 项目验收发现未满足条目" in replan_prompt, replan_prompt
-        assert "T1" in replan_prompt, replan_prompt
+        # 验收返回执行方案时直接保存替代方案，不再额外调用规划者。
+        analysis_jobs = [job for job in detail["jobs"] if job["role"] == "analysis"]
+        assert len(analysis_jobs) == 1, [job["role"] for job in detail["jobs"]]
+        assert any(
+            "mock 项目验收发现缺口" in event["message"]
+            for event in replan_events
+        ), replan_events
 
         completed = {task["key"] for task in detail["tasks"] if task["stage"] == "completed"}
-        assert {"T1", "T2", "T3"} <= completed, detail["tasks"]
+        assert "T1" in completed, detail["tasks"]
+        # 替代方案的补充任务同样交付完成，项目才可能通过验收。
+        assert completed == {task["key"] for task in detail["tasks"]}, detail["tasks"]
 
 
 def test_human_required_items_do_not_replan(temp, repo):
@@ -137,7 +152,7 @@ def test_human_required_items_do_not_replan(temp, repo):
             job for job in detail["jobs"] if job["role"] == "project_acceptance"
         )
         job_detail = call("GET", f"/api/jobs/{acceptance_job['id']}")
-        assert "human_required" in (job_detail.get("result") or ""), job_detail
+        assert "需要人工确认" in (job_detail.get("result") or ""), job_detail
 
 
 def test_acceptance_loop_blocks_for_human(temp, repo):
@@ -159,7 +174,11 @@ def test_acceptance_loop_blocks_for_human(temp, repo):
                     for job in detail["jobs"]
                 )
             ):
-                call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+                call(
+                    "POST",
+                    f"/api/projects/{project_id}/analysis/confirm",
+                    {"proposal": detail["proposal"]},
+                )
                 return None
             if (
                 detail["project"]["stage"] == "summarizing"

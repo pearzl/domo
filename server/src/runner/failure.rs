@@ -33,7 +33,7 @@ pub(super) async fn apply_agent_failure(
             let next = transient_failures + 1;
             transient_failures = next;
             if next >= domain::transient_retry_limit() {
-                cooldown = Some((chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339());
+                cooldown = Some((chrono::Utc::now() + domain::transient_cooldown()).to_rfc3339());
                 switch = true;
             }
         }

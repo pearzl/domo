@@ -70,6 +70,9 @@ async fn recover(state: &AppState) -> Result<()> {
     crate::api::recover_merges(state)
         .await
         .map_err(|error| anyhow::anyhow!("合入恢复失败：{error:?}"))?;
+    crate::runner::reconcile_task_merges(state)
+        .await
+        .map_err(|error| anyhow::anyhow!("任务合入恢复失败：{error:?}"))?;
     let jobs = sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE status = 'running'")
         .fetch_all(&state.db)
         .await?;
@@ -354,6 +357,8 @@ async fn cleanup_orphans(state: &AppState) {
 async fn reconcile(state: &AppState) -> Result<Vec<String>> {
     crate::replan_review::reconcile_locked(state).await?;
     crate::queue::reconcile(&state.db).await?;
+    // 上一轮清理受阻（作业进程刚退出等）时在这一轮重试，不依赖再次重启。
+    crate::replan::recover_cleanup(state).await;
     let mut merge_spawns = Vec::new();
     let requests: Vec<(String, String)> = sqlx::query_as("SELECT project_id, agent_id FROM merge_requests WHERE state = 'waiting' ORDER BY requested_at")
         .fetch_all(&state.db).await?;
@@ -448,6 +453,23 @@ async fn reconcile(state: &AppState) -> Result<Vec<String>> {
                     && project.replan_source.as_deref() == Some("acceptance_plan")
                 {
                     if let Some(raw) = project.replan_proposal.as_deref() {
+                        // 自动确认直接应用；人工确认保留草稿等待用户确认，
+                        // 项目停在阻塞中并生成待办。
+                        if project.confirm_mode != CONFIRM_AUTO {
+                            if project.status.as_deref() != Some(STATUS_BLOCKED) {
+                                sqlx::query(
+                                    "UPDATE projects SET status = ?, blocked_reason = ?, updated_at = ? \
+                                     WHERE id = ? AND status NOT IN ('pausing', 'paused', 'archived')",
+                                )
+                                .bind(STATUS_BLOCKED)
+                                .bind("项目验收给出的替代方案待确认")
+                                .bind(now())
+                                .bind(&project.id)
+                                .execute(&state.db)
+                                .await?;
+                            }
+                            continue;
+                        }
                         let proposal: AnalysisProposal = serde_json::from_str(raw)?;
                         let goal = proposal
                             .goal
@@ -661,7 +683,12 @@ async fn reconcile(state: &AppState) -> Result<Vec<String>> {
                                     .map(|error| format!("；上次失败：{error}"))
                                     .unwrap_or_default()
                             );
-                            sqlx::query("UPDATE tasks SET status = 'blocked', last_error = ?, updated_at = ? WHERE id = ?")
+                            sqlx::query("UPDATE tasks SET status = 'blocked', last_failure_kind = ?, last_error = ?, waiting_reason = NULL, updated_at = ? WHERE id = ?")
+                                .bind(
+                                    reason
+                                        .contains("任务已被验收退回")
+                                        .then_some("limit"),
+                                )
                                 .bind(&reason).bind(now()).bind(&task.id).execute(&state.db).await?;
                             emit(
                                 &state.db,
@@ -713,7 +740,7 @@ async fn reconcile(state: &AppState) -> Result<Vec<String>> {
                             .await?;
                         note_waiting(state, &project, &reason, true).await?;
                         if !choice.recoverable {
-                            sqlx::query("UPDATE tasks SET status = 'blocked', last_failure_kind = 'configuration', last_error = ?, updated_at = ? WHERE id = ?")
+                            sqlx::query("UPDATE tasks SET status = 'blocked', last_failure_kind = 'configuration', last_error = ?, waiting_reason = NULL, updated_at = ? WHERE id = ?")
                                 .bind(&reason).bind(now()).bind(&task.id).execute(&state.db).await?;
                         }
                         continue;
@@ -847,12 +874,24 @@ async fn recompute_blocked(state: &AppState, project_id: &str) -> Result<()> {
     if runnable {
         return Ok(());
     }
+    // 阻塞原因优先指向需要人工处理的任务：阻塞中的任务（验收 gate、配置阻塞、
+    // 尝试上限等）取等待原因或失败信息，其余任务只等依赖；否则项目原因会被
+    // “T2：等待前置任务：T1”这类派生等待覆盖，人看不出该做什么。
     let reason = pending_tasks
         .iter()
+        .filter(|task| task.status.as_deref() == Some(STATUS_BLOCKED))
         .find_map(|task| {
             task.waiting_reason
                 .clone()
+                .or_else(|| task.last_error.clone())
                 .map(|reason| format!("{}：{reason}", task.key))
+        })
+        .or_else(|| {
+            pending_tasks.iter().find_map(|task| {
+                task.waiting_reason
+                    .clone()
+                    .map(|reason| format!("{}：{reason}", task.key))
+            })
         })
         .or_else(|| {
             pending_tasks
@@ -1358,6 +1397,8 @@ async fn spawn_replan_review(
         )
         .await?;
         if !choice.recoverable {
+            sqlx::query("UPDATE tasks SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'blocked' END, last_error = ?, updated_at = ? WHERE id = ?")
+                .bind(&reason).bind(now()).bind(&task.id).execute(&state.db).await?;
             sqlx::query("UPDATE replan_requests SET state = 'waiting', guidance = ?, updated_at = ? WHERE id = ? AND state = 'pending'")
                 .bind(&reason).bind(now()).bind(&request.id).execute(&state.db).await?;
             emit(

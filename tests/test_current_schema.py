@@ -14,11 +14,14 @@ def main():
             server.restart()
             assert server.call("GET", "/api/agents") == before
         with sqlite3.connect(root / "data" / "domo.db") as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
             columns = {row[1] for row in db.execute("PRAGMA table_info(tasks)")}
             assert not {"executor_agent_id", "verifier_agent_id"} & columns
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'task_agent_roles'").fetchall()
-            assert "execution_job_id" in {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            job_columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            assert "execution_job_id" in job_columns
+            # 进程标识只保存在作业目录的 pid 文件，数据库不重复存一份。
+            assert "pid" not in job_columns
             assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     print("current schema ok")
 

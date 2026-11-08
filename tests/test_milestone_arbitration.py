@@ -21,8 +21,6 @@
 import json
 import subprocess
 import time
-import urllib.error
-import urllib.request
 
 from harness import (
     Server,
@@ -30,6 +28,7 @@ from harness import (
     ensure_server_built,
     git,
     init_repo,
+    raw_call,
     temp_root,
     wait_for,
 )
@@ -103,7 +102,7 @@ def main():
                                 server.base,
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):
@@ -113,20 +112,12 @@ def main():
                 return api(server.base, method, path, data)
 
             def expect_error(method, path, data=None):
-                body = json.dumps(data).encode() if data is not None else None
-                request = urllib.request.Request(
-                    server.base + path,
-                    data=body,
-                    method=method,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        raise AssertionError(
-                            f"{method} {path} 应被拒绝，实际返回 {response.status}"
-                        )
-                except urllib.error.HTTPError as error:
-                    return error.code, error.read().decode()
+                status, body = raw_call(server.base, method, path, data)
+                if status < 400:
+                    raise AssertionError(
+                        f"{method} {path} 应被拒绝，实际返回 {status}"
+                    )
+                return status, body
 
             def wait_project(project_id, predicate, label, timeout=120):
                 def check():
@@ -234,7 +225,7 @@ def main():
                 event["kind"] == "milestone_acceptance_required" for event in detail["events"]
             ), detail["events"]
 
-            # 2. 人工拒绝：理由和指导进入下一轮执行 prompt，并计入验收失败次数。
+            # 2. 人工拒绝：理由和指导进入下一轮执行 prompt；里程碑人工拒绝不计入验收退回次数。
             jobs_before_reject = len(detail["jobs"])
             rejected = call(
                 "POST",
@@ -247,8 +238,11 @@ def main():
             t1 = task_by_key(rejected, "T1")
             assert t1["status"] == "queued", t1
             assert t1["human_gate"] is None, t1
-            assert t1["rejections"] == 1, t1
+            assert t1["rejections"] == 0, "里程碑人工拒绝不计入验收退回次数"
             assert "人工验收意见" in (t1["verifier_issues"] or [""])[-1], t1
+            assert any(
+                event["kind"] == "milestone_rejected" for event in rejected["events"]
+            ), rejected["events"]
 
             detail = wait_project(
                 milestone_id,
@@ -317,84 +311,68 @@ def main():
             call("POST", f"/api/projects/{milestone_id}/report", {"action": "accept"})
             assert call("GET", f"/api/projects/{milestone_id}")["project"]["stage"] == "completed"
 
-            # 2. 里程碑人工拒绝可要求重新规划：项目回到规划阶段，意见交给规划者。
-            replan_id = new_project("MilestoneReplan", "里程碑人工拒绝后要求重新规划")
+            # 2. 里程碑人工拒绝只能退回执行者：拒绝理由进入问题清单，是否重规划由执行者判断。
+            reject_id = new_project(
+                "MilestoneReject", "里程碑人工拒绝后由执行者判断是否重规划"
+            )
             detail = wait_project(
-                replan_id,
+                reject_id,
                 lambda item: item["project"]["stage"] == "executing"
                 and len(item["tasks"]) == 2,
-                "重规划场景规划完成",
+                "里程碑拒绝场景规划完成",
             )
-            replan_t1 = task_by_key(detail, "T1")
-            replan_branch = detail["project"]["branch"]
+            reject_t1 = task_by_key(detail, "T1")
             marked = call(
                 "POST",
-                f"/api/projects/{replan_id}/tasks/{replan_t1['id']}/milestone",
+                f"/api/projects/{reject_id}/tasks/{reject_t1['id']}/milestone",
                 {"milestone": True},
             )
             assert marked["milestone"] is True, marked
             detail = wait_project(
-                replan_id,
+                reject_id,
                 lambda item: task_by_key(item, "T1")["status"] == "blocked"
                 and task_by_key(item, "T1")["human_gate"] == "milestone",
-                "重规划场景等待人工验收",
+                "里程碑拒绝场景等待人工验收",
             )
-            goal_jobs_before = len(goal_jobs(detail))
-            replan_reason = "人工验收意见：原计划遗漏里程碑要求的交付物"
-            replan_guidance = "DOMO-REPLAN-GUIDANCE：重新拆分 T1，补齐交付物后再推进 T2"
+            reject_reason = "人工验收意见：原计划遗漏里程碑要求的交付物"
+            reject_guidance = "DOMO-MILESTONE-GUIDANCE：补齐交付物后再推进 T2"
+            try:
+                call(
+                    "POST",
+                    f"/api/projects/{reject_id}/tasks/{reject_t1['id']}/milestone/reject",
+                    {
+                        "reason": reject_reason,
+                        "guidance": reject_guidance,
+                        "action": "replan",
+                    },
+                )
+            except AssertionError as error:
+                assert "400" in str(error), error
+            else:
+                raise AssertionError("里程碑拒绝不应直接发起重规划")
             rejected = call(
                 "POST",
-                f"/api/projects/{replan_id}/tasks/{replan_t1['id']}/milestone/reject",
-                {
-                    "reason": replan_reason,
-                    "guidance": replan_guidance,
-                    "action": "replan",
-                },
+                f"/api/projects/{reject_id}/tasks/{reject_t1['id']}/milestone/reject",
+                {"reason": reject_reason, "guidance": reject_guidance},
             )
             project = rejected["project"]
-            assert project["replan_source"] == "human", project
-            assert replan_reason in (project["replan_reason"] or ""), project
-            assert replan_guidance in (project["replan_reason"] or ""), project
-            replan_t1 = task_by_key(rejected, "T1")
-            assert replan_t1["status"] != "canceled", replan_t1
-            assert replan_t1["human_gate"] is None, replan_t1
-            assert not branch_has(
-                f"{replan_branch}:domo_mock/T1.txt"
-            ), "重新规划不应合并未完成任务"
-            assert any(
-                event["kind"] == "replan_requested" and replan_guidance in event["message"]
-                for event in rejected["events"]
+            assert project["replan_active"] in (0, None), project
+            assert project["stage"] == "executing", project
+            assert not any(
+                event["kind"] == "replan_requested" for event in rejected["events"]
             ), rejected["events"]
             assert any(
-                event["kind"] == "milestone_rejected"
-                and "要求重新规划" in event["message"]
-                and replan_reason in event["message"]
+                event["kind"] == "milestone_rejected" and reject_reason in event["message"]
                 for event in rejected["events"]
             ), rejected["events"]
-
-            detail = wait_project(
-                replan_id,
-                lambda item: len(goal_jobs(item)) > goal_jobs_before,
-                "重新规划后生成规划者作业",
-            )
-            replan_goal_job = goal_jobs(detail)[-1]
-            prompt = wait_job_prompt(replan_goal_job["id"])["prompt"]
-            assert replan_reason in prompt, prompt
-            assert replan_guidance in prompt, prompt
-            assert "人工" in prompt, prompt
-
-            detail = wait_project(
-                replan_id,
-                lambda item: item["project"]["stage"] == "executing"
-                and any(
-                    event["kind"] == "replan_applied"
-                    for event in item["events"]
-                )
-                and len([task for task in item["tasks"] if task["status"] != "canceled"]) == 2,
-                "里程碑重规划自动应用",
-            )
-            assert task_by_key(detail, "T1")["status"] == "canceled", detail["tasks"]
-            assert all(task["key"] in ("T1", "T2") for task in detail["tasks"]), detail["tasks"]
+            rejected_t1 = task_by_key(rejected, "T1")
+            assert rejected_t1["stage"] == "executing", rejected_t1
+            assert rejected_t1["human_gate"] is None, rejected_t1
+            assert reject_reason in str(rejected_t1["verifier_issues"]), rejected_t1
+            assert reject_guidance in rejected_t1["guidance"], rejected_t1
+            assert all(
+                task["status"] != "canceled" for task in rejected["tasks"]
+            ), rejected["tasks"]
 
             # 4. switch_agent：默认 Agent 连续失败阻塞，人工指定停用的另一 Agent 执行。
             switch_id = new_project(

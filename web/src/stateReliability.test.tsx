@@ -160,6 +160,7 @@ function project(overrides: Partial<Project> = {}): Project {
     base_branch: "main",
     branch: "domo/p1",
     workspace: "/workspace",
+    workspace_type: "git",
     stage: "summarizing",
     status: "running",
     blocked_reason: null,
@@ -212,7 +213,7 @@ describe("归档只读", () => {
       />,
     );
     expect(markup).toContain("报告内容");
-    for (const label of ["通过并完成", "提交意见", "重新撰写", "要求重新规划", "增加新任务"]) {
+    for (const label of ["通过并完成", "提问", "重新撰写", "要求重新规划", "增加新任务"]) {
       expect(markup).not.toContain(label);
     }
   });

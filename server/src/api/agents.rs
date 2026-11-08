@@ -116,8 +116,11 @@ pub(super) async fn create_agent(
             task_entries = summary.task_entries,
             "新建 Agent 已同步到现有项目和任务 Agent 池"
         );
-        state.notify_scheduler();
     }
+    // 新成员可能正是此前“无可用 Agent”阻塞的项目或任务所需；解除配置阻塞后
+    // 调度器会重新尝试派发。
+    crate::delivery::wake_configuration(&state.db, None).await?;
+    state.notify_scheduler();
     let row = crate::db::load_agent(&state.db, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("Agent 不存在"))?;
@@ -150,6 +153,13 @@ pub(super) async fn update_agent(
         }
         None => existing.roles.clone(),
     };
+    let previous_roles = crate::models::parse_string_list(&existing.roles);
+    let current_roles = crate::models::parse_string_list(&roles);
+    let removed_roles: Vec<String> = previous_roles
+        .iter()
+        .filter(|role| !current_roles.iter().any(|item| item == *role))
+        .cloned()
+        .collect();
     let command = request.command;
     let command_json = match &command {
         Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "[]".into()),
@@ -195,11 +205,18 @@ pub(super) async fn update_agent(
             Some(serde_json::to_string(&config).map_err(|error| ApiError::internal(error.into()))?)
         }
     };
+    // 仅当用户把停用的 Agent 重新启用时清除失败状态；普通配置编辑保留冷却，
+    // 避免“改一次配置”绕过限流退避。
+    let reenabled = existing.enabled == 0 && enabled != 0;
     sqlx::query(
         "UPDATE agents SET name = ?, kind = ?, model = ?, roles = ?, \
          max_concurrency = ?, allow_priority_fallback = ?, enabled = ?, command_json = ?, \
          model_args_json = ?, availability_json = ?, usage_limit_json = ?, \
-         cooldown_until = NULL, last_error = NULL, updated_at = ? WHERE id = ?",
+         cooldown_until = CASE WHEN ? THEN NULL ELSE cooldown_until END, \
+         last_error = CASE WHEN ? THEN NULL ELSE last_error END, \
+         failure_kind = CASE WHEN ? THEN NULL ELSE failure_kind END, \
+         transient_failures = CASE WHEN ? THEN 0 ELSE transient_failures END, \
+         updated_at = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&kind)
@@ -212,11 +229,27 @@ pub(super) async fn update_agent(
     .bind(&model_args)
     .bind(&availability_json)
     .bind(&usage_limit_json)
+    .bind(reenabled)
+    .bind(reenabled)
+    .bind(reenabled)
+    .bind(reenabled)
     .bind(now())
     .bind(&id)
     .execute(&state.db)
     .await?;
     crate::db::ensure_default_team(&state.db).await?;
+    if !removed_roles.is_empty() {
+        crate::db::remove_agent_role_entries(&state.db, &id, &removed_roles).await?;
+    }
+    if request.add_to_existing_pools && !current_roles.is_empty() {
+        let summary = crate::db::add_agent_to_existing_pools(&state.db, &id).await?;
+        tracing::info!(
+            agent_id = %id,
+            project_entries = summary.project_entries,
+            task_entries = summary.task_entries,
+            "编辑 Agent 后已补入现有项目和任务 Agent 池"
+        );
+    }
     crate::delivery::wake_configuration(&state.db, None).await?;
     state.notify_scheduler();
     let row = crate::db::load_agent(&state.db, &id)
@@ -301,6 +334,7 @@ pub(super) async fn update_default_team_agent(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            crate::db::compact_default_team_priority(&state.db, &role).await?;
         }
     }
     if let Some(enabled) = request.enabled {

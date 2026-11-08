@@ -12,6 +12,7 @@
 """
 
 import sqlite3
+import time
 
 from harness import Server, call, ensure_server_built, git, init_repo, run, temp_root
 
@@ -127,28 +128,42 @@ def check_fresh_server(temp):
                     {"name": "回退开关任务", "repo_path": str(task_repo)},
                 )
                 task_project_id = task_project["project"]["id"]
-                executor_ids = {
-                    entry["agent_id"]
-                    for group in project_agents["roles"]
-                    for entry in group["entries"]
-                    if group["role"] == "executor"
+                # 任务只由规划者产生：停用未安装的真实 CLI，换成 mock 后自动确认方案。
+                for agent in server.call("GET", "/api/agents"):
+                    server.call("PATCH", f"/api/agents/{agent['id']}", {"enabled": False})
+                server.call(
+                    "POST",
+                    "/api/agents",
+                    {
+                        "name": "回退开关 mock",
+                        "kind": "mock",
+                        "roles": ["planner", "executor", "verifier"],
+                        "max_concurrency": 2,
+                    },
+                )
+                server.call(
+                    "POST",
+                    f"/api/projects/{task_project_id}/analysis/messages",
+                    {"message": "回退开关任务需要执行", "confirm_mode": "auto"},
+                )
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    detail = server.call("GET", f"/api/projects/{task_project_id}")
+                    if detail["tasks"]:
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise AssertionError(f"规划没有创建任务: {detail['project']}")
+                flags = {
+                    agent["id"]: agent_flag(agent)
+                    for agent in server.call("GET", "/api/agents")
                 }
-                for index, agent_id in enumerate(sorted(executor_ids)):
-                    task = server.call(
-                        "POST",
-                        f"/api/projects/{task_project_id}/tasks",
-                        {
-                            "key": f"PF{index}",
-                            "title": f"开关任务 {index}",
-                            "description": "验证任务池开关",
-                            "deps": [],
-                        },
-                    )
+                for task in detail["tasks"]:
                     task_agents = server.call(
                         "GET", f"/api/projects/{task_project_id}/tasks/{task['id']}/agents"
                     )
                     for entry in pool_entries(task_agents).values():
-                        assert agent_flag(entry) is expected[entry["agent_id"]], entry
+                        assert agent_flag(entry) is flags[entry["agent_id"]], entry
 
             # 删除 Agent 后对应条目缺失，其余条目仍可读取。
             server.call("DELETE", f"/api/agents/{created['id']}")
@@ -158,12 +173,17 @@ def check_fresh_server(temp):
                 server.call("GET", f"/api/projects/{project_id}/agents")
             )
             assert project_after, "项目池不应为空"
+            # 新建 Agent 默认同步进既有项目池，改用当前 Agent 列表核对开关值。
+            current = {
+                agent["id"]: agent_flag(agent)
+                for agent in server.call("GET", "/api/agents")
+            }
             for entry in project_after.values():
                 flag = agent_flag(entry)
                 if entry["agent_id"] == created["id"]:
                     assert entry["unavailable_reason"], entry
                 else:
-                    assert flag is expected[entry["agent_id"]], entry
+                    assert flag is current[entry["agent_id"]], entry
 
 
 def main():

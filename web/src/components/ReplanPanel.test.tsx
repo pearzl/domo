@@ -14,6 +14,7 @@ const project: Project = {
   base_branch: "main",
   branch: "domo/p1",
   workspace: "/workspace",
+  workspace_type: "git",
   stage: "summarizing",
   status: "blocked",
   blocked_reason: null,

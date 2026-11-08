@@ -3,7 +3,6 @@
 
 import sqlite3
 import time
-import urllib.request
 from pathlib import Path
 
 from harness import Server, ensure_server_built, init_repo, temp_root, wait_for

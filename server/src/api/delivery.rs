@@ -34,9 +34,11 @@ pub(super) async fn set_limits(
     .bind(&id)
     .execute(&mut *tx)
     .await?;
+    // 任务执行尝试上限以结构化标记记录，文案变化不会让解除路径失效。
     sqlx::query(
-        "UPDATE tasks SET status = 'queued', last_error = NULL, updated_at = ? \
-        WHERE project_id = ? AND status = 'blocked' AND last_error LIKE '任务自动执行尝试已达到%'",
+        "UPDATE tasks SET status = 'queued', last_error = NULL, last_failure_kind = NULL, \
+        waiting_reason = NULL, updated_at = ? \
+        WHERE project_id = ? AND status = 'blocked' AND last_failure_kind = 'limit'",
     )
     .bind(&timestamp)
     .bind(&id)
@@ -45,7 +47,8 @@ pub(super) async fn set_limits(
     // A task-only stop may have propagated into the project status.
     sqlx::query(
         "UPDATE projects SET status = 'running', blocked_reason = NULL, updated_at = ? \
-        WHERE id = ? AND status = 'blocked' AND blocked_reason LIKE '任务自动执行尝试已达到%'",
+        WHERE id = ? AND status = 'blocked' AND (blocked_reason LIKE '任务已被验收退回%' \
+        OR blocked_reason LIKE '%任务执行尝试上限%')",
     )
     .bind(&timestamp)
     .bind(&id)

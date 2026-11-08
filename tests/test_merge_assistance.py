@@ -27,7 +27,7 @@ def main():
         repo = root / "repo"
         init_repo(repo)
         (repo / "domo_mock").mkdir()
-        file = repo / "domo_mock/direct.txt"
+        file = repo / "domo_mock/T1.txt"
         file.write_text("original\n", encoding="utf-8")
         git(["add", "."], repo)
         git(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "input"], repo)
@@ -39,13 +39,15 @@ def main():
                 call("PATCH", f"/api/agents/{agent['id']}", {"enabled": False})
             call("POST", "/api/agents", {"name": "mock", "kind": "mock", "roles": ["planner", "executor", "verifier"]})
             selected = call("POST", "/api/agents", {"name": "manual resolver", "kind": "cli", "roles": ["executor"], "enabled": False, "command": [sys.executable, str(script)]})
-            p = call("POST", "/api/projects", {"name": "merge", "repo_path": str(repo), "goal": "[direct] 完成交付", "confirm_mode": "auto"})["project"]
+            p = call("POST", "/api/projects", {"name": "merge", "repo_path": str(repo), "goal": "[single] 完成交付", "confirm_mode": "auto"})["project"]
             base = f"/api/projects/{p['id']}"
             wait_for(lambda: call("GET", base)["project"]["report"], "直接完成", 20)
+            before_tasks = len(call("GET", base)["tasks"])
+            before_verifiers = len([j for j in call("GET", base)["jobs"] if j["role"] == "verifier"])
             artifacts = call("GET", base + "/artifacts")["items"]
-            artifact = next(item for item in artifacts if item["path"] == "domo_mock/direct.txt")
+            artifact = next(item for item in artifacts if item["path"] == "domo_mock/T1.txt")
             preview = call("GET", base + "/artifacts/" + artifact["id"])
-            assert preview["commit"] in preview["versions"] and "mock direct" in preview["text"], preview
+            assert preview["commit"] in preview["versions"] and "mock task T1" in preview["text"], preview
             assert call("GET", base + "/artifacts/" + artifact["id"] + "?commit=" + preview["commit"])["text"] == preview["text"]
             call("POST", base + "/report", {"action": "accept"})
             file.write_text("base retained\n", encoding="utf-8")
@@ -56,7 +58,7 @@ def main():
             try:
                 call("POST", base + "/merge", {})
             except AssertionError as error:
-                assert "direct.txt" in str(error)
+                assert "T1.txt" in str(error)
             else:
                 raise AssertionError("expected rebase conflict")
             for body in [{"agent_id": selected["id"], "risk_confirmed": False}]:
@@ -85,13 +87,13 @@ def main():
             call("POST", base + "/merge/assist", {"agent_id": selected["id"], "risk_confirmed": True})
             result = wait_for(lambda: (r if (r := call("GET", base + "/merge/assist"))["request"]["state"] == "succeeded" else None), "处理后直接合入", 30)
             detail = call("GET", base)
-            assert not detail["tasks"], detail["tasks"]
+            assert len(detail["tasks"]) == before_tasks, detail["tasks"]
             assert detail["project"]["stage"] == "completed" and detail["project"]["status"] is None
             merge_jobs = [j for j in detail["jobs"] if j["role"] == "merge_conflict"]
             assert len(merge_jobs) == 3 and merge_jobs[-1]["agent_id"] == selected["id"], merge_jobs
             assert merge_jobs[-1]["cost"] == 0.25 and merge_jobs[-1]["usage_known"], merge_jobs[-1]
             assert merge_jobs[-1]["input_tokens"] == 10 and merge_jobs[-1]["output_tokens"] == 10, merge_jobs[-1]
-            assert not any(j["role"] == "verifier" for j in detail["jobs"])
+            assert len([j for j in detail["jobs"] if j["role"] == "verifier"]) == before_verifiers
             assert git(["rev-parse", "main"], repo).strip() == detail["project"]["merged_commit"]
             assert git(["rev-list", "--merges", f"{old_base}..main"], repo).strip() == ""
             assert "project retained" in file.read_text(encoding="utf-8")

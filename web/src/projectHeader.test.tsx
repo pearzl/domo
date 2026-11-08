@@ -12,6 +12,7 @@ function executingBlockedProject(): Project {
     base_branch: "main",
     branch: "domo/p1",
     workspace: "/home/pearzl/.domo/workspace/p1",
+    workspace_type: "git",
     stage: "executing",
     status: "blocked",
     blocked_reason: "验收连续失败，需要人工确认。",

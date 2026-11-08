@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { EventTimeline } from "../components/EventTimeline";
 import { eventSummary, isKeyEventKind } from "./events";
-import type { AuditEvent } from "../types";
+import type { AuditEvent, Task } from "../types";
 
 describe("事件摘要与分层", () => {
   it("关键事件排除机械状态同步，但保留人工决策、失败和完成", () => {
@@ -27,5 +27,32 @@ describe("事件摘要与分层", () => {
     expect(markup).toContain("查看完整");
     expect(markup).not.toContain("RAW_MARKER");
     expect(markup).toContain("重试记录 35");
+  });
+});
+
+describe("事件按对象过滤与跳转", () => {
+  it("提供对象过滤，并可从事件跳到任务或作业", () => {
+    const events = [
+      { id: 1, kind: "task_completed", message: "任务 T1 完成", message_length: 7,
+        message_truncated: false, created_at: "2026-01-10T10:00:00Z",
+        project_id: "p1", task_id: "t1", job_id: null },
+      { id: 2, kind: "project_blocked", message: "项目阻塞", message_length: 4,
+        message_truncated: false, created_at: "2026-01-10T10:01:00Z",
+        project_id: "p1", task_id: null, job_id: null },
+    ] as AuditEvent[];
+    const tasks = [{ id: "t1", key: "T1", title: "任务一" }] as Task[];
+    const markup = renderToStaticMarkup(
+      <EventTimeline
+        events={events}
+        tasks={tasks}
+        defaultFilter="all"
+        onOpenTask={() => {}}
+        onOpenJob={() => {}}
+      />,
+    );
+    expect(markup).toContain('aria-label="按对象过滤"');
+    expect(markup).toContain("仅项目级");
+    expect(markup).toContain("T1 任务一");
+    expect(markup).toContain("任务 T1 完成");
   });
 });

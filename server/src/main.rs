@@ -3,7 +3,6 @@ mod agents;
 mod api;
 mod artifacts;
 mod attention;
-mod backup;
 mod config;
 mod continuation;
 mod db;
@@ -49,11 +48,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = Config::from_env().context("读取配置失败")?;
-    if backup::cli(&cfg).await? {
-        return Ok(());
-    }
     tokio::fs::create_dir_all(&cfg.data_root).await?;
-    let _lease = backup::lease(&cfg.data_root)?;
+    let _lease = acquire_runtime_lock(&cfg.data_root)?;
     tokio::fs::create_dir_all(&cfg.workspace_root).await?;
     tokio::fs::create_dir_all(&cfg.log_root).await?;
 
@@ -143,6 +139,21 @@ async fn main() -> anyhow::Result<()> {
     }
     tracing::info!("DOMO 已关闭");
     Ok(())
+}
+
+/// Keeps a second server from opening the same data directory. The OS releases
+/// the lock when the process exits, so a crashed run never blocks the next one.
+fn acquire_runtime_lock(root: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("runtime.lock"))?;
+    file.try_lock()
+        .context("数据目录正在被另一个进程使用，请先停止服务")?;
+    Ok(file)
 }
 
 /// How many ports above the default are tried before the OS assigns one.

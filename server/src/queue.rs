@@ -64,12 +64,15 @@ pub async fn candidate(
     let scope = enter(pool, project, task, role).await?;
     sqlx::query("UPDATE dispatch_queue SET agent_id = ?, forced = ? WHERE scope_key = ? AND state = 'waiting'")
         .bind(&agent.id).bind(forced).bind(&scope).execute(pool).await?;
+    // 只有当前阶段真的能派发的前序项才算数：任务级等待项只在 executing 阶段可派发，
+    // 规划阶段它们既不会被派发，也不该挡住项目级分析作业（否则旧代际任务会卡死重规划）。
     let earlier: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM dispatch_queue q JOIN projects p ON p.id = q.project_id \
          LEFT JOIN tasks t ON t.id = q.task_id WHERE q.agent_id = ? AND q.state = 'waiting' \
          AND q.position < (SELECT position FROM dispatch_queue WHERE scope_key = ? AND state = 'waiting') \
          AND (p.status = 'running' OR (q.role = 'merge_conflict' AND p.stage = 'completed' AND p.status IS NULL)) \
-          AND (q.task_id IS NULL OR t.status = 'queued' OR (q.role = 'replan_review' AND t.status = 'blocked' AND EXISTS (SELECT 1 FROM replan_requests r WHERE r.task_id = t.id AND r.state = 'pending')))",
+          AND (q.task_id IS NULL OR t.status = 'queued' OR (q.role = 'replan_review' AND t.status = 'blocked' AND EXISTS (SELECT 1 FROM replan_requests r WHERE r.task_id = t.id AND r.state = 'pending'))) \
+          AND (q.task_id IS NULL OR p.stage = 'executing')",
     ).bind(&agent.id).bind(&scope).fetch_one(pool).await?;
     Ok(earlier == 0)
 }

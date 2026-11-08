@@ -206,7 +206,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     stderr TEXT,
     error TEXT,
     exit_code INTEGER,
-    pid INTEGER,
     failure_kind TEXT,
     input_tokens INTEGER,
     output_tokens INTEGER,
@@ -289,7 +288,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     )
     .fetch_one(&pool)
     .await?;
-    if tables > 0 && version != 4 {
+    if tables > 0 && version != 6 {
         return Err(DbError::UnsupportedSchema);
     }
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
@@ -298,7 +297,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     crate::queue::initialize(&pool).await?;
     crate::replan_review::initialize(&pool).await?;
     seed_defaults(&pool).await?;
-    sqlx::raw_sql("PRAGMA user_version = 4")
+    sqlx::raw_sql("PRAGMA user_version = 6")
         .execute(&pool)
         .await?;
     Ok(pool)
@@ -780,6 +779,149 @@ pub async fn add_agent_to_existing_pools(
 
     tx.commit().await?;
     Ok(summary)
+}
+
+/// 移除 Agent 已不再承担的角色在全部项目池与任务池中的条目。
+///
+/// 角色变更时旧分组不保留：条目继续存在只会显示为“不再具备该角色”，
+/// 也不能再被派发。删除后按分组重排序号，保持 `0..n-1` 连续。
+pub async fn remove_agent_role_entries(
+    pool: &SqlitePool,
+    agent_id: &str,
+    roles: &[String],
+) -> DbResult<i64> {
+    if roles.is_empty() {
+        return Ok(0);
+    }
+    let timestamp = crate::domain::now();
+    let mut removed = 0i64;
+    for role in roles {
+        removed += sqlx::query("DELETE FROM project_agents WHERE role = ? AND agent_id = ?")
+            .bind(role)
+            .bind(agent_id)
+            .execute(pool)
+            .await?
+            .rows_affected() as i64;
+        removed += sqlx::query("DELETE FROM task_agents WHERE role = ? AND agent_id = ?")
+            .bind(role)
+            .bind(agent_id)
+            .execute(pool)
+            .await?
+            .rows_affected() as i64;
+    }
+    if removed > 0 {
+        for role in roles {
+            compact_priorities(pool, "project_agents", "project_id", role).await?;
+            compact_priorities(pool, "task_agents", "task_id", role).await?;
+        }
+        sqlx::query("UPDATE agents SET updated_at = ? WHERE id = ?")
+            .bind(timestamp)
+            .bind(agent_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(removed)
+}
+
+/// 把某个池表内各分组的序号压回 `0..n-1`：删除或移动成员后仍满足
+/// “序号连续且不重复、0 为最高”。表名与分组列只来自本模块的固定取值。
+async fn compact_priorities(
+    pool: &SqlitePool,
+    table: &str,
+    group_column: &str,
+    role: &str,
+) -> DbResult<()> {
+    let groups: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT DISTINCT {group_column} FROM {table} WHERE role = ?"
+    ))
+    .bind(role)
+    .fetch_all(pool)
+    .await?;
+    for group in groups {
+        let ids: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT agent_id FROM {table} WHERE {group_column} = ? AND role = ? \
+             ORDER BY priority ASC, agent_id ASC"
+        ))
+        .bind(&group)
+        .bind(role)
+        .fetch_all(pool)
+        .await?;
+        for (index, agent_id) in ids.iter().enumerate() {
+            let index = index as i64;
+            sqlx::query(&format!(
+                "UPDATE {table} SET priority = ? WHERE {group_column} = ? AND role = ? AND agent_id = ?"
+            ))
+            .bind(index)
+            .bind(&group)
+            .bind(role)
+            .bind(agent_id)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// 排序变更后重排单个分组，保持序号连续。
+pub async fn compact_project_pool(
+    pool: &SqlitePool,
+    project_id: &str,
+    role: &str,
+) -> DbResult<()> {
+    compact_group(pool, "project_agents", "project_id", project_id, role).await
+}
+
+pub async fn compact_task_pool(pool: &SqlitePool, task_id: &str, role: &str) -> DbResult<()> {
+    compact_group(pool, "task_agents", "task_id", task_id, role).await
+}
+
+pub async fn compact_default_team_priority(pool: &SqlitePool, role: &str) -> DbResult<()> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT agent_id FROM default_team WHERE role = ? ORDER BY priority ASC, agent_id ASC",
+    )
+    .bind(role)
+    .fetch_all(pool)
+    .await?;
+    for (index, agent_id) in ids.iter().enumerate() {
+        let index = index as i64;
+        sqlx::query("UPDATE default_team SET priority = ? WHERE role = ? AND agent_id = ?")
+            .bind(index)
+            .bind(role)
+            .bind(agent_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn compact_group(
+    pool: &SqlitePool,
+    table: &str,
+    group_column: &str,
+    group: &str,
+    role: &str,
+) -> DbResult<()> {
+    let ids: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT agent_id FROM {table} WHERE {group_column} = ? AND role = ? \
+         ORDER BY priority ASC, agent_id ASC"
+    ))
+    .bind(group)
+    .bind(role)
+    .fetch_all(pool)
+    .await?;
+    for (index, agent_id) in ids.iter().enumerate() {
+        let index = index as i64;
+        sqlx::query(&format!(
+            "UPDATE {table} SET priority = ? WHERE {group_column} = ? AND role = ? AND agent_id = ?"
+        ))
+        .bind(index)
+        .bind(group)
+        .bind(role)
+        .bind(agent_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 pub async fn load_task_agent_pool(

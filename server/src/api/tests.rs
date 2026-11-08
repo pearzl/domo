@@ -1221,3 +1221,252 @@ async fn running_project_exposes_the_same_task_attention_in_list_and_detail() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[tokio::test]
+async fn manual_retry_clears_runtime_failures_but_keeps_rejections() {
+    let (state, root) = verification_test_state().await;
+    sqlx::query(
+        "UPDATE tasks SET status = 'blocked', stage = 'executing', attempts = 2, \
+         rejections = 2, last_error = '作业连续失败' WHERE id = 'tsk_a'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    insert_verification_job(
+        &state,
+        "job_failed",
+        "tsk_a",
+        ROLE_EXECUTOR,
+        JOB_STATUS_FAILED,
+        2,
+        None,
+        false,
+        "2026-01-01T00:00:00Z",
+        Some("agt_verifier"),
+    )
+    .await;
+    let _ = super::verification::submit_arbitration(
+        State(state.clone()),
+        Path(("prj_test".to_string(), "tsk_a".to_string())),
+        Json(ArbitrationRequest {
+            risk_confirmed: false,
+            action: ARBITRATION_RETRY.into(),
+            agent_id: None,
+            guidance: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let (attempts, rejections): (i64, i64) =
+        sqlx::query_as("SELECT attempts, rejections FROM tasks WHERE id = 'tsk_a'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0, "人工重试清理运行时失败计数");
+    assert_eq!(rejections, 2, "继续与人工重试都不清零验收退回次数");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn agent_pool_sync_appends_new_roles_and_prunes_removed_ones() {
+    let (state, root) = verification_test_state().await;
+    sqlx::query(
+        "INSERT INTO agents (id, name, kind, roles, created_at, updated_at) \
+         VALUES ('agt_sync', '同步 Agent', 'mock', '[\"planner\",\"executor\"]', 't0', 't0')",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    crate::db::add_agent_to_existing_pools(&state.db, "agt_sync")
+        .await
+        .unwrap();
+    let project_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM project_agents WHERE project_id = 'prj_test' AND agent_id = 'agt_sync' \
+         ORDER BY role",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(project_roles, vec!["executor", "planner"]);
+    let task_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM task_agents WHERE agent_id = 'agt_sync' ORDER BY role",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        task_roles,
+        vec!["executor", "executor"],
+        "每个未结束任务各追加一条"
+    );
+
+    sqlx::query("UPDATE agents SET roles = '[\"verifier\"]' WHERE id = 'agt_sync'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    crate::db::remove_agent_role_entries(
+        &state.db,
+        "agt_sync",
+        &["planner".to_string(), "executor".to_string()],
+    )
+    .await
+    .unwrap();
+    crate::db::add_agent_to_existing_pools(&state.db, "agt_sync")
+        .await
+        .unwrap();
+    let project_roles: Vec<String> = sqlx::query_scalar(
+        "SELECT role FROM project_agents WHERE project_id = 'prj_test' AND agent_id = 'agt_sync'",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        project_roles,
+        vec!["verifier"],
+        "旧角色条目移除，新角色追加"
+    );
+    let task_roles: Vec<String> =
+        sqlx::query_scalar("SELECT role FROM task_agents WHERE agent_id = 'agt_sync'")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(task_roles, vec!["verifier", "verifier"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn dirty_project_workspace_is_recorded_once_without_cleaning() {
+    let (state, root) = verification_test_state().await;
+    let project: crate::models::ProjectRow =
+        sqlx::query_as("SELECT * FROM projects WHERE id = 'prj_test'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    crate::runner::record_dirty_project_workspace(
+        &state,
+        &project,
+        " M plans/draft.md\n?? tmp.log",
+    )
+    .await
+    .unwrap();
+    let (status, reason, kind): (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, blocked_reason, blocked_kind FROM projects WHERE id = 'prj_test'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(status.as_deref(), Some(STATUS_BLOCKED));
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("项目工作区存在未提交文件"), "{reason}");
+    assert!(
+        reason.contains("plans/draft.md"),
+        "列出未提交文件名：{reason}"
+    );
+    assert!(reason.contains("tmp.log"), "{reason}");
+    assert_eq!(kind.as_deref(), Some("workspace"));
+
+    // 重复发现同一状态只保留一条说明，等待时长不被刷新。
+    crate::runner::record_dirty_project_workspace(&state, &project, " M plans/draft.md")
+        .await
+        .unwrap();
+    let again: Option<String> =
+        sqlx::query_scalar("SELECT blocked_reason FROM projects WHERE id = 'prj_test'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        again
+            .unwrap_or_default()
+            .matches("项目工作区存在未提交文件")
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn raising_attempt_limit_unblocks_only_limit_blocked_tasks() {
+    let (state, root) = verification_test_state().await;
+    sqlx::query(
+        "UPDATE tasks SET status = 'blocked', last_failure_kind = 'limit', \
+         last_error = '任务已被验收退回 3 次，达到上限 3；请提高限制后继续' WHERE id = 'tsk_a'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE tasks SET status = 'blocked', last_failure_kind = 'configuration', \
+         last_error = '没有可用 Agent' WHERE id = 'tsk_empty'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let _ = super::delivery::set_limits(
+        State(state.clone()),
+        Path("prj_test".into()),
+        Json(crate::delivery::Limits {
+            cost_budget: None,
+            task_attempt_limit: Some(5),
+            replan_limit: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, status, last_failure_kind FROM tasks WHERE project_id = 'prj_test' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    let limit_blocked = rows.iter().find(|(id, ..)| id == "tsk_a").unwrap();
+    assert_eq!(limit_blocked.1.as_deref(), Some(STATUS_QUEUED));
+    assert_eq!(limit_blocked.2, None);
+    // 其他原因的阻塞不被提高上限顺手解除。
+    let config_blocked = rows.iter().find(|(id, ..)| id == "tsk_empty").unwrap();
+    assert_eq!(config_blocked.1.as_deref(), Some(STATUS_BLOCKED));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn removing_role_entries_keeps_pool_priority_contiguous() {
+    let (state, root) = verification_test_state().await;
+    for (index, agent_id) in ["executor_a", "executor_b", "executor_c"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO agents(id, name, kind, roles, created_at, updated_at) \
+             VALUES(?, ?, 'mock', '[\"executor\"]', 't', 't')",
+        )
+        .bind(agent_id)
+        .bind(agent_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO project_agents(project_id, role, agent_id, agent_name, priority, \
+             enabled, created_at, updated_at) VALUES('prj_test', 'executor', ?, ?, ?, 1, 't', 't')",
+        )
+        .bind(agent_id)
+        .bind(agent_id)
+        .bind(index as i64)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    crate::db::remove_agent_role_entries(&state.db, "executor_b", &[ROLE_EXECUTOR.to_string()])
+        .await
+        .unwrap();
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT agent_id, priority FROM project_agents WHERE project_id = 'prj_test' \
+         AND role = 'executor' ORDER BY priority",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("executor_a".to_string(), 0),
+            ("executor_c".to_string(), 1)
+        ]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

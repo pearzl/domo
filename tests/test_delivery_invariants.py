@@ -83,7 +83,10 @@ def main():
             mid = parallel["project"]["id"]
             mpath = f"/api/projects/{mid}"
             wait_for(lambda: call("GET", mpath)["proposal"], "里程碑方案", 10)
-            planned = call("POST", mpath + "/analysis/confirm", {})
+            planned = call(
+                "POST", mpath + "/analysis/confirm",
+                {"proposal": call("GET", mpath)["proposal"]},
+            )
             call("POST", mpath + "/pause", {})
             for task in planned["tasks"][:2]:
                 call("POST", mpath + f"/tasks/{task['id']}/milestone", {"milestone": True})

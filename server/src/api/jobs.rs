@@ -35,7 +35,7 @@ pub(crate) async fn mark_job_resumed(
         .bind(job_id).execute(&mut *conn).await?;
     let result = sqlx::query(
         "UPDATE jobs SET status = ?, started_at = NULL, finished_at = NULL, duration_ms = NULL, \
-          failure_kind = NULL, exit_code = NULL, pid = NULL, usage_known = 0, \
+          failure_kind = NULL, exit_code = NULL, usage_known = 0, \
           input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, \
           cache_write_tokens = NULL, reasoning_tokens = NULL, cost = NULL, resume = 1 \
           WHERE id = ? AND status = ? AND NOT EXISTS (\
@@ -423,10 +423,7 @@ pub(super) async fn get_job(
             .map(|agent| agent.name),
         None => None,
     };
-    let pid = match job.pid {
-        Some(pid) => Some(pid),
-        None => job_pid_file(&state, &job).await,
-    };
+    let pid = job_pid_file(&state, &job).await;
     let failure_summary =
         crate::failure::summarize_classified(job.error.as_deref(), job.failure_kind.as_deref());
     let can_continue = crate::continuation::can_continue(&state, &job).await;
@@ -534,10 +531,7 @@ pub(super) async fn get_job_output(
         Ok(text) => text,
         Err(_) => job.stderr.clone().unwrap_or_default(),
     };
-    let pid = match job.pid {
-        Some(pid) => Some(pid),
-        None => job_pid_file(&state, &job).await,
-    };
+    let pid = job_pid_file(&state, &job).await;
     Ok(Json(JobOutput {
         stdout,
         stderr,

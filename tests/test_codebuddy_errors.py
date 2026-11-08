@@ -158,7 +158,7 @@ def main():
                     )
                 if detail.get("proposal") and state["stage"] == "analysis":
                     try:
-                        call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+                        call("POST", f"/api/projects/{project_id}/analysis/confirm", {"proposal": detail["proposal"]})
                     except AssertionError as error:
                         if "请稍后再确认" not in str(error):
                             raise

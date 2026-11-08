@@ -579,10 +579,10 @@ fn confirmation_rules(data: &PromptData) -> &'static str {
 const SHARED_INLINE_LIMIT: usize = 5_000;
 
 fn shared_context(data: &PromptData, shared: &serde_json::Value) -> String {
-    let publication = if data.role == JOB_ROLE_REPLAN_REVIEW {
-        "本角色只读项目记忆，不提交 shared_updates。"
+    let publication = if data.role == JOB_ROLE_EXECUTOR {
+        "有后续作业需要复用、且从代码或当前工作区看不出来的事实时，可在结果中添加 shared_updates：最多 5 条，每项 {text: 不超过 140 字, supersedes: 可选，填被替代的 M 编号}。没有新知识时省略或填 []，不逐轮复制完成总结。无法判断哪条失效时不要写记忆，把分歧写进 summary 或按 replan 处理。"
     } else {
-        "有后续作业需要复用、且从代码或当前工作区看不出来的事实时，可在结果中添加 shared_updates：最多 5 条，每项 {text: 不超过 120 字, supersedes: 可选，填被替代的 M 编号}。没有新知识时省略或填 []，不逐轮复制完成总结。无法判断哪条失效时不要写记忆，把分歧写进 summary 或按 replan 处理。"
+        "本角色只读项目记忆，不提交 shared_updates。"
     };
     let records: Vec<&serde_json::Value> =
         shared["records"].as_array().into_iter().flatten().collect();
@@ -1639,7 +1639,7 @@ mod tests {
                 crate::domain::parse_result(role, line)
                     .unwrap_or_else(|error| panic!("{role}: {error}: {line}"));
             }
-            if role == JOB_ROLE_REPLAN_REVIEW {
+            if role != JOB_ROLE_EXECUTOR {
                 assert!(prompt.contains("本角色只读项目记忆，不提交 shared_updates"));
                 assert!(!prompt.contains("可在结果中添加 shared_updates"));
             }

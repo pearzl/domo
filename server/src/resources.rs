@@ -170,8 +170,8 @@ pub async fn publish(
         if text.is_empty() {
             bail!("项目记忆正文不能为空");
         }
-        if text.chars().count() > 120 {
-            bail!("项目记忆正文不能超过 120 字");
+        if text.chars().count() > 140 {
+            bail!("项目记忆正文不能超过 140 字");
         }
         if !seen.insert(text.to_string()) {
             continue;

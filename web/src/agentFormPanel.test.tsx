@@ -129,16 +129,17 @@ describe("Agent 表单字段与校验保持不变", () => {
     });
   });
 
-  it("新建 Agent 默认不同步现有池，面板提供同步选项", () => {
-    expect(emptyForm().addToExistingPools).toBe(false);
+  it("新建 Agent 默认加入既有池，面板提供同步选项", () => {
+    expect(emptyForm().addToExistingPools).toBe(true);
     const markup = renderPanel(emptyForm());
-    expect(markup).toContain("同时加入所有现有项目和任务的 Agent 池");
+    expect(markup).toContain("加入已有项目和任务的池");
   });
 
-  it("编辑 Agent 时不显示同步现有池选项", () => {
+  it("编辑 Agent 同样提供同步选项", () => {
     const value = agent();
+    expect(formForAgent(value).addToExistingPools).toBe(true);
     const markup = renderPanel(formForAgent(value), value);
-    expect(markup).not.toContain("同时加入所有现有项目和任务的 Agent 池");
+    expect(markup).toContain("加入已有项目和任务的池");
   });
 
   it("草稿校验拒绝缺失或非布尔的同步选项", () => {

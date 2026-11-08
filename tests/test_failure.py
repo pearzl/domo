@@ -31,13 +31,19 @@ def main():
         delay = temp / "delay"
         delay.write_text("2.5")
         executor = temp / "executor.py"
-        executor.write_text('''import json, os, pathlib, sys, time
+        executor.write_text('''import json, os, pathlib, subprocess, sys, time
 time.sleep(float(pathlib.Path(sys.argv[1]).read_text()))
 job = pathlib.Path(os.environ["DOMO_JOB_DIR"])
 context = json.loads((job / "context.json").read_text())
 key = context["task"]["key"]
 out = pathlib.Path("domo_mock") / (key + ".txt")
 out.parent.mkdir(exist_ok=True); out.write_text(key)
+subprocess.run(["git", "add", "-A"], check=True)
+subprocess.run(
+    ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+     "commit", "-q", "-m", "deliver " + key],
+    check=True,
+)
 (job / "result.json").write_text(json.dumps({"kind":"done", "summary":"delivered", "commit_files":[str(out).replace("\\\\", "/")]}))
 ''')
         ensure_server_built()
@@ -95,7 +101,7 @@ out.parent.mkdir(exist_ok=True); out.write_text(key)
                                 server.base,
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):
@@ -137,7 +143,6 @@ out.parent.mkdir(exist_ok=True); out.write_text(key)
                     "base_branch": "main",
                 },
             )["project"]
-            call("PUT", f"/api/projects/{project['id']}/limits", {"task_attempt_limit": 3})
             call("POST", f"/api/projects/{project['id']}/confirm", {})
 
             detail = wait_project(
@@ -147,8 +152,10 @@ out.parent.mkdir(exist_ok=True); out.write_text(key)
             )
 
             task = detail["tasks"][0]
-            assert task["attempts"] == 0, task
-            assert "尝试" in (task["last_error"] or ""), task
+            # 连续三次执行作业失败（超时）后阻塞，等待人工处理。
+            assert task["attempts"] == 3, task
+            assert task["last_failure_kind"] == "transient", task
+            assert "超时" in (task["last_error"] or ""), task
             assert any(event["kind"] == "task_state_changed" for event in detail["events"])
             failed_jobs = [job for job in detail["jobs"] if job["status"] == "failed"]
             assert failed_jobs, detail["jobs"]
@@ -172,11 +179,11 @@ out.parent.mkdir(exist_ok=True); out.write_text(key)
                 if job["task_id"] == blocked_task["id"] and job["status"] == "failed"
             ]
             job = max(failed_jobs, key=lambda item: item["created_at"])
-            # 用户显式提高累计尝试上限，并解除该 Agent 的测试冷却以模拟时间恢复。
+            # 解除该 Agent 的测试冷却以模拟时间恢复，再由人工继续该任务。
             import sqlite3
             with sqlite3.connect(server.root / "data" / "domo.db") as db:
                 db.execute("UPDATE agents SET cooldown_until = NULL WHERE id = ?", (job["agent_id"],))
-            call("PUT", f"/api/projects/{project_id}/limits", {"task_attempt_limit": 4})
+            call("POST", f"/api/projects/{project_id}/tasks/{blocked_task['id']}/retry", {})
 
             detail = wait_project(
                 project_id,

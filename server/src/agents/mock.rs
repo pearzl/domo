@@ -96,6 +96,13 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
             other => return Err(anyhow!("mock 不支持角色 {other}")),
         },
     };
+    // 交付内容由执行者自行提交；mock 同样在交付目录中提交本轮文件。
+    if spec.role == JOB_ROLE_EXECUTOR
+        && result["kind"].as_str() == Some("done")
+        && spec.cwd.join(".git").exists()
+    {
+        crate::git::commit_all(&spec.cwd, &format!("mock: {}", spec.job_id)).await?;
+    }
     let mut result = attach_mock_usage(result, &context);
     if matches!(result["kind"].as_str(), Some("done" | "derive")) {
         let files = if result["kind"] == "derive" {
@@ -607,15 +614,15 @@ fn mock_execute(context: &serde_json::Value, cwd: &Path) -> Result<serde_json::V
         if !marker.exists() {
             std::fs::write(&marker, b"1")?;
             return Ok(serde_json::json!({
-                "kind": "failed",
-                "reason": "mock 首次执行失败"
+                "kind": "invalid",
+                "reason": "mock 首次执行没有交付任何内容"
             }));
         }
     }
     if mock_switch_matches(context, "DOMO_MOCK_FAIL_ALWAYS", key) {
         return Ok(serde_json::json!({
-            "kind": "failed",
-            "reason": "mock 执行者持续失败"
+            "kind": "invalid",
+            "reason": "mock 执行者持续没有交付任何内容"
         }));
     }
     let replan_once = std::env::var("DOMO_MOCK_REPLAN_ONCE")
@@ -710,7 +717,7 @@ fn mock_execute(context: &serde_json::Value, cwd: &Path) -> Result<serde_json::V
     for dep in &deps {
         if !dir.join(format!("{dep}.txt")).is_file() {
             return Ok(serde_json::json!({
-                "kind": "failed",
+                "kind": "invalid",
                 "reason": format!("前置任务 {dep} 的产物不存在")
             }));
         }

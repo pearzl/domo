@@ -7,7 +7,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::domain::{self, now};
-use crate::events::emit;
 use crate::models::*;
 use crate::state::AppState;
 use crate::transitions::{TaskAction, Transitions};
@@ -411,7 +410,7 @@ pub(super) async fn submit_arbitration(
     )
     .bind(STATUS_QUEUED)
     .bind(if reset_counts { 0 } else { task.attempts })
-    .bind(if reset_counts { 0 } else { task.rejections })
+    .bind(task.rejections)
     .bind(reset_counts)
     .bind(reset_counts)
     .bind(reset_counts)
@@ -438,13 +437,25 @@ pub(super) async fn submit_arbitration(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    emit(
+    // 人工指定的操作者选择、风险确认与目标 Agent 写入事件 payload，事后可审计。
+    let audit = (action == ARBITRATION_SWITCH_AGENT).then(|| {
+        serde_json::json!({
+            "operator": "user",
+            "risk_confirmed": request.risk_confirmed,
+            "requested_agent_id": request.agent_id,
+            "forced_agent_id": forced_agent_id,
+            "forced_role": forced_agent_role,
+        })
+    });
+    crate::events::emit_job_payload(
         &state.db,
         &state.bus,
         Some(&project_id),
         Some(&task.id),
+        None,
         event_kind,
         event_message,
+        audit,
     )
     .await;
     state.notify_scheduler();

@@ -12,8 +12,6 @@
 
 import json
 import time
-import urllib.error
-import urllib.request
 
 from harness import (
     Server,
@@ -81,7 +79,7 @@ def main():
                             return server.call(
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = (
                             detail["messages"][-1] if detail["messages"] else None

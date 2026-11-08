@@ -10,7 +10,8 @@ from harness import Server, ensure_server_built, init_repo, temp_root, wait_for
 
 
 def wait_crash(server):
-    deadline = time.time() + 30
+    # 崩溃钩子在自动应用之后触发；并行跑测试时应用链路会更慢，留足等待时间。
+    deadline = time.time() + 90
     while server.process.poll() is None and time.time() < deadline:
         time.sleep(0.1)
     assert server.process.poll() is not None, "自动应用后的崩溃钩子未触发"
@@ -22,7 +23,16 @@ def main():
         init_repo(repo)
         ensure_server_built()
         verifier = temp / "hold_verifier.py"
-        verifier.write_text("import time\nwhile True:\n    print('holding verification', flush=True)\n    time.sleep(0.1)\n", encoding="utf-8")
+        # 在途验收只保持一小段时间：既能让重规划等待旧作业结算，又不会永久占住
+        # 在途作业让自动应用无法推进。
+        verifier.write_text(
+            "import time\n"
+            "deadline = time.time() + 3\n"
+            "while time.time() < deadline:\n"
+            "    print('holding verification', flush=True)\n"
+            "    time.sleep(0.1)\n",
+            encoding="utf-8",
+        )
         env = {"DOMO_MOCK_DELAY_MS": "70", "DOMO_MOCK_REPLAN_CRASH_AFTER_APPLY": "1"}
         with Server(temp, env=env) as server:
             call = server.call
@@ -61,6 +71,25 @@ def main():
                     timeout,
                 )
 
+            def cleanup_rows():
+                db = sqlite3.connect(temp / "data" / "domo.db", timeout=30)
+                try:
+                    return db.execute(
+                        "SELECT generation, status FROM replan_cleanup WHERE project_id = ? ORDER BY generation",
+                        (pid,),
+                    ).fetchall()
+                finally:
+                    db.close()
+
+            def wait_cleanup(predicate, label, timeout=90):
+                return wait_for(
+                    lambda: (
+                        lambda rows: rows if predicate(rows) else None
+                    )(cleanup_rows()),
+                    label,
+                    timeout,
+                )
+
             detail = wait_project(
                 lambda item: any(
                     job["role"] == "verifier" and job["status"] == "running"
@@ -79,26 +108,20 @@ def main():
             server.env.pop("DOMO_MOCK_REPLAN_CRASH_AFTER_APPLY")
             server.restart()
             wait_project(lambda item: item["project"]["stage"] == "executing", "第一轮恢复")
-            db = sqlite3.connect(temp / "data" / "domo.db")
-            done = db.execute(
-                "SELECT COUNT(*) FROM replan_cleanup WHERE project_id = ? AND status = 'done'",
-                (pid,),
-            ).fetchone()[0]
-            assert done == 1, done
+            wait_cleanup(lambda rows: len(rows) == 1 and rows[0][1] == "done", "首轮清理完成")
             assert not Path(old_task["worktree"]).exists()
-            db.close()
 
             server.env["DOMO_MOCK_REPLAN_CRASH_AFTER_APPLY"] = "1"
             server.restart()
             call("POST", f"/api/projects/{pid}/replan", {"reason": "第二轮清理"})
             wait_crash(server)
 
+            rows = wait_cleanup(
+                lambda rows: len(rows) == 2 and rows[0][1] == "done" and rows[1][1] == "pending",
+                "第二代际清理待恢复",
+            )
+            assert [status for _, status in rows] == ["done", "pending"], rows
             db = sqlite3.connect(temp / "data" / "domo.db")
-            rows = db.execute(
-                "SELECT generation, status FROM replan_cleanup WHERE project_id = ? ORDER BY generation",
-                (pid,),
-            ).fetchall()
-            assert len(rows) == 2 and rows[0][1] == "done" and rows[1][1] == "pending", rows
             worktrees = [
                 row[0]
                 for row in db.execute(
@@ -111,12 +134,13 @@ def main():
             server.env.pop("DOMO_MOCK_REPLAN_CRASH_AFTER_APPLY")
             server.restart()
             wait_project(lambda item: item["project"]["stage"] == "executing", "第二轮恢复")
+            rows = wait_cleanup(
+                lambda rows: len(rows) == 2 and all(status == "done" for _, status in rows),
+                "两代际清理全部完成",
+                timeout=150,
+            )
+            assert len(rows) == 2, rows
             db = sqlite3.connect(temp / "data" / "domo.db")
-            rows = db.execute(
-                "SELECT generation, status FROM replan_cleanup WHERE project_id = ? ORDER BY generation",
-                (pid,),
-            ).fetchall()
-            assert len(rows) == 2 and all(status == "done" for _, status in rows), rows
             unreleased = db.execute(
                 "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND status = 'canceled' \
                  AND worktree IS NOT NULL AND (artifacts_released_at IS NULL \

@@ -54,6 +54,11 @@ for _ in range(12):
     time.sleep(0.2)
 with open(os.path.join(cwd, "domo_mock", f"{key}.txt"), "w", encoding="utf-8") as handle:
     handle.write(key + "\\n")
+_commit = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "deliver " + key]
+import subprocess
+subprocess.run(["git", "add", "-A"], check=True, cwd=cwd)
+if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=cwd).returncode != 0:
+    subprocess.run(_commit, check=True, cwd=cwd)
 with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:
     json.dump({"kind": "done", "summary": f"心跳完成 {key}", "commit_files": [f"domo_mock/{key}.txt"]}, handle, ensure_ascii=False)
 '''
@@ -70,6 +75,11 @@ key = (context.get("task") or {}).get("key") or ""
 os.makedirs(os.path.join(cwd, "domo_mock"), exist_ok=True)
 with open(os.path.join(cwd, "domo_mock", f"{key}.txt"), "w", encoding="utf-8") as handle:
     handle.write(key + "\\n")
+_commit = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "deliver " + key]
+import subprocess
+subprocess.run(["git", "add", "-A"], check=True, cwd=cwd)
+if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=cwd).returncode != 0:
+    subprocess.run(_commit, check=True, cwd=cwd)
 with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:
     json.dump({"kind": "done", "summary": f"恢复 Agent 完成 {key}", "commit_files": [f"domo_mock/{key}.txt"]}, handle, ensure_ascii=False)
 print(f"recovered {key}", flush=True)
@@ -155,7 +165,7 @@ def main():
                                 server.base,
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):
@@ -313,7 +323,8 @@ def main():
             t1 = task_by_key(detail, "T1")
             t2 = task_by_key(detail, "T2")
             t3 = task_by_key(detail, "T3")
-            assert t1["attempts"] == 0, t1
+            # 连续 3 次卡死耗尽了执行作业的连续失败预算。
+            assert t1["attempts"] == 3, t1
             assert t1["status"] == "blocked", t1
             assert t1["last_failure_kind"] == "transient", t1
             assert "卡死" in (t1["last_error"] or ""), t1

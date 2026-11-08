@@ -124,7 +124,12 @@ def main():
                 assert entries and entries[0]["enabled"] is True, entries
 
             # 确认方案后任务从已停用的项目池初始化，任务池本地状态为停用。
-            call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+            draft = call("GET", f"/api/projects/{project_id}")
+            call(
+                "POST",
+                f"/api/projects/{project_id}/analysis/confirm",
+                {"proposal": draft["proposal"]},
+            )
             detail = wait_project(
                 project_id,
                 lambda value: len(value.get("tasks", [])) > 0,

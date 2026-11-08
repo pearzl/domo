@@ -106,8 +106,14 @@ pub async fn submit_locked(
     sqlx::query("INSERT INTO replan_requests (id, project_id, task_id, source_job_id, reviewer_task_id, generation, reason, created_at, updated_at, origin, resume_stage) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .bind(new_id("rpr")).bind(&job.project_id).bind(task_id).bind(&job.id).bind(&task.parent_id)
         .bind(project.replan_generation).bind(reason).bind(&timestamp).bind(&timestamp).bind(origin).bind(resume_stage).execute(&mut *tx).await?;
-    sqlx::query("UPDATE tasks SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'blocked' END, waiting_reason = ?, last_error = ?, updated_at = ? WHERE id = ?")
-        .bind(waiting).bind(reason).bind(&timestamp).bind(task_id).execute(&mut *tx).await?;
+    // The review job is already dispatchable work, so the task keeps its stage
+    // and running status; the scheduler skips requests via `active`.
+    sqlx::query("UPDATE tasks SET last_error = ?, updated_at = ? WHERE id = ?")
+        .bind(reason)
+        .bind(&timestamp)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     emit(
         &state.db,
@@ -472,13 +478,9 @@ async fn apply_family_plan_locked(
         .iter()
         .map(|task| task.key.clone())
         .collect::<std::collections::HashSet<_>>();
-    let taken = rows
-        .iter()
-        .filter(|task| {
-            task.status.as_deref() != Some(STATUS_CANCELED) && !canceled_keys.contains(&task.key)
-        })
-        .map(|task| task.key.clone())
-        .collect();
+    // 任务 key 在项目内终身唯一：已取消任务与本批将被取消的任务都不释放 key，
+    // 替代任务必须使用未占用的 key。
+    let taken = rows.iter().map(|task| task.key.clone()).collect();
     let tasks = proposal
         .tasks
         .into_iter()
@@ -608,6 +610,46 @@ pub async fn context(state: &AppState, job: &JobRow) -> Result<Value> {
             "error": error.as_deref().map(|value| take_chars(value, 1_000)),
         })).collect::<Vec<_>>()}),
     )
+}
+
+/// 评审失败需要换人时记录一次性跳过状态：项目级评审落在项目规划者角色，
+/// 局部评审落在父任务执行者角色；下一次成功派发后由调度器清除。
+pub(crate) async fn mark_agent_skipped(state: &AppState, job: &JobRow) -> Result<()> {
+    let Some(agent_id) = job.agent_id.as_deref() else {
+        return Ok(());
+    };
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT task_id, reviewer_task_id FROM replan_requests WHERE review_job_id = ? \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(&job.id)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((task_id, reviewer_task_id)) = row else {
+        return Ok(());
+    };
+    if reviewer_task_id.is_some() {
+        sqlx::query(
+            "UPDATE tasks SET avoid_agent_id = ?, avoid_agent_role = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(agent_id)
+        .bind(ROLE_EXECUTOR)
+        .bind(now())
+        .bind(&task_id)
+        .execute(&state.db)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE projects SET avoid_agent_id = ?, avoid_agent_role = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(agent_id)
+        .bind(ROLE_PLANNER)
+        .bind(now())
+        .bind(&job.project_id)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Caller holds the scheduling lock. The request/job identity and generation

@@ -122,6 +122,20 @@ pub(super) async fn build_prompt_data(
             last_error: row.last_error.clone(),
         })
         .collect();
+    // 已取消任务不参与重规划分区，报告与验收仍要知道哪些范围被放弃。
+    let canceled: Vec<SummaryTaskInfo> = rows
+        .iter()
+        .filter(|row| row.status.as_deref() == Some(STATUS_CANCELED))
+        .map(|row| SummaryTaskInfo {
+            key: row.key.clone(),
+            title: row.title.clone(),
+            summary: row
+                .result_summary
+                .clone()
+                .or_else(|| row.last_error.clone())
+                .unwrap_or_default(),
+        })
+        .collect();
     let partition = crate::replan::partition_tasks(rows);
     for row in &partition.retained {
         summary_tasks.push(SummaryTaskInfo {
@@ -137,13 +151,7 @@ pub(super) async fn build_prompt_data(
             summary: row.result_summary.unwrap_or_default(),
         });
     }
-    for row in partition.canceled {
-        canceled_tasks.push(SummaryTaskInfo {
-            key: row.key,
-            title: row.title,
-            summary: row.result_summary.or(row.last_error).unwrap_or_default(),
-        });
-    }
+    canceled_tasks.extend(canceled);
     let workspace = PathBuf::from(&project.workspace);
     let diff_stat = if project.is_git() {
         match job.role.as_str() {

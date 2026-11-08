@@ -18,12 +18,10 @@ session = sys.argv[2]
 prompt = sys.stdin.read()
 job = pathlib.Path(os.environ["DOMO_JOB_DIR"])
 context = json.loads((job / "context.json").read_text())
-if context["role"] == "analysis":
-    (job / "result.json").write_text(json.dumps({"kind":"direct", "summary":"direct plan",
-        "plan":["write artifact"], "verification":["check artifact"], "skip_confirmation":True}))
-    sys.exit(0)
-with (control / "calls.jsonl").open("a") as out:
-    out.write(json.dumps({"session":session, "job":context["job_id"], "prompt":prompt}) + "\n")
+role = context["role"]
+if role in ("analysis", "executor"):
+    with (control / "calls.jsonl").open("a") as out:
+        out.write(json.dumps({"session":session, "job":context["job_id"], "prompt":prompt}) + "\n")
 print(json.dumps({"session_id":session}), flush=True)
 partial = pathlib.Path("partial.txt")
 if not (control / "failed").exists():
@@ -37,13 +35,37 @@ if not (control / "failed").exists():
     error = (control / "error").read_text() if (control / "error").exists() else "unknown failure"
     print(error, flush=True)
     sys.exit(1)
-assert partial.read_text() == "preserve this workspace"
+if role in ("analysis", "executor"):
+    assert partial.read_text() == "preserve this workspace"
+if role == "analysis":
+    # 现场已核实保留；项目工作区必须干净，交给规划结果前删除探针文件。
+    partial.unlink()
+    (job / "result.json").write_text(json.dumps({
+        "kind": "plan",
+        "summary": "continuation fixture plan",
+        "tasks": [{
+            "key": "T1",
+            "title": "交付产物",
+            "description": "在 domo_mock/T1.txt 写入 T1。",
+            "acceptance": ["domo_mock/T1.txt 存在"],
+            "deps": [],
+        }],
+        "skip_confirmation": True,
+    }))
+    sys.exit(0)
+if role in ("project_acceptance", "summary"):
+    (job / "result.json").write_text(json.dumps(
+        {"result": "deliver", "issues": [], "report": "# 报告：完成"}))
+    sys.exit(0)
 out = pathlib.Path("domo_mock/T1.txt")
 out.parent.mkdir(exist_ok=True); out.write_text("T1")
-result = {"kind":"done", "summary":"delivered",
-    "commit_files":["domo_mock/T1.txt"], "usage":{"cost":0.5, "input_tokens":20}}
-if context["role"] == "direct":
-    result.update(kind="direct_done", report="# Delivered")
+if os.path.exists(".git"):
+    import subprocess
+    subprocess.run(["git", "add", "-A"], check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                        "commit", "-q", "-m", "deliver T1"], check=True)
+result = {"kind":"done", "summary":"delivered", "usage":{"cost":0.5, "input_tokens":20}}
 (job / "result.json").write_text(json.dumps(result))
 '''
 
@@ -70,11 +92,15 @@ def fixture(root, project_job=False, case="continue"):
         (control / "stall").touch()
     script = root / "agent.py"
     script.write_text(SCRIPT)
-    server = Server(root, env={"DOMO_MOCK_DELAY_MS": "10", "DOMO_STALL_SECS":"1"}).start()
+    # 并行跑时进程可能被调度挤住几秒，卡死阈值留出余量，只让 stall 用例真的卡住。
+    server = Server(root, env={"DOMO_MOCK_DELAY_MS": "10", "DOMO_STALL_SECS": "8"}).start()
     call = server.call
     for agent in call("GET", "/api/agents"):
         call("PATCH", "/api/agents/" + agent["id"], {"enabled": False})
-    if not project_job:
+    if project_job:
+        # 项目级继续由 CLI 规划者完成；任务执行与验收交给 mock。
+        call("POST", "/api/agents", {"name":"mock worker", "kind":"mock", "roles":["executor", "verifier"]})
+    else:
         call("POST", "/api/agents", {"name":"planner", "kind":"mock", "roles":["planner", "verifier"]})
     agent = call("POST", "/api/agents", {"name":"writer", "kind":"cli", "roles":["planner"] if project_job else ["executor"],
         "command":[sys.executable, str(script), str(control), "{session_id}"]})
@@ -98,7 +124,10 @@ def fixture(root, project_job=False, case="continue"):
     wait_for(lambda: call("GET", base)["project"]["status"] == "blocked", "interruption settled")
     detail = call("GET", base)
     task = None if project_job else detail["tasks"][0]
-    job = next(j for j in reversed(detail["jobs"]) if j["role"] == ("direct" if project_job else "executor"))
+    job = next(
+        j for j in reversed(detail["jobs"])
+        if j["role"] == ("analysis" if project_job else "executor")
+    )
     assert job["status"] == ("canceled" if case.startswith("force") else "failed"), job
     return server, base, agent, task, job, control
 
@@ -126,7 +155,8 @@ def main():
                     call("PATCH", "/api/agents/" + agent["id"], {"model":"different"})
                     assert call("GET", endpoint)["can_continue"]
                 if case == "budget":
-                    call("PUT", base + "/limits", {"task_attempt_limit":1})
+                    # 费用预算为 0 时已有消耗即拒绝继续；尝试上限只约束验收退回，不拦首轮。
+                    call("PUT", base + "/limits", {"cost_budget":0})
                     denied(server, endpoint + "/continue")
                     continue
                 if case == "queued_input":

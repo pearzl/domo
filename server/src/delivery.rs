@@ -66,6 +66,24 @@ CREATE TABLE IF NOT EXISTS merge_operations (
     started_at TEXT NOT NULL,
     finished_at TEXT
 );
+CREATE TABLE IF NOT EXISTS task_merge_operations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    task_id TEXT NOT NULL,
+    operation TEXT NOT NULL DEFAULT 'task',
+    target_branch TEXT NOT NULL,
+    target_before TEXT NOT NULL,
+    reviewed_commit TEXT NOT NULL,
+    merged_commit TEXT,
+    replay_worktree TEXT,
+    phase TEXT NOT NULL,
+    conflicts TEXT,
+    error TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_merge_operations_task
+    ON task_merge_operations(project_id, task_id, started_at);
 CREATE TABLE IF NOT EXISTS project_limits (
     project_id TEXT PRIMARY KEY REFERENCES projects(id),
     cost_budget REAL,
@@ -239,12 +257,14 @@ pub async fn gate(
     gate_with_reserved_attempt(pool, project_id, task_id, false).await
 }
 
-/// The running continuation already owns one persisted dispatch reservation.
+/// Continuation entry points share the same gate. The reservation flag no
+/// longer affects the task limit: it counts verifier rejections, which a
+/// running execution does not change.
 pub async fn gate_with_reserved_attempt(
     pool: &SqlitePool,
     project_id: &str,
     task_id: Option<&str>,
-    reserved: bool,
+    _reserved: bool,
 ) -> Result<Option<String>> {
     let config = limits(pool, project_id).await?;
     let (cost, unknown): (f64, i64) = sqlx::query_as(
@@ -256,15 +276,14 @@ pub async fn gate_with_reserved_attempt(
         )));
     }
     if let (Some(task_id), Some(limit)) = (task_id, config.task_attempt_limit) {
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM dispatches WHERE task_id = ? AND role = 'executor'",
-        )
-        .bind(task_id)
-        .fetch_one(pool)
-        .await?;
-        if count.saturating_sub(i64::from(reserved)) >= limit {
+        let rejections: i64 = sqlx::query_scalar("SELECT rejections FROM tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(0);
+        if rejections >= limit {
             return Ok(Some(format!(
-                "任务自动执行尝试已达到上限 {limit}，累计 {count} 次；请提高限制后继续"
+                "任务已被验收退回 {rejections} 次，达到上限 {limit}；请提高限制后继续"
             )));
         }
     }
@@ -329,6 +348,7 @@ pub fn validate_evidence(
     artifact_version: &Value,
 ) -> Result<(), String> {
     let result = crate::domain::extract_json(raw).ok_or("验收结果不是 JSON")?;
+    let passed = result.get("result").and_then(Value::as_str) == Some("pass");
     let evidence = result.get("evidence").ok_or("验收缺少 evidence 证据对象")?;
     if evidence.get("contract_id") != contract.get("id") {
         return Err("验收证据引用了错误的交付契约版本".into());
@@ -370,7 +390,7 @@ pub fn validate_evidence(
         {
             return Err(format!("验收条目必须说明实际检查方法及结果：{criterion}"));
         }
-        if result.get("pass").and_then(Value::as_bool) == Some(true) && item["passed"] != true {
+        if passed && item["passed"] != true {
             return Err("验收结论通过，但存在未通过的验收条目".into());
         }
     }
@@ -385,14 +405,22 @@ mod tests {
     fn live_verdicts_require_versioned_evidence_and_actual_checks() {
         let contract = json!({"id": 7});
         let criteria = vec!["报告可读".to_string()];
-        assert!(validate_evidence(r#"{"pass":true}"#, &contract, &criteria, &Value::Null).is_err());
-        let mut result = json!({"pass": true, "evidence": {"contract_id": 7,
+        assert!(
+            validate_evidence(r#"{"result":"pass"}"#, &contract, &criteria, &Value::Null).is_err()
+        );
+        let mut result = json!({"result": "pass", "evidence": {"contract_id": 7,
             "artifact_version": "abc", "artifacts": ["report.md"], "risks": [], "human_checks": [],
             "criteria": [{"criterion": "报告可读", "passed": true,
                 "checks": [{"method": "读取 report.md", "result": "包含结论与引用"}]}]}});
         assert!(
             validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")).is_ok()
         );
+        result["evidence"]["criteria"][0]["passed"] = json!(false);
+        assert_eq!(
+            validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")),
+            Err("验收结论通过，但存在未通过的验收条目".into())
+        );
+        result["evidence"]["criteria"][0]["passed"] = json!(true);
         result["evidence"]["criteria"][0]["checks"] = json!([]);
         assert!(
             validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")).is_err()
@@ -463,11 +491,18 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        // The limit counts verifier rejections, not executor dispatches: two
+        // dispatches alone stay under the limit of two.
+        assert!(gate(&pool, "p", Some("t")).await.unwrap().is_none());
+        sqlx::query("UPDATE tasks SET rejections = 2 WHERE id = 't'")
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(gate(&pool, "p", Some("t"))
             .await
             .unwrap()
             .unwrap()
-            .contains("尝试"));
+            .contains("退回"));
         pool.close().await;
         for attempt in 0..20 {
             match tokio::fs::remove_dir_all(&root).await {

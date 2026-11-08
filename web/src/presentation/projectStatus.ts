@@ -188,7 +188,7 @@ export function projectGuidance(input: ProjectStatusInput): ProjectGuidance {
         "success",
         "待验收",
         "验收报告",
-        "项目报告已生成，请阅读后通过、提交意见、要求重写或重新规划。",
+        "项目报告已生成，请阅读后通过、提问、要求重写或重新规划。",
         null,
         { tab: "report", action: "去验收报告" },
       );

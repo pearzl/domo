@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ProjectSummary } from "../types";
+import type { AttentionAction, ProjectSummary } from "../types";
 import { attentionItems } from "./attention";
 
 const NOW = Date.parse("2026-01-10T12:00:00Z");
@@ -67,5 +67,42 @@ describe("attentionItems", () => {
     );
     expect(items).toHaveLength(1);
     expect(items[0].waitingMs).toBe(0);
+  });
+});
+
+describe("attentionItems 按影响排序", () => {
+  function item(overrides: Partial<AttentionAction> & { id: string }): AttentionAction {
+    return { kind: "blocked", task: null, reason: null,
+      since: "2026-01-10T10:00:00Z", affected_tasks: 0,
+      blocks_milestone: false, blocks_summary: false, project_advancing: true,
+      ...overrides };
+  }
+
+  it("阻挡里程碑或项目总结的事项优先，同影响再看受影响后继数量", () => {
+    const items = attentionItems(
+      [project({ attention_items: [
+        item({ id: "old-plain", since: "2026-01-10T08:00:00Z", affected_tasks: 5 }),
+        item({ id: "summary-many", blocks_summary: true, affected_tasks: 3 }),
+        item({ id: "summary-few", blocks_summary: true, affected_tasks: 1 }),
+      ] })],
+      NOW,
+    );
+    expect(items.map((entry) => entry.id)).toEqual([
+      "summary-many",
+      "summary-few",
+      "old-plain",
+    ]);
+  });
+
+  it("影响相同再按等待时长倒序，项目无法推进的排在同影响的前面", () => {
+    const items = attentionItems(
+      [project({ attention_items: [
+        item({ id: "advancing-old", since: "2026-01-10T08:00:00Z" }),
+        item({ id: "stuck-new", project_advancing: false, since: "2026-01-10T11:00:00Z" }),
+      ] })],
+      NOW,
+    );
+    expect(items.map((entry) => entry.id)).toEqual(["stuck-new", "advancing-old"]);
+    expect(items[0].blocksSummary).toBe(false);
   });
 });

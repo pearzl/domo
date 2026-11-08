@@ -37,6 +37,11 @@ pub fn task_worktree(workspace: &Path, task_seq: i64) -> PathBuf {
     workspace.join("tasks").join(task_seq.to_string())
 }
 
+/// 任务交付合入的隔离重放工作区：合入在这里生成候选提交，冲突现场保留在这里。
+pub fn merge_worktree(workspace: &Path, task_seq: i64) -> PathBuf {
+    workspace.join("merge").join(task_seq.to_string())
+}
+
 pub fn verify_worktree(workspace: &Path, task_seq: i64, job_id: &str) -> PathBuf {
     workspace
         .join("verify")

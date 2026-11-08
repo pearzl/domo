@@ -20,8 +20,6 @@ import json
 import os
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime
 
 from harness import (
@@ -30,6 +28,7 @@ from harness import (
     ensure_server_built,
     init_repo,
     process_alive,
+    raw_call,
     temp_root,
     wait_for,
 )
@@ -104,7 +103,7 @@ def main():
                                 server.base,
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):
@@ -114,18 +113,10 @@ def main():
                 return api(server.base, method, path, data)
 
             def expect_error(method, path, data=None):
-                body = json.dumps(data).encode() if data is not None else None
-                request = urllib.request.Request(
-                    server.base + path,
-                    data=body,
-                    method=method,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        raise AssertionError(f"{method} {path} 应被拒绝，实际 {response.status}")
-                except urllib.error.HTTPError as error:
-                    return error.code
+                status, _ = raw_call(server.base, method, path, data)
+                if status < 400:
+                    raise AssertionError(f"{method} {path} 应被拒绝，实际 {status}")
+                return status
 
             def wait_project(project_id, predicate, label, timeout=90):
                 def check():
@@ -415,7 +406,11 @@ def main():
                 f"/api/projects/{queue_id}/tasks/{t2['id']}/resume",
                 {},
             )
-            assert task_by_key(resumed, "T2")["status"] == "queued", resumed["tasks"]
+            # 恢复即重新入队；并发负载下这一拍也可能已被调度，按两种状态都接受。
+            resumed_task = task_by_key(resumed, "T2")
+            assert resumed_task["status"] in ("queued", "running"), resumed_task
+            if resumed_task["status"] == "queued":
+                assert resumed_task["queue_position"] is not None, resumed_task
             detail = wait_project_done(queue_id, "恢复暂停任务后项目完成")
             executor_order = [
                 job["task_id"]

@@ -235,7 +235,18 @@ pub(super) async fn handle_executor_failure(
     let pause = task_pause_intent(state, &task.id).await?;
     let attempts = domain::task_failure_attempts(task.attempts, kind);
     // Protocol errors have consumed the job's separate correction budget.
-    let mut blocked = kind == FailureKind::Protocol || (kind == FailureKind::Task && attempts >= 3);
+    // 连续失败预算用尽后，只有确实无人可换才阻塞；有可用 Agent 时继续换人重试。
+    let mut blocked = kind == FailureKind::Protocol;
+    if domain::counts_consecutive_failure(kind) && attempts >= 3 {
+        blocked = !has_usable_agent(
+            state,
+            &project.id,
+            ROLE_EXECUTOR,
+            Some(&agent.id),
+            Some(task),
+        )
+        .await?;
+    }
     if kind.is_agent_failure()
         && effect.switch
         && kind == FailureKind::Permanent

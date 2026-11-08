@@ -32,7 +32,7 @@ from harness import (
 def main():
     with temp_root("domo-project-merge-") as temp:
         repos = {}
-        for name in ("ok", "dirty", "conflict", "loose"):
+        for name in ("ok", "dirty", "conflict", "loose", "manual"):
             repo = temp / name
             init_repo(repo)
             (repo / "README.md").write_text(f"base {name}\n", encoding="utf-8")
@@ -56,6 +56,7 @@ def main():
         repo_dirty = repos["dirty"]
         repo_conflict = repos["conflict"]
         repo_loose = repos["loose"]
+        repo_manual = repos["manual"]
 
         # loose 仓库的 base 分支没有被任何 worktree 检出，合入走引用更新。
         git(["branch", "release", "main"], repo_loose)
@@ -256,59 +257,29 @@ def main():
             assert summary["merged_at"] == merged_at, summary
             assert summary["attention_items"] == [], summary
 
-            # ---- 合入后追加任务：旧合入记录失效，重新提供合入入口 ----------------
-            print("--> 合入后追加任务")
-            server.call(
-                "POST",
-                f"/api/projects/{project_id}/tasks",
-                {
-                    "key": "M1",
-                    "title": "追加任务",
-                    "description": "在 domo_mock/M1.txt 写入追加内容。",
-                    "acceptance": ["domo_mock/M1.txt 存在且包含 M1"],
-                    "deps": [],
-                    "milestone": False,
-                },
-            )
-            reopened = wait_project(
-                project_id,
-                lambda d: d["project"]["stage"] == "summarizing"
-                and bool(d["project"]["report"]),
-                "追加任务后的报告",
-            )
-            assert reopened["project"]["merged_at"] is None, reopened["project"]
-            assert reopened["merged_into_base"] is False, reopened
-            server.call(
-                "POST",
-                f"/api/projects/{project_id}/report",
-                {"action": "accept", "feedback": None},
-            )
-            completed_again = wait_project(
-                project_id,
-                lambda d: d["project"]["stage"] == "completed",
-                "追加任务后完成",
-            )
-            assert completed_again["project"]["merged_at"] is None, completed_again["project"]
-            assert completed_again["merged_into_base"] is False, completed_again
-            again = server.call("POST", f"/api/projects/{project_id}/merge")
-            assert again["status"] == "merged", again
-            after_again = server.call("GET", f"/api/projects/{project_id}")
-            assert after_again["merged_into_base"] is True, after_again
+            # 计划是任务的唯一来源：完成项目不能再追加任务，因此不存在“追加后合入
+            # 记录失效”的入口（人工加任务入口已按设计记录移除）。
+            try:
+                server.call("POST", f"/api/projects/{project_id}/tasks", {"key": "M1"})
+            except AssertionError as error:
+                assert "404" in str(error), error
+            else:
+                raise AssertionError("完成项目不应支持追加任务")
 
             # ---- 外部合入后隐藏合入入口 ------------------------------------------
             print("--> 外部合入检测")
-            manual = complete_task_project(repo_ok, "ManualMerged")
+            manual = complete_task_project(repo_manual, "ManualMerged")
             manual_id = manual["project"]["id"]
             manual_branch, manual_head, _ = branch_heads(manual)
             assert manual["merged_into_base"] is False, manual
             assert not manual["project"]["merged_at"], manual["project"]
-            git(["merge", "--ff-only", manual_branch], repo_ok)
+            git(["merge", "--ff-only", manual_branch], repo_manual)
             manual_after = server.call("GET", f"/api/projects/{manual_id}")
             assert manual_after["merged_into_base"] is True, manual_after
             assert not manual_after["project"]["merged_at"], manual_after["project"]
             manual_result = server.call("POST", f"/api/projects/{manual_id}/merge")
             assert manual_result["status"] == "up_to_date", manual_result
-            assert git(["rev-parse", "main"], repo_ok).strip() == manual_head
+            assert git(["rev-parse", "main"], repo_manual).strip() == manual_head
 
             # ---- base 未被 worktree 检出时更新引用 -------------------------------
             print("--> base 未检出时更新引用")
@@ -356,13 +327,14 @@ def main():
             conflict_branch, conflict_project_head, conflict_worktree = branch_heads(detail)
 
             os.makedirs(os.path.join(repo_conflict, "domo_mock"), exist_ok=True)
+            # 冲突必须落在双方都改过的文件上：mock 执行者写的是 domo_mock/T1.txt。
             with open(
-                os.path.join(repo_conflict, "domo_mock", "direct.txt"),
+                os.path.join(repo_conflict, "domo_mock", "T1.txt"),
                 "w",
                 encoding="utf-8",
             ) as handle:
                 handle.write("base conflict\n")
-            git(["add", "domo_mock/direct.txt"], repo_conflict)
+            git(["add", "domo_mock/T1.txt"], repo_conflict)
             git(
                 [
                     "-c",
@@ -380,7 +352,7 @@ def main():
 
             bad = expect_bad("POST", f"/api/projects/{conflict_id}/merge")
             assert "冲突" in bad, bad
-            assert "domo_mock/direct.txt" in bad, bad
+            assert "domo_mock/T1.txt" in bad, bad
 
             assert git(["rev-parse", "main"], repo_conflict).strip() == conflict_base_before
             assert (

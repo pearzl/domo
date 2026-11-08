@@ -57,7 +57,22 @@ pub(super) async fn list_artifacts(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let project = require_project(&state, &id).await?;
-    Ok(Json(resources::artifact_snapshot(&state, &project).await?))
+    let mut snapshot = resources::artifact_snapshot(&state, &project).await?;
+    // 任务验收并完成交付后登记才作为成果展示；未通过任务的登记不作为成果。
+    let delivered: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM tasks WHERE project_id = ? AND stage = ?")
+            .bind(&id)
+            .bind(TASK_STAGE_COMPLETED)
+            .fetch_all(&state.db)
+            .await?;
+    if let Some(items) = snapshot.get_mut("items").and_then(Value::as_array_mut) {
+        items.retain(|item| {
+            item.get("task_id")
+                .and_then(Value::as_str)
+                .is_none_or(|task| delivered.iter().any(|id| id == task))
+        });
+    }
+    Ok(Json(snapshot))
 }
 
 #[derive(Default, Deserialize)]
@@ -234,14 +249,22 @@ pub(super) async fn request_merge(
     sqlx::query("INSERT INTO merge_requests(project_id, agent_id, state, base_commit, project_commit, requested_at) VALUES(?, ?, 'waiting', ?, ?, ?) \
         ON CONFLICT(project_id) DO UPDATE SET agent_id = excluded.agent_id, state = 'waiting', job_id = NULL, error = NULL, \
         base_commit = excluded.base_commit, project_commit = excluded.project_commit, requested_at = excluded.requested_at")
-        .bind(&id).bind(&agent.id).bind(base).bind(tip).bind(now()).execute(&state.db).await?;
-    crate::events::emit(
+        .bind(&id).bind(&agent.id).bind(&base).bind(&tip).bind(now()).execute(&state.db).await?;
+    crate::events::emit_job_payload(
         &state.db,
         &state.bus,
         Some(&id),
         None,
+        None,
         "merge_assistance_requested",
         format!("用户确认风险，由人工指定 {} 处理合入冲突", agent.name),
+        Some(json!({
+            "operator": "user",
+            "risk_confirmed": request.risk_confirmed,
+            "forced_agent_id": agent.id,
+            "base_commit": base,
+            "project_commit": tip,
+        })),
     )
     .await;
     state.notify_scheduler();
@@ -272,16 +295,17 @@ pub(super) async fn cancel_merge(
     let project = require_project(&state, &id).await?;
     let job: Option<String> = sqlx::query_scalar("SELECT job_id FROM merge_requests WHERE project_id = ? AND state IN ('waiting', 'running')")
         .bind(&id).fetch_optional(&state.db).await?.flatten();
-    if let Some(job) = job {
+    // 先落取消意图，再杀进程：被终止的作业结算不回写取消结果。
+    let canceled = sqlx::query("UPDATE merge_requests SET state = 'canceled', error = '用户停止处理，保留现场' WHERE project_id = ? AND state IN ('waiting', 'running')")
+        .bind(&id).execute(&state.db).await?;
+    if let Some(job) = job.filter(|_| canceled.rows_affected() != 0) {
         crate::agents::kill_job_dir(&crate::paths::job_dir(
             std::path::Path::new(&project.workspace),
             &job,
         ));
-        sqlx::query("UPDATE jobs SET status = 'canceled', error = '用户停止合入冲突处理，保留文件现场', finished_at = ? WHERE id = ? AND status = 'running'")
+        sqlx::query("UPDATE jobs SET status = 'canceled', error = '用户停止合入冲突处理，保留文件现场', finished_at = ? WHERE id = ? AND status IN ('running', 'failed')")
             .bind(now()).bind(job).execute(&state.db).await?;
     }
-    sqlx::query("UPDATE merge_requests SET state = 'canceled', error = '用户停止处理，保留现场' WHERE project_id = ? AND state IN ('waiting', 'running')")
-        .bind(&id).execute(&state.db).await?;
     sqlx::query("UPDATE dispatch_queue SET state = 'obsolete' WHERE project_id = ? AND role = 'merge_conflict' AND state = 'waiting'")
         .bind(&id).execute(&state.db).await?;
     state.notify_scheduler();

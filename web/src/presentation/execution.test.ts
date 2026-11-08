@@ -23,6 +23,7 @@ function project(overrides: Partial<Project> = {}): Project {
     base_branch: "main",
     branch: "domo/p-1",
     workspace: "/ws",
+    workspace_type: "git",
     stage: "executing",
     status: "running",
     blocked_reason: null,

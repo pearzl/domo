@@ -55,9 +55,35 @@ def git(args, cwd, check=True):
     return run(["git", *args], cwd=cwd, check=check).stdout
 
 
+def _server_binary_is_fresh():
+    """True when the debug binary is newer than every Rust source and manifest."""
+    if not SERVER_BIN.exists():
+        return False
+    try:
+        binary_mtime = SERVER_BIN.stat().st_mtime
+    except OSError:
+        return False
+    candidates = [SERVER_DIR / "Cargo.toml", SERVER_DIR / "Cargo.lock"]
+    for pattern in ("src/**/*.rs", "build.rs"):
+        candidates.extend(SERVER_DIR.glob(pattern))
+    for path in candidates:
+        try:
+            if path.stat().st_mtime > binary_mtime:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def ensure_server_built():
     global _built
     if _built:
+        return
+    # Each test runs in its own process, so this check is per-process: skip the
+    # build entirely when the binary is already up to date. Parallel runs would
+    # otherwise queue on cargo's build lock once per test.
+    if os.environ.get("DOMO_TEST_FORCE_BUILD") != "1" and _server_binary_is_fresh():
+        _built = True
         return
     if shutil.which("cargo") is None:
         raise AssertionError("cargo not found in PATH")
@@ -112,21 +138,43 @@ def init_repo(path):
     )
 
 
-def call(base, method, path, data=None):
+# Windows 上并发用例不断向 127.0.0.1 建连会把本地端口耗到 WSAEADDRINUSE
+# (10048)，报错发生在建连之前，请求根本没发出去，因此可以直接重试。
+CONNECT_ERRNOS = {10048, 10055, 10061, 111, 99}
+
+
+def connect_retryable(error):
+    reason = getattr(error, "reason", None)
+    code = getattr(reason, "errno", None) or getattr(error, "errno", None)
+    return code in CONNECT_ERRNOS
+
+
+def raw_call(base, method, path, data=None, retries=60):
+    """Sends one request and returns (status, body text) without raising."""
     body = json.dumps(data).encode() if data is not None else None
-    request = urllib.request.Request(
+    message = urllib.request.Request(
         base + path,
         data=body,
         method=method,
         headers={"Content-Type": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read()
-            return json.loads(raw) if raw else None
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace")
-        raise AssertionError(f"{method} {path} -> {error.code}: {detail}") from error
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(message, timeout=60) as response:
+                return response.status, response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode("utf-8", errors="replace")
+        except urllib.error.URLError as error:
+            if attempt + 1 >= retries or not connect_retryable(error):
+                raise
+            time.sleep(min(0.05 * (attempt + 1), 1.0))
+
+
+def call(base, method, path, data=None):
+    status, body = raw_call(base, method, path, data)
+    if status >= 400:
+        raise AssertionError(f"{method} {path} -> {status}: {body}")
+    return json.loads(body) if body else None
 
 
 def wait_for(check, label, timeout=120):
@@ -181,6 +229,7 @@ class Server:
     def __init__(self, root, env=None, port=None):
         self.root = Path(root)
         self.port = port or free_port()
+        self.port_fixed = port is not None
         self.base = f"http://127.0.0.1:{self.port}"
         self.env = {key: str(value) for key, value in (env or {}).items()}
         self.process = None
@@ -191,6 +240,20 @@ class Server:
 
     def start(self, timeout=60):
         ensure_server_built()
+        # 并行用例各自挑选空闲端口，仍可能撞车；自动端口撞车时换一个重来。
+        for attempt in range(3):
+            try:
+                self._spawn(timeout)
+                return self
+            except AssertionError:
+                if self.port_fixed or attempt == 2 or self.process.poll() is None:
+                    raise
+                self._close_logs()
+                self.port = free_port()
+                self.base = f"http://127.0.0.1:{self.port}"
+        raise AssertionError("server did not start")
+
+    def _spawn(self, timeout):
         env = os.environ.copy()
         env.update(
             {
@@ -217,7 +280,6 @@ class Server:
             **kwargs,
         )
         self._wait_health(timeout)
-        return self
 
     def _wait_health(self, timeout):
         deadline = time.time() + timeout

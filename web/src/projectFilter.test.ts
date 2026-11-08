@@ -26,6 +26,7 @@ function project(
     repo_path: "/repo",
     base_branch: "main",
     branch: `domo/${id}`,
+    workspace_type: "git",
     stage: "executing",
     status: "running",
     blocked_reason: null,

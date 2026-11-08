@@ -350,6 +350,7 @@ pub(super) async fn update_project_agent(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            crate::db::compact_project_pool(&state.db, &project_id, &role).await?;
         }
     }
     if let Some(enabled) = request.enabled {
@@ -532,6 +533,7 @@ pub(super) async fn update_task_agent(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            crate::db::compact_task_pool(&state.db, &task.id, &role).await?;
         }
     }
     if let Some(enabled) = request.enabled {

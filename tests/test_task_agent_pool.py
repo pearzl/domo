@@ -17,10 +17,15 @@
 
 import json
 import time
-import urllib.error
-import urllib.request
 
-from harness import Server, ensure_server_built, init_repo, temp_root, wait_for
+from harness import (
+    Server,
+    ensure_server_built,
+    init_repo,
+    raw_call,
+    temp_root,
+    wait_for,
+)
 
 
 def main():
@@ -77,27 +82,19 @@ def main():
                             return server.call(
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         time.sleep(0.1)
                     return server.call("GET", f"/api/projects/{project_id}")
                 return server.call(method, path, data)
 
             def expect_error(method, path, data=None):
-                body = json.dumps(data).encode() if data is not None else None
-                request = urllib.request.Request(
-                    server.base + path,
-                    data=body,
-                    method=method,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        raise AssertionError(
-                            f"{method} {path} 应被拒绝，实际返回 {response.status}"
-                        )
-                except urllib.error.HTTPError as error:
-                    return error.code
+                status, _ = raw_call(server.base, method, path, data)
+                if status < 400:
+                    raise AssertionError(
+                        f"{method} {path} 应被拒绝，实际返回 {status}"
+                    )
+                return status
 
             def wait_project(project_id, predicate, label, timeout=150):
                 def check():
@@ -137,19 +134,6 @@ def main():
                     [entry["agent_id"], entry["priority"], entry["enabled"]]
                     for entry in group["entries"]
                 ]
-
-            def add_task(project_id, key, deps=()):
-                return call(
-                    "POST",
-                    f"/api/projects/{project_id}/tasks",
-                    {
-                        "key": key,
-                        "title": f"{key} 标题",
-                        "description": f"{key} 描述",
-                        "acceptance": ["产物存在"],
-                        "deps": list(deps),
-                    },
-                )
 
             def wait_t1_executor_running(project_id, label):
                 return wait_project(
@@ -287,15 +271,6 @@ def main():
             ] == [low["id"], high["id"]], task_pool_role(
                 snap_id, t2["id"], "executor"
             )
-            new_task = add_task(snap_id, "T3", deps=["T2"])
-            snapshot_t3 = [
-                entry["agent_id"]
-                for entry in task_pool_role(
-                    snap_id, new_task["id"], "executor"
-                )["entries"]
-                if entry["agent_id"] in (high["id"], low["id"])
-            ]
-            assert snapshot_t3 == [low["id"], high["id"]], snapshot_t3
             project_executor = pool_role(snap_id, "executor")
             state["project_executor"] = summarize(project_executor)
 

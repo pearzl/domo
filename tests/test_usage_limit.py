@@ -103,7 +103,7 @@ def main():
                             return server.call(
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):

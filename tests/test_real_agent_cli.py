@@ -157,7 +157,7 @@ def main():
                             call(
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         except AssertionError as error:
                             if "请稍后再确认" not in str(error):

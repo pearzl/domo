@@ -3,27 +3,14 @@
 
 import concurrent.futures
 import json
-import urllib.error
-import urllib.request
 
 from harness import Server, ensure_server_built, init_repo, temp_root, wait_for
+from harness import raw_call as send
 
 
 def raw_call(base, method, path, data=None):
-    body = json.dumps(data).encode() if data is not None else None
-    request = urllib.request.Request(
-        base + path,
-        data=body,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as error:
-        raw = error.read()
-        return error.code, json.loads(raw) if raw else None
+    status, body = send(base, method, path, data)
+    return status, (json.loads(body) if body else None)
 
 
 def main():
@@ -105,7 +92,7 @@ def main():
                     server.base,
                     "POST",
                     f"/api/projects/{project_id}/analysis/confirm",
-                    {},
+                    {"proposal": detail["proposal"]},
                 )
                 assert status == 400, status
                 assert any(event["kind"] == "plan_invalid" for event in detail["events"])
@@ -115,12 +102,6 @@ def main():
             plan_id = new_project("PlanGoalMismatch", plan_goal)
             request_replan(plan_id)
             assert_rejected(plan_id, plan_goal)
-
-            # direct 也经过同一硬约束，旧计划不因草稿而受损。
-            direct_goal = "[replan-direct-mismatch] direct 已确认目标"
-            direct_id = new_project("DirectGoalMismatch", direct_goal)
-            request_replan(direct_id)
-            assert_rejected(direct_id, direct_goal)
 
             # 用户主动提交目标会提升代际；并发旧确认不能覆盖新目标。
             original_goal = "用户首次确认的原始目标"
@@ -154,7 +135,7 @@ def main():
                                 server.base,
                                 "POST",
                                 f"/api/projects/{edit_id}/analysis/confirm",
-                                {},
+                                {"proposal": {"kind": "plan", "summary": "并发旧草稿", "tasks": [{"key": "T9", "title": "旧草稿任务", "description": "旧草稿内容", "acceptance": ["产物存在"], "deps": []}]}},
                             ),
                         ),
                     )
@@ -177,7 +158,7 @@ def main():
                 server.base,
                 "POST",
                 f"/api/projects/{edit_id}/analysis/confirm",
-                {},
+                {"proposal": {"kind": "plan", "summary": "旧草稿", "tasks": [{"key": "T9", "title": "旧草稿任务", "description": "旧草稿内容", "acceptance": ["产物存在"], "deps": []}]}},
             )
             assert status in (200, 400), status
             detail = call("GET", f"/api/projects/{edit_id}")

@@ -29,6 +29,8 @@ pub enum GitError {
     SquashFailed { detail: String },
     #[error("合并目标工作区有未提交改动，保留现场: {path}")]
     DirtyMergeTarget { path: String },
+    #[error("任务 {task} 上一次合入未恢复，引用或文件现场需人工确认后才能再次合入: {detail}")]
+    MergeRecoveryRequired { task: String, detail: String },
     #[error("执行 git merge {branch} 失败: {cause}")]
     MergeProbeIo {
         branch: String,
@@ -364,40 +366,46 @@ fn summarize_numstat(raw: &str, limit: usize) -> String {
     clipped
 }
 
-pub async fn reset_hard(dir: &Path) -> GitResult<()> {
-    run_git(dir, &["reset", "--hard", "HEAD"]).await?;
-    run_git(dir, &["clean", "-fd"]).await?;
-    Ok(())
-}
-
-pub async fn squash_merge(project_ws: &Path, task_branch: &str, message: &str) -> GitResult<bool> {
-    if !status_porcelain(project_ws).await?.trim().is_empty() {
-        return Err(GitError::DirtyMergeTarget {
-            path: project_ws.display().to_string(),
-        });
-    }
-    let merge = Command::new("git")
+/// Replays `branch` onto the worktree's current commit as staged changes, so the
+/// caller can create one candidate commit. A conflict leaves the markers and the
+/// unmerged index entries in the worktree instead of aborting the scene.
+pub async fn squash_replay(dir: &Path, branch: &str) -> GitResult<()> {
+    let output = Command::new("git")
         .arg("-C")
-        .arg(project_ws)
-        .args(["merge", "--squash", task_branch])
+        .arg(dir)
+        .args(["merge", "--squash", branch])
         .output()
         .await
         .map_err(|cause| GitError::SquashProbeIo { cause })?;
-    if !merge.status.success() {
-        let detail = format!(
-            "{}{}",
-            String::from_utf8_lossy(&merge.stdout),
-            String::from_utf8_lossy(&merge.stderr)
-        );
-        let _ = reset_hard(project_ws).await;
-        return Err(GitError::SquashFailed {
+    if output.status.success() {
+        return Ok(());
+    }
+    let conflicts = run_git(dir, &["diff", "--name-only", "--diff-filter=U"])
+        .await
+        .unwrap_or_default();
+    let files: Vec<&str> = conflicts
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let detail = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if files.is_empty() {
+        return Err(GitError::MergeWithoutConflicts {
+            branch: branch.to_string(),
             detail: detail.trim().to_string(),
         });
     }
-    if status_porcelain(project_ws).await?.trim().is_empty() {
-        return Ok(false);
-    }
-    commit_all(project_ws, message).await
+    Err(GitError::SquashFailed {
+        detail: format!("冲突文件：{}。{}", files.join("、"), detail.trim()),
+    })
+}
+
+pub async fn head_of(dir: &Path) -> GitResult<String> {
+    commit_of(dir, "HEAD").await
 }
 
 /// Starts merging `branch` into the worktree's current branch without creating
@@ -741,38 +749,6 @@ detached
         assert_eq!(
             archive_ref("domo-task/demo"),
             "refs/domo-archive/heads/domo-task/demo"
-        );
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[tokio::test]
-    async fn squash_merge_preserves_dirty_target_and_source_refs() {
-        let repo = std::env::temp_dir().join(format!("domo-git-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]).await.unwrap();
-        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
-        commit_all(&repo, "initial").await.unwrap();
-        run_git(&repo, &["checkout", "-b", "child"]).await.unwrap();
-        std::fs::write(repo.join("shared.txt"), "child\n").unwrap();
-        commit_all(&repo, "child change").await.unwrap();
-        let child = commit_of(&repo, "child").await.unwrap();
-        run_git(&repo, &["checkout", "main"]).await.unwrap();
-        let parent = commit_of(&repo, "main").await.unwrap();
-        std::fs::write(repo.join("shared.txt"), "parent unsaved\n").unwrap();
-        std::fs::write(repo.join("untracked.txt"), "keep").unwrap();
-        assert!(matches!(
-            squash_merge(&repo, "child", "merge").await,
-            Err(GitError::DirtyMergeTarget { .. })
-        ));
-        assert_eq!(commit_of(&repo, "main").await.unwrap(), parent);
-        assert_eq!(commit_of(&repo, "child").await.unwrap(), child);
-        assert_eq!(
-            std::fs::read_to_string(repo.join("shared.txt")).unwrap(),
-            "parent unsaved\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
-            "keep"
         );
         let _ = std::fs::remove_dir_all(&repo);
     }

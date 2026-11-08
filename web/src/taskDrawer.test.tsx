@@ -106,6 +106,7 @@ function detail(tasks: Task[], jobs: JobSummary[] = []): ProjectDetail {
     },
     tasks,
     jobs,
+    events: [],
     agents: [],
   } as unknown as ProjectDetail;
 }
@@ -454,5 +455,43 @@ describe("TaskDrawer 作业记录", () => {
     expect(details).toContain('class="job-block job-prompt drawer-fold"');
     expect(details).not.toContain("open");
     expect(markup).toContain("PROMPT_LINE");
+  });
+});
+
+describe("任务抽屉的后继与事件", () => {
+  it("按依赖反推后继，并保留任务自己的事件时间线", () => {
+    const current = task({ key: "T1" });
+    const downstream = task({
+      id: "t2",
+      seq: 2,
+      key: "T2",
+      title: "下游任务",
+      deps: ["T1"],
+    });
+    const base = detail([current, downstream]);
+    base.events = [
+      { id: 1, project_id: "p1", task_id: "t1", job_id: null,
+        kind: "task_completed", message: "任务 T1 完成", message_length: 7,
+        message_truncated: false, created_at: "2026-01-10T10:00:00Z" },
+    ];
+    const markup = renderToStaticMarkup(
+      <TaskDrawer
+        task={current}
+        detail={base}
+        onClose={() => {}}
+        onRetry={() => {}}
+        onRetryJob={() => {}}
+        onSaveGuidance={async () => true}
+        onToggleMilestone={() => {}}
+        onRefresh={async () => {}}
+        archived={false}
+        busy={false}
+        agentName={() => "—"}
+      />,
+    );
+    expect(markup).toContain("后继");
+    expect(markup).toContain("T2 下游任务");
+    expect(markup).toContain("事件（1）");
+    expect(markup).toContain("任务 T1 完成");
   });
 });

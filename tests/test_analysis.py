@@ -137,7 +137,11 @@ def main():
             assert proposal["proposal"]["tasks"], proposal["proposal"]
             assert proposal["tasks"] == [], proposal["tasks"]
             assert [item["kind"] for item in project_summary(questions["id"])["attention_items"]] == ["confirm"]
-            call("POST", f"/api/projects/{questions['id']}/analysis/confirm", {})
+            call(
+                "POST",
+                f"/api/projects/{questions['id']}/analysis/confirm",
+                {"proposal": proposal["proposal"]},
+            )
             planned = wait_project(
                 questions["id"],
                 lambda detail: detail["project"]["stage"] in ("executing", "summarizing"),
@@ -167,7 +171,11 @@ def main():
             forced_ready = wait_proposal(forced["id"], "plan")
             assert forced_ready["project"]["stage"] == "analysis", forced_ready["project"]
             assert forced_ready["project"]["status"] == "blocked", forced_ready["project"]
-            call("POST", f"/api/projects/{forced['id']}/analysis/confirm", {})
+            call(
+                "POST",
+                f"/api/projects/{forced['id']}/analysis/confirm",
+                {"proposal": forced_ready["proposal"]},
+            )
             wait_project(
                 forced["id"],
                 lambda detail: detail["project"]["stage"] in ("executing", "summarizing"),
@@ -197,7 +205,13 @@ def main():
             assert second["running"] is True, second
             assert len(second["stdout"]) > len(first["stdout"]), (first, second)
             wait_proposal(stream["id"], "plan")
-            final = call("GET", f"/api/jobs/{stream_job['id']}/output")
+
+            # 方案先就绪、作业再结算，等 running 翻转后再断言结束态。
+            def stream_finished():
+                view = call("GET", f"/api/jobs/{stream_job['id']}/output")
+                return view if not view["running"] else None
+
+            final = wait_for(stream_finished, "分段输出作业结束", 60)
             assert final["running"] is False, final
             assert "mock job" in final["stdout"], final
             assert "segment" in final["stdout"], final
@@ -228,7 +242,11 @@ def main():
                 proposed = wait_proposal(project_id, "plan")
                 assert len(proposed["proposal"]["tasks"]) == 1, proposed["proposal"]
                 assert proposed["tasks"] == [], proposed["tasks"]
-                call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+                call(
+                    "POST",
+                    f"/api/projects/{project_id}/analysis/confirm",
+                    {"proposal": proposed["proposal"]},
+                )
                 completed = wait_report(project_id)
                 assert len(completed["tasks"]) == 1, completed["tasks"]
                 assert completed["tasks"][0]["stage"] == "completed"

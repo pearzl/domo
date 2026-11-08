@@ -80,7 +80,7 @@ export function ProjectReportPanel({
             draftKey={feedbackDraftKey}
             rows={3}
             maxAutoGrowChars={520}
-            placeholder="对报告的意见（提交意见可多轮讨论；驳回时必须填写）。"
+            placeholder="对报告的提问（可多轮问答，不改变状态；驳回时必须填写）。"
             actions={
               <div className="button-row">
                 <button
@@ -95,7 +95,7 @@ export function ProjectReportPanel({
                   disabled={busy || !feedback.trim()}
                   onClick={() => onSubmitReport("comment")}
                 >
-                  提交意见
+                  提问
                 </button>
                 <button
                   className="secondary"

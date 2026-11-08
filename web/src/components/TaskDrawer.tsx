@@ -16,6 +16,7 @@ import {
   useVerificationHistory,
 } from "./TaskVerification";
 import { TaskAgentPoolPanel } from "./TaskAgentPoolPanel";
+import { EventTimeline } from "./EventTimeline";
 import { HumanAcceptancePanel } from "./HumanAcceptancePanel";
 import { ArbitrationPanel } from "./ArbitrationPanel";
 import { taskHistory } from "../presentation/taskHistory";
@@ -115,6 +116,9 @@ export function TaskDrawer({
       ? latestFailedJobId(jobs)
       : null;
   const children = detail.tasks.filter((item) => item.parent_id === task.id);
+  // 后继由依赖声明反推：任何依赖本任务 key 的任务都要等它完成。
+  const successors = detail.tasks.filter((item) => item.deps.includes(task.key));
+  const taskEvents = (detail.events ?? []).filter((event) => event.task_id === task.id);
   const parent = task.parent_id
     ? detail.tasks.find((item) => item.id === task.parent_id) ?? null
     : null;
@@ -151,6 +155,18 @@ export function TaskDrawer({
   const resultFirst = layout.lead === "result";
   const canControl =
     !archived && task.stage !== "completed" && task.status !== "canceled";
+  // 暂停分两层：项目级暂停与任务自身暂停。控制条只作用于任务，
+  // 因此必须说明“继续”解除的是哪一层。
+  const projectPaused =
+    detail.project.status === "paused" || detail.project.status === "pausing";
+  const pauseScopeText =
+    projectPaused && taskPaused
+      ? "项目级暂停与任务暂停同时生效：这里的“继续”只解除任务暂停，项目仍需在页头继续。"
+      : projectPaused
+        ? "当前是项目级暂停，任务随项目一起停下；如需单独推进该任务，请先在页头继续项目。"
+        : taskPaused
+          ? "当前是任务自身暂停：“继续”只恢复这个任务，不影响其他任务。"
+          : "任务未暂停；“暂停”只作用于本任务，项目级暂停在页头操作。";
   const canReorder = isReordableQueueTask(task, archived);
   const edge = queueSummary(reordableQueueIds(detail.tasks, archived), task.id);
   const titleId = useId();
@@ -265,6 +281,20 @@ export function TaskDrawer({
   );
   const historySection = (
     <TaskHistoryBlock history={history} onJumpToJob={jumpToJob} />
+  );
+  // 任务自己的事件时间线：阶段状态变更、裁决、验收证据与作业记录都在这里。
+  const eventsSection = (
+    <section>
+      <h3>事件（{taskEvents.length}）</h3>
+      <EventTimeline
+        events={taskEvents}
+        tasks={detail.tasks}
+        jobs={detail.jobs}
+        defaultFilter="all"
+        showFilters={false}
+        emptyText="该任务暂无事件"
+      />
+    </section>
   );
   const feedbackSection =
     hasVerifierFeedback(task) ? (
@@ -465,6 +495,14 @@ export function TaskDrawer({
     <section className="task-deps">
       <h3>依赖与位置</h3>
       {DEPS_PRIMARY_FIELDS.map(depsRow)}
+      <div className="kv">
+        <span>后继</span>
+        <span>
+          {successors.length
+            ? successors.map((item) => `${item.key} ${item.title}`).join("、")
+            : "无"}
+        </span>
+      </div>
       <details className="drawer-fold deps-fold">
         <summary>更多位置信息</summary>
         {depsFolded.map(depsRow)}
@@ -538,7 +576,8 @@ export function TaskDrawer({
     />
   );
   const controlSection = canControl ? (
-    <div className="task-control-bar">
+    <div className="task-control">
+      <div className="task-control-bar">
       {taskPaused ? (
         <button
           className="secondary"
@@ -595,6 +634,8 @@ export function TaskDrawer({
           </button>
         </>
       ) : null}
+      </div>
+      <p className="muted task-control-note">{pauseScopeText}</p>
     </div>
   ) : null;
   const milestoneSection = (
@@ -673,6 +714,8 @@ export function TaskDrawer({
         return <div key={key}>{guidanceSection}</div>;
       case "jobs":
         return <div key={key}>{jobsSection}</div>;
+      case "events":
+        return <div key={key}>{eventsSection}</div>;
       case "agentPool":
         return (
           <section className="drawer-config" key={key}>
@@ -710,8 +753,8 @@ export function TaskDrawer({
         <div className="drawer-body">
           <div className="badge-row">
             <TaskStateBadge stage={task.stage} status={task.status} />
-            {task.attempts ? <Badge tone="warn" title="调度使用的自动尝试计数，不等于历史执行轮次">自动尝试计数 {task.attempts}</Badge> : null}
-            {task.rejections ? <Badge tone="warn" title="任务快照中的拒绝计数，逐轮记录见验收摘要与历史">拒绝计数 {task.rejections}</Badge> : null}
+            {task.attempts ? <Badge tone="warn" title="本轮内的执行派发轮次，用于作业序号与审计；执行上限按验收退回次数判定">派发轮次 {task.attempts}</Badge> : null}
+            {task.rejections ? <Badge tone="warn" title="按验收退回累计，是任务执行上限的判据；逐轮记录见验收摘要与历史">验收退回 {task.rejections}</Badge> : null}
             {!resultFirst && task.last_failure_kind ? (
               <Badge tone="danger">
                 失败分类 ·{" "}

@@ -77,8 +77,16 @@ pub async fn cleanup_task(
                 .await?;
         for (id, status) in jobs {
             let dir = paths::job_dir(&workspace, &id);
-            if status == JOB_STATUS_RUNNING || crate::agents::job_process_alive(&dir) {
+            if status == JOB_STATUS_RUNNING {
                 return Ok(false);
+            }
+            if crate::agents::job_process_alive(&dir) {
+                // 取消任务的残留进程允许直接终止；确实杀不掉时留给下一轮清理。
+                crate::agents::kill_job_dir(&dir);
+                if crate::agents::job_process_alive(&dir) {
+                    tracing::info!(task = %task.id, job = %id, "取消任务的作业进程仍存活，跳过清理");
+                    return Ok(false);
+                }
             }
         }
     }

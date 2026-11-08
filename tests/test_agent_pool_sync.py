@@ -14,6 +14,7 @@
 """
 
 import sqlite3
+import time
 
 from harness import Server, ensure_server_built, init_repo, temp_root
 
@@ -24,11 +25,18 @@ def main():
         init_repo(repo)
         ensure_server_built()
 
-        with Server(temp, env={"DOMO_MOCK_DELAY_MS": "20"}) as server:
+        with Server(
+            temp,
+            env={
+                "DOMO_MOCK_DELAY_MS": "20",
+                # 执行作业长时间不结束，任务在同步断言期间保持未结束。
+                "DOMO_MOCK_EXECUTOR_DELAY_MS": "120000",
+            },
+        ) as server:
             def call(method, path, data=None):
                 return server.call(method, path, data)
 
-            def create_project(name):
+            def create_project(name, goal="池同步项目需要两个任务"):
                 return call(
                     "POST",
                     "/api/projects",
@@ -36,19 +44,23 @@ def main():
                         "name": name,
                         "repo_path": str(repo),
                         "base_branch": "main",
+                        "goal": goal,
+                        "confirm_mode": "auto",
                     },
                 )["project"]["id"]
 
-            def add_task(project_id, key):
-                return call(
-                    "POST",
-                    f"/api/projects/{project_id}/tasks",
-                    {
-                        "key": key,
-                        "title": f"{key} 标题",
-                        "description": f"{key} 描述",
-                        "acceptance": ["产物存在"],
-                    },
+            def plan_project(project_id):
+                """任务只能由规划者创建；执行者被环境变量放慢，保证任务保持未结束。"""
+                deadline = time.time() + 120
+                while time.time() < deadline:
+                    detail = call("GET", f"/api/projects/{project_id}")
+                    if len(detail["tasks"]) >= 2:
+                        return [
+                            task for task in detail["tasks"] if task["stage"] != "completed"
+                        ]
+                    time.sleep(0.1)
+                raise AssertionError(
+                    f"规划没有创建任务: {call('GET', f'/api/projects/{project_id}')}"
                 )
 
             def create_agent(name, roles, **extra):
@@ -80,9 +92,14 @@ def main():
             def enabled(entries):
                 return [entry["enabled"] for entry in entries]
 
+            # 内置默认团队是真实 CLI（未安装），停用后用一个 mock Agent 承担三个角色。
+            for agent in call("GET", "/api/agents"):
+                call("PATCH", f"/api/agents/{agent['id']}", {"enabled": False})
+            create_agent("Sync Runner", ["planner", "executor", "verifier"])
+
             active_project = create_project("SyncActive")
-            task_a = add_task(active_project, "T1")
-            task_b = add_task(active_project, "T2")
+            planned = plan_project(active_project)
+            task_a, task_b = planned[0], planned[1]
             archived_project = create_project("SyncArchived")
             call("POST", f"/api/projects/{archived_project}/archive?force=true")
 
@@ -132,6 +149,7 @@ def main():
             plain_agent = create_agent(
                 "No Sync",
                 ["planner", "executor", "verifier"],
+                add_to_existing_pools=False,
             )
             assert sync_agent["id"] in ids(project_pool(active_project)["planner"])
             assert plain_agent["id"] not in ids(project_pool(active_project)["planner"])

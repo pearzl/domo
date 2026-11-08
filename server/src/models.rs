@@ -38,10 +38,8 @@ pub const REPLAN_SOURCE_ACCEPTANCE: &str = "acceptance";
 pub const REPORT_MESSAGE_ROLE: &str = "review";
 
 pub const HUMAN_GATE_MILESTONE: &str = "milestone";
-pub const HUMAN_GATE_MILESTONE_REPLANNING: &str = "milestone_replanning";
 
 pub const MILESTONE_DISPOSITION_RETRY: &str = "retry";
-pub const MILESTONE_DISPOSITION_REPLAN: &str = "replan";
 
 pub const ARBITRATION_RETRY: &str = "retry";
 pub const ARBITRATION_SWITCH_AGENT: &str = "switch_agent";
@@ -378,7 +376,7 @@ pub struct ProjectRow {
     /// Current acceptance disposition; immutable job results retain its history.
     pub acceptance: Option<String>,
     pub acceptance_passed: i64,
-    #[serde(skip_serializing)]
+    /// 项目验收触发的自动重规划次数，用于展示剩余额度与阻塞原因。
     pub acceptance_round: i64,
     #[serde(skip_serializing)]
     pub acceptance_at: Option<String>,
@@ -479,7 +477,6 @@ pub struct JobRow {
     pub stderr: Option<String>,
     pub error: Option<String>,
     pub exit_code: Option<i64>,
-    pub pid: Option<i64>,
     pub failure_kind: Option<String>,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
@@ -756,6 +753,7 @@ pub struct JobView {
     pub stderr: Option<String>,
     pub error: Option<String>,
     pub exit_code: Option<i64>,
+    /// 进程标识来自作业目录的 pid 文件，不重复存库。
     pub pid: Option<i64>,
     pub failure_kind: Option<String>,
     pub failure_summary: Option<FailureSummary>,
@@ -896,8 +894,8 @@ pub struct CreateAgentRequest {
     pub model_args: Option<Vec<String>>,
     pub availability: Option<AvailabilityConfig>,
     pub usage_limit: Option<UsageLimitConfig>,
-    /// 创建时把该 Agent 追加到所有未归档项目及未结束任务的 Agent 池末尾。
-    #[serde(default)]
+    /// 创建时把该 Agent 追加到所有未归档项目及未结束任务的 Agent 池末尾；缺省为 true。
+    #[serde(default = "default_sync_pools")]
     pub add_to_existing_pools: bool,
 }
 
@@ -916,6 +914,15 @@ pub struct UpdateAgentRequest {
     pub availability: Option<Option<AvailabilityConfig>>,
     #[serde(default, deserialize_with = "deserialize_optional_json")]
     pub usage_limit: Option<Option<UsageLimitConfig>>,
+    /// 编辑时再次执行加入动作，把此前未加入的 Agent 补入现有项目与任务池。
+    /// 与创建共用同一开关，默认 `true`。
+    #[serde(default = "default_sync_pools")]
+    pub add_to_existing_pools: bool,
+}
+
+/// `add_to_existing_pools` 缺省为 true：注册 Agent 时默认同步到既有池。
+pub fn default_sync_pools() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]

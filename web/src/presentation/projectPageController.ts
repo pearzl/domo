@@ -5,7 +5,12 @@ import type { ProjectArchiveRefs, ProjectDetail } from "../types";
 import { api, errorMessage, subscribeEvents } from "../api";
 import { useDraftValue } from "../components/useDraft";
 import { verificationSignature } from "./taskSummary";
-import { filterTasks, type TaskFilter } from "./taskList";
+import {
+  filterTasks,
+  type TaskFilter,
+  type TaskMilestoneFilter,
+  type TaskStageFilter,
+} from "./taskList";
 import { resolveProjectTab } from "./projectLayout";
 import {
   readProjectView,
@@ -69,6 +74,8 @@ export function useProjectPageController({ id }: { id: string }) {
   /// 任务搜索与筛选同样只存在于页面状态，不改变任务数据。
   const [taskQuery, setTaskQuery] = useState("");
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
+  const [taskStage, setTaskStage] = useState<TaskStageFilter>("all");
+  const [taskMilestone, setTaskMilestone] = useState<TaskMilestoneFilter>("all");
   const [merging, setMerging] = useState(false);
   const [mergeNotice, setMergeNotice] = useState<{
     tone: "ok" | "error";
@@ -182,8 +189,15 @@ export function useProjectPageController({ id }: { id: string }) {
   }, [id]);
 
   const visibleTasks = useMemo(
-    () => filterTasks(detail?.tasks ?? [], taskQuery, taskFilter),
-    [detail, taskQuery, taskFilter],
+    () =>
+      filterTasks(
+        detail?.tasks ?? [],
+        taskQuery,
+        taskFilter,
+        taskStage,
+        taskMilestone,
+      ),
+    [detail, taskQuery, taskFilter, taskStage, taskMilestone],
   );
   // 选中的任务被搜索或筛选隐藏时关闭抽屉，避免抽屉与列表状态不一致。
   useEffect(() => {
@@ -298,6 +312,8 @@ export function useProjectPageController({ id }: { id: string }) {
   function resetTaskFilter() {
     setTaskQuery("");
     setTaskFilter("all");
+    setTaskStage("all");
+    setTaskMilestone("all");
   }
 
   async function sendAnalysis() {
@@ -392,6 +408,10 @@ export function useProjectPageController({ id }: { id: string }) {
     setTaskQuery,
     taskFilter,
     setTaskFilter,
+    taskStage,
+    setTaskStage,
+    taskMilestone,
+    setTaskMilestone,
     merging,
     mergeNotice,
     archiveRefs,

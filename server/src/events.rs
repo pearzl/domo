@@ -46,11 +46,42 @@ pub async fn emit_job(
     kind: &str,
     message: impl Into<String>,
 ) {
+    emit_job_payload(
+        pool,
+        bus,
+        project_id,
+        task_id,
+        job_id,
+        kind,
+        message,
+        None,
+    )
+    .await;
+}
+
+/// 带附加字段的审计事件。人工指定这类操作除了事件正文，还需要把操作者选择、
+/// 风险确认与目标 Agent 持久化在 payload 中供事后审计。
+#[allow(clippy::too_many_arguments)]
+pub async fn emit_job_payload(
+    pool: &sqlx::SqlitePool,
+    bus: &EventBus,
+    project_id: Option<&str>,
+    task_id: Option<&str>,
+    job_id: Option<&str>,
+    kind: &str,
+    message: impl Into<String>,
+    extra: Option<serde_json::Value>,
+) {
     let created_at = now();
     let message = message.into();
-    let payload = serde_json::json!({"version": 1, "kind": kind, "project_id": project_id,
-        "task_id": task_id, "job_id": job_id, "message": message})
-    .to_string();
+    let mut payload = serde_json::json!({"version": 1, "kind": kind, "project_id": project_id,
+        "task_id": task_id, "job_id": job_id, "message": message});
+    if let (Some(serde_json::Value::Object(extra)), Some(map)) = (extra, payload.as_object_mut()) {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+    }
+    let payload = payload.to_string();
     let result = sqlx::query(
         "INSERT INTO events (project_id, task_id, job_id, kind, message, payload, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?)",

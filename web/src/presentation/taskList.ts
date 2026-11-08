@@ -26,6 +26,35 @@ export const TASK_FILTERS: { id: TaskFilter; label: string }[] = [
   { id: "canceled", label: "已取消" },
 ];
 
+/// 阶段筛选：与服务端任务阶段一一对应，`all` 表示不限制。
+export type TaskStageFilter = "all" | "pending" | "executing" | "verifying" | "completed";
+
+export const TASK_STAGE_FILTERS: { id: TaskStageFilter; label: string }[] = [
+  { id: "all", label: "全部阶段" },
+  { id: "pending", label: "待启动" },
+  { id: "executing", label: "执行中" },
+  { id: "verifying", label: "验收中" },
+  { id: "completed", label: "已完成" },
+];
+
+/// 里程碑筛选：里程碑任务在人工验收前不完成整个交付。
+export type TaskMilestoneFilter = "all" | "milestone" | "plain";
+
+export const TASK_MILESTONE_FILTERS: { id: TaskMilestoneFilter; label: string }[] = [
+  { id: "all", label: "全部任务" },
+  { id: "milestone", label: "仅里程碑" },
+  { id: "plain", label: "非里程碑" },
+];
+
+function matchesStage(task: Task, stage: TaskStageFilter): boolean {
+  return stage === "all" || task.stage === stage;
+}
+
+function matchesMilestone(task: Task, milestone: TaskMilestoneFilter): boolean {
+  if (milestone === "all") return true;
+  return milestone === "milestone" ? task.milestone : !task.milestone;
+}
+
 /// 进行中只包含正在运行的任务，阶段不代表当前正在占用 Agent。
 export function isTaskRunning(task: Task): boolean {
   return task.status === "running" && task.stage !== "completed";
@@ -89,15 +118,19 @@ export function taskFilterCounts(tasks: Task[]): Record<TaskFilter, number> {
   return counts;
 }
 
-/// 按 key 或标题搜索并应用筛选标签；保持任务原有顺序。
+/// 按 key 或标题搜索并应用状态、阶段与里程碑筛选；保持任务原有顺序。
 export function filterTasks(
   tasks: Task[],
   query: string,
   filter: TaskFilter,
+  stage: TaskStageFilter = "all",
+  milestone: TaskMilestoneFilter = "all",
 ): Task[] {
   const needle = query.trim().toLowerCase();
   return tasks.filter((task) => {
     if (!matchesTaskFilter(task, filter)) return false;
+    if (!matchesStage(task, stage)) return false;
+    if (!matchesMilestone(task, milestone)) return false;
     if (!needle) return true;
     return (
       task.key.toLowerCase().includes(needle) ||
@@ -106,9 +139,19 @@ export function filterTasks(
   });
 }
 
-/// 搜索结果是否为空：搜索词或筛选标签任一处于生效状态且没有匹配项。
-export function hasActiveQuery(query: string, filter: TaskFilter): boolean {
-  return query.trim().length > 0 || filter !== "all";
+/// 搜索结果是否为空：任一个筛选条件处于生效状态且没有匹配项。
+export function hasActiveQuery(
+  query: string,
+  filter: TaskFilter,
+  stage: TaskStageFilter = "all",
+  milestone: TaskMilestoneFilter = "all",
+): boolean {
+  return (
+    query.trim().length > 0 ||
+    filter !== "all" ||
+    stage !== "all" ||
+    milestone !== "all"
+  );
 }
 
 const KEY_PATTERN = /^T(\d+)$/;

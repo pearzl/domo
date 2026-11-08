@@ -415,13 +415,14 @@ pub(super) async fn confirm_analysis(
     .ok_or_else(|| ApiError::bad("规划者还没有给出可确认的项目方案"))?;
     let proposal: AnalysisProposal =
         serde_json::from_str(proposal_raw).map_err(|_| ApiError::bad("项目方案格式不合法"))?;
-    if let Some(expected) = request.proposal {
-        if expected
-            != serde_json::from_str::<serde_json::Value>(proposal_raw)
-                .map_err(|_| ApiError::bad("项目方案格式不合法"))?
-        {
-            return Err(ApiError::conflict("方案已变化，请审查最新草稿后重新确认"));
-        }
+    let Some(expected) = request.proposal else {
+        return Err(ApiError::bad("确认方案必须携带所审查的完整草稿"));
+    };
+    if expected
+        != serde_json::from_str::<serde_json::Value>(proposal_raw)
+            .map_err(|_| ApiError::bad("项目方案格式不合法"))?
+    {
+        return Err(ApiError::conflict("方案已变化，请审查最新草稿后重新确认"));
     }
     if proposal.kind != "plan" {
         return Err(ApiError::bad("当前项目方案不能确认"));

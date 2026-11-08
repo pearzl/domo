@@ -75,11 +75,11 @@ export function DeliveryPanel({ detail, onSaved }: { detail: ProjectDetail; onSa
         <p>{item.reason}</p><p>{item.goal}</p><pre>{JSON.stringify(item.draft, null, 2)}</pre>
       </details>)}
     </details> : null}
-    <p>费用预算：{delivery.limits.cost_budget ?? "不限"}；任务自动执行尝试：{delivery.limits.task_attempt_limit ?? "不限"}；重规划次数：{delivery.limits.replan_limit ?? "不限"}</p>
+    <p>费用预算：{delivery.limits.cost_budget ?? "不限"}；任务验收退回上限：{delivery.limits.task_attempt_limit ?? "不限"}；重规划次数：{delivery.limits.replan_limit ?? "不限"}</p>
     {!readOnly && !editing ? <button className="secondary" onClick={edit}>设置限制 / 授权继续</button> : null}
     {editing ? <form className="form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <label>费用预算（留空不限）<input type="number" min="0" step="any" value={budget} onChange={e => setBudget(e.target.value)} /></label>
-      <label>每任务累计执行尝试上限<input type="number" min="1" step="1" value={attempts} onChange={e => setAttempts(e.target.value)} /></label>
+      <label>每任务验收退回上限（首轮执行不计）<input type="number" min="1" step="1" value={attempts} onChange={e => setAttempts(e.target.value)} /></label>
       <label>项目累计重规划次数上限<input type="number" min="0" step="1" value={replans} onChange={e => setReplans(e.target.value)} /></label>
       <div className="button-row"><button className="primary" disabled={busy}>保存限制</button><button className="secondary" type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button></div>
     </form> : null}

@@ -378,7 +378,22 @@ fn parse_executor_result(value: &Value) -> Result<ParsedResult, String> {
     let summary = string_field(value, "summary")
         .or_else(|| string_field(value, "result"))
         .unwrap_or_else(|| "执行完成".into());
-    Ok(ParsedResult::ExecutorDone { summary })
+    match kind {
+        Some("done") => Ok(ParsedResult::ExecutorDone { summary }),
+        // 只接受 done、derive、replan；无法完成时由 replan 交上级判断，
+        // 其他取值按任务执行失败重新派发，不能静默当作完成。
+        other => Err(match (other, reason.trim().is_empty()) {
+            (kind, false) => format!(
+                "执行结果 kind 必须是 done、derive 或 replan，实际为 {}：{}",
+                kind.unwrap_or("缺失"),
+                reason.chars().take(200).collect::<String>()
+            ),
+            (kind, true) => format!(
+                "执行结果 kind 必须是 done、derive 或 replan，实际为 {}",
+                kind.unwrap_or("缺失")
+            ),
+        }),
+    }
 }
 
 fn parse_verifier_result(value: &Value) -> Result<ParsedResult, String> {
@@ -543,6 +558,9 @@ fn parse_acceptance_result(value: &Value) -> Result<ParsedResult, String> {
             if issues.is_empty() {
                 return Err("execute 必须至少包含一条 issues".into());
             }
+            if value.get("report").is_some() {
+                return Err("execute 不能同时提交 report".into());
+            }
             let plan = value
                 .get("plan")
                 .ok_or_else(|| "execute 必须提交完整 plan".to_string())?;
@@ -650,14 +668,14 @@ pub fn validate_plan(raw_tasks: Vec<PlanTask>) -> Result<Vec<NormalizedTask>, St
         if description.is_empty() {
             return Err(format!("任务 {key} 缺少描述"));
         }
-        let mut acceptance: Vec<String> = raw
+        let acceptance: Vec<String> = raw
             .acceptance
             .into_iter()
             .map(|item| item.trim().to_string())
             .filter(|item| !item.is_empty())
             .collect();
         if acceptance.is_empty() {
-            acceptance.push("实现任务描述中的要求，并通过项目已有测试".into());
+            return Err(format!("任务 {key} 缺少验收标准"));
         }
         let deps = normalize_deps(raw.deps);
         tasks.push(NormalizedTask {
@@ -909,12 +927,29 @@ impl FailureKind {
             FailureKind::RateLimit | FailureKind::Transient | FailureKind::Permanent
         )
     }
+
+    /// 从持久化的失败分类恢复；未知取值按临时故障处理。
+    pub fn parse(value: &str) -> Option<FailureKind> {
+        match value {
+            crate::models::FAILURE_RATE_LIMIT => Some(FailureKind::RateLimit),
+            crate::models::FAILURE_TRANSIENT => Some(FailureKind::Transient),
+            crate::models::FAILURE_PERMANENT => Some(FailureKind::Permanent),
+            crate::models::FAILURE_PROTOCOL => Some(FailureKind::Protocol),
+            crate::models::FAILURE_TASK => Some(FailureKind::Task),
+            _ => None,
+        }
+    }
 }
 
 pub fn classify_failure(reason: &str, process_failure: bool) -> FailureKind {
     // A successful process reports task content, not transport evidence. Source
     // references and business terminology must not affect provider backoff.
     if !process_failure {
+        // 执行结果只有 done、derive、replan；其他取值说明执行者没有完成交付，
+        // 按任务执行失败重新派发，而不是当作协议故障停住。
+        if unknown_result_kind_error(reason) {
+            return FailureKind::Task;
+        }
         return if reason.starts_with("Agent 没有写 result.json")
             || reason.starts_with("结果协议不合法")
             || reason.starts_with("派生请求不合法:")
@@ -1009,9 +1044,20 @@ pub fn classify_job_failure(
     }
 }
 
-/// Infrastructure retries do not spend the task's consecutive failure budget.
+/// 执行结果只有 done、derive、replan；其他取值属于任务执行失败，不在同一
+/// 作业内继续追加纠错提示，直接按新作业重新派发。
+pub fn unknown_result_kind_error(error: &str) -> bool {
+    error.contains("执行结果 kind 必须是")
+}
+
+/// 连续作业失败计入任务预算的范围：没有交付的执行结果与可重试的基础设施失败
+/// 都算一次失败；限流与可换人的永久错误只影响选人，不消耗这个预算。
+pub fn counts_consecutive_failure(kind: FailureKind) -> bool {
+    matches!(kind, FailureKind::Task | FailureKind::Transient)
+}
+
 pub fn task_failure_attempts(attempts: i64, kind: FailureKind) -> i64 {
-    if kind == FailureKind::Task {
+    if counts_consecutive_failure(kind) {
         attempts + 1
     } else {
         attempts
@@ -1033,15 +1079,29 @@ pub(crate) fn contains_status_code(text: &str, code: &str) -> bool {
     })
 }
 
+/// 限流与临时故障的默认冷却集中定义，环境变量可覆盖。
+pub const DEFAULT_RATE_LIMIT_COOLDOWN_SECS: i64 = 30 * 60;
+pub const DEFAULT_TRANSIENT_COOLDOWN_MINS: i64 = 30;
+
 /// Rate limits may carry their own retry window. The default is 30 minutes.
 pub fn rate_limit_cooldown(reason: &str) -> chrono::Duration {
     let default_secs = std::env::var("DOMO_RATE_LIMIT_COOLDOWN_SECS")
         .ok()
         .and_then(|value| value.parse::<i64>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(30 * 60);
+        .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_SECS);
     let secs = parse_retry_after(reason).unwrap_or(default_secs);
     chrono::Duration::seconds(secs.clamp(1, 24 * 60 * 60))
+}
+
+/// 连续临时故障达到阈值后的冷却，与限流默认值共用同一常量来源。
+pub fn transient_cooldown() -> chrono::Duration {
+    let mins = std::env::var("DOMO_TRANSIENT_COOLDOWN_MINS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_TRANSIENT_COOLDOWN_MINS);
+    chrono::Duration::minutes(mins)
 }
 
 pub fn transient_retry_limit() -> i64 {
@@ -1294,7 +1354,7 @@ mod tests {
         )
         .is_err());
         assert!(parse_result(JOB_ROLE_REPLAN_REVIEW, r#"{"kind":"plan","tasks":[]}"#).is_err());
-        assert!(matches!(parse_result(JOB_ROLE_REPLAN_REVIEW, r#"{"kind":"plan","tasks":[{"key":"T1","title":"替代任务","description":"明确范围"}]}"#).unwrap(), ParsedResult::AnalysisPlan { .. }));
+        assert!(matches!(parse_result(JOB_ROLE_REPLAN_REVIEW, r#"{"kind":"plan","tasks":[{"key":"T1","title":"替代任务","description":"明确范围","acceptance":["产物存在"]}]}"#).unwrap(), ParsedResult::AnalysisPlan { .. }));
     }
 
     fn task(key: &str, deps: &[&str]) -> PlanTask {

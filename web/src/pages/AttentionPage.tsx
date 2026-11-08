@@ -9,7 +9,7 @@ import { SkeletonLines } from "../components/Skeleton";
 
 const REFRESH_MS = 5000;
 
-/// 待我处理：集中展示所有需要人工驱动的项目，默认按等待时长倒序排列。
+/// 待我处理：集中展示所有需要人工驱动的项目，默认按影响倒序、同影响按等待时长倒序。
 /// 数据来自项目列表的待办口径，处理完成后项目离开列表，导航计数同步减少。
 export function AttentionPage({ onOpen }: { onOpen: (id: string, taskId?: string) => void }) {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -51,7 +51,7 @@ export function AttentionPage({ onOpen }: { onOpen: (id: string, taskId?: string
   return (
     <div className="page">
       <PageHeader icon="attention" eyebrow="工作空间 / 需要你的决策" title="待我处理"
-        description="集中处理回答、确认、验收与裁决，按等待时间优先查看。"
+        description="集中处理回答、确认、验收与裁决，按影响与等待时间优先查看。"
         actions={<span className="page-count" role="status">{loading ? "加载中…" : loadError && items.length === 0 ? "待办暂不可用" : `${items.length} 项待办`}</span>}
       />
 
@@ -67,7 +67,7 @@ export function AttentionPage({ onOpen }: { onOpen: (id: string, taskId?: string
         <Empty title="没有待处理事项" hint="需要你驱动的项目会出现在这里。" />
       ) : (
         <div className="attention-list">
-          {items.map(({ project, action, waitingMs, id, affectedTasks, blocksMilestone, projectAdvancing }) => {
+          {items.map(({ project, action, waitingMs, id, affectedTasks, blocksMilestone, blocksSummary, projectAdvancing }) => {
             const attention = action.kind;
             return (
               <article
@@ -108,7 +108,12 @@ export function AttentionPage({ onOpen }: { onOpen: (id: string, taskId?: string
                   <span>
                     最近变化 {formatTime(project.updated_at)}
                   </span>
-                  {affectedTasks !== undefined ? <span>影响后继 {affectedTasks} 项 · {blocksMilestone ? "阻挡里程碑" : "无里程碑阻挡"} · {projectAdvancing ? "项目仍可推进" : "等待人工处理"}</span> : null}
+                  <span>
+                    影响后继 {affectedTasks} 项 ·{" "}
+                    {blocksMilestone ? "阻挡里程碑" : "无里程碑阻挡"} ·{" "}
+                    {blocksSummary ? "阻挡项目总结" : "不阻挡项目总结"} ·{" "}
+                    {projectAdvancing ? "项目仍可推进" : "等待人工处理"}
+                  </span>
                   <span>
                     {project.workspace_type === "plain"
                       ? "普通工作区"

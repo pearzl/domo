@@ -110,7 +110,7 @@ export const api = {
         confirm_mode: confirmMode ?? null,
       }),
     }),
-   confirmAnalysis: (id: string, proposal?: ProjectDetail["proposal"]) =>
+   confirmAnalysis: (id: string, proposal: ProjectDetail["proposal"]) =>
     request<ProjectDetail>(`/api/projects/${id}/analysis/confirm`, {
       method: "POST",
       body: JSON.stringify({ proposal }),

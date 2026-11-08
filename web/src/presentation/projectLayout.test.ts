@@ -211,6 +211,7 @@ function project(stage: string, overrides: Partial<Project> = {}): Project {
     base_branch: "main",
     branch: "domo/p1",
     workspace: "/ws",
+    workspace_type: "git",
     stage,
     status: null,
     blocked_reason: null,

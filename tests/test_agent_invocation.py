@@ -30,6 +30,7 @@ CLI_FAKE = '''\
 import json
 import os
 import pathlib
+import subprocess
 import sys
 
 log_path = pathlib.Path(os.environ["FAKE_LOG"])
@@ -59,6 +60,14 @@ if not marker.exists():
 artifact = pathlib.Path.cwd() / "domo_mock" / "T1.txt"
 artifact.parent.mkdir(parents=True, exist_ok=True)
 artifact.write_text("T1", encoding="utf-8")
+if pathlib.Path(".git").exists():
+    subprocess.run(["git", "add", "-A"], check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "commit", "-q", "-m", "deliver domo_mock/T1.txt"],
+            check=True,
+        )
 usage = json.loads(os.environ.get("FAKE_USAGE") or "{}")
 result = {"kind": "done", "summary": "cli executor finished", "commit_files": ["domo_mock/T1.txt"]}
 if usage:
@@ -74,6 +83,7 @@ import json
 import os
 import pathlib
 import sqlite3
+import subprocess
 import sys
 
 args = sys.argv[1:]
@@ -115,6 +125,14 @@ if args[:1] == ["run"]:
     artifact = pathlib.Path.cwd() / "domo_mock" / "T1.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("T1", encoding="utf-8")
+    if pathlib.Path(".git").exists():
+        subprocess.run(["git", "add", "-A"], check=True)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+            subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                 "commit", "-q", "-m", "deliver domo_mock/T1.txt"],
+                check=True,
+            )
     (job_dir / "result.json").write_text(
         json.dumps({"kind": "done", "summary": "opencode executor finished", "commit_files": ["domo_mock/T1.txt"]}, ensure_ascii=False),
         encoding="utf-8",
@@ -219,14 +237,7 @@ def wait_stage(call, project_id, done, timeout, description):
     deadline = time.time() + timeout
     current = None
     while time.time() < deadline:
-        try:
-            current = call("GET", f"/api/projects/{project_id}")
-        except AssertionError as error:
-            # 规划者更新方案期间的确认会被拒绝，下一轮重试。
-            if "请稍后再确认" not in str(error):
-                raise
-            time.sleep(0.1)
-            continue
+        current = call("GET", f"/api/projects/{project_id}")
         state = current["project"]
         if state["status"] == "blocked" and state["stage"] == "analysis":
             raise AssertionError(
@@ -235,7 +246,12 @@ def wait_stage(call, project_id, done, timeout, description):
         if done(state):
             return current
         if current.get("proposal") and state["stage"] == "analysis":
-            call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+            # 读取详情后阶段可能已经推进，此时确认被拒绝属于正常竞争。
+            try:
+                call("POST", f"/api/projects/{project_id}/analysis/confirm", {"proposal": current["proposal"]})
+            except AssertionError as error:
+                if "当前阶段不允许项目分析操作" not in str(error) and "请稍后再确认" not in str(error):
+                    raise
         time.sleep(0.1)
     raise AssertionError(
         f"等待超时：{description}\n" + json.dumps(current, ensure_ascii=False, indent=2)

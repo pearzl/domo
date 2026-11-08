@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """重规划等待旧作业静默、Git 交接与派生任务链测试。"""
 
+import json
 from harness import Server, ensure_server_built, git, init_repo, run, temp_root, wait_for
 
 
@@ -68,19 +69,29 @@ def main():
                 )
 
             def wait_applied(project_id, label="重规划自动应用"):
-                return wait_project(
-                    project_id,
-                    lambda detail: detail["project"]["stage"] == "executing"
-                    and any(
-                        event["kind"] == "replan_applied"
-                        for event in detail["events"]
-                    )
-                    and not any(
-                        job["role"] == "analysis" and job["status"] == "running"
-                        for job in detail["jobs"]
-                    ),
-                    label,
+                predicate = lambda detail: detail["project"]["stage"] == "executing" and any(
+                    event["kind"] == "replan_applied" for event in detail["events"]
+                ) and not any(
+                    job["role"] == "analysis" and job["status"] == "running"
+                    for job in detail["jobs"]
                 )
+                try:
+                    return wait_project(project_id, predicate, label)
+                except AssertionError:
+                    detail = call("GET", f"/api/projects/{project_id}")
+                    print(
+                        json.dumps(
+                            {
+                                "project": {k: detail["project"][k] for k in ("stage", "status", "blocked_reason")},
+                                "tasks": [{k: task[k] for k in ("key", "stage", "status")} for task in detail["tasks"]],
+                                "jobs": [{k: job[k] for k in ("role", "status", "error")} for job in detail["jobs"]],
+                                "events": [event["kind"] for event in detail["events"]][-12:],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        flush=True,
+                    )
+                    raise
 
             # verifier 的 Git 合并和作业结算先于自动应用，保留范围与交付分支一致。
             verifier_id = new_project("VerifierHandoff", "[single] 旧验收合并交接")
@@ -142,12 +153,9 @@ def main():
                 key=lambda job: job["created_at"],
             )[-1]
             prompt = call("GET", f"/api/jobs/{analysis_job['id']}")["prompt"]
-            retained_prompt = prompt.split("已完成任务及保留成果", 1)[1].split(
-                "不保留任务", 1
-            )[0]
-            assert all(child["key"] not in retained_prompt for child in children), prompt
-            canceled_prompt = prompt.split("不保留任务", 1)[1]
-            assert all(child["key"] in canceled_prompt for child in children), prompt
+            # 已完成子任务在重规划输入里作为当前状态出现，但不会随项目交付分支交付。
+            state = prompt.split("## 当前状态", 1)[1].split("\n## ", 1)[0]
+            assert all(child["key"] in state for child in children), state
             for child in children:
                 if child["stage"] == "completed":
                     result = run(

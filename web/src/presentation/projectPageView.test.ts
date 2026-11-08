@@ -53,6 +53,8 @@ const input = {
   selectedTaskId: null,
   taskQuery: "",
   taskFilter: "all" as const,
+  taskStage: "all" as const,
+  taskMilestone: "all" as const,
   taskDraft: { key: "", title: "", description: "", acceptance: "", deps: [], milestone: false },
   message: "",
   busy: false,

@@ -8,9 +8,13 @@ import { EventTimeline } from "./EventTimeline";
 export function ProjectTopBlocks({
   detail,
   onRefresh,
+  onOpenTask,
+  onOpenJob,
 }: {
   detail: ProjectDetail;
   onRefresh: () => Promise<unknown>;
+  onOpenTask?: (taskId: string) => void;
+  onOpenJob?: (jobId: string) => void;
 }) {
   const { project, tasks, jobs, events } = detail;
   const archived = project.status === "archived";
@@ -40,7 +44,13 @@ export function ProjectTopBlocks({
       <section className="panel project-block" data-block="activity">
         <details>
           <summary>活动与审计（{events.length}）</summary>
-          <EventTimeline events={events} tasks={tasks} jobs={jobs} />
+          <EventTimeline
+            events={events}
+            tasks={tasks}
+            jobs={jobs}
+            onOpenTask={onOpenTask}
+            onOpenJob={onOpenJob}
+          />
         </details>
       </section>
     </div>

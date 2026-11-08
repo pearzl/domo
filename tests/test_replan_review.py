@@ -130,6 +130,11 @@ def test_parent_plan(root, repo):
         current = detail(server, project_id, lambda d: d["project"]["report"] is not None, "local replacement completes")
         parent = next(t for t in current["tasks"] if t["key"] == "T1")
         old = next(t for t in current["tasks"] if t["key"] == "T1.1")
+        # 报告先落库、任务状态再收口，等到兄弟任务的状态清理完成再断言。
+        current = detail(server, project_id, lambda d: any(
+            t["key"] == "T1.2" and t["stage"] == "completed" and t["status"] is None
+            for t in d["tasks"]
+        ), "sibling keeps completed without a pending status")
         sibling = next(t for t in current["tasks"] if t["key"] == "T1.2")
         replacement = next(t for t in current["tasks"] if t["key"] == "T1.3")
         assert old["status"] == "canceled"
@@ -167,13 +172,21 @@ def test_manual_plan(root, repo):
     with Server(root, env={"DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1"}) as server:
         configure(server)
         project_id = create(server, repo, "[single] manual replacement", mode="manual")
-        detail(server, project_id, lambda d: d["proposal"] is not None, "initial manual plan")
-        server.call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+        draft = detail(server, project_id, lambda d: d["proposal"] is not None, "initial manual plan")
+        server.call(
+            "POST",
+            f"/api/projects/{project_id}/analysis/confirm",
+            {"proposal": draft["proposal"]},
+        )
         current = detail(server, project_id, lambda d: d["project"]["replan_active"] == 1 and d["proposal"] is not None, "replacement manual draft")
         assert not any(t["status"] == "canceled" for t in current["tasks"])
         assert len([j for j in current["jobs"] if j["role"] == "analysis"]) == 1
         assert request_rows(root)[0]["state"] == "ready"
-        server.call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+        server.call(
+            "POST",
+            f"/api/projects/{project_id}/analysis/confirm",
+            {"proposal": current["proposal"]},
+        )
         detail(server, project_id, lambda d: d["project"]["report"] is not None, "manual replacement finishes")
         wait_for(lambda: request_rows(root)[0]["state"] == "applied", "manual request finalized")
 
@@ -234,8 +247,12 @@ def test_abandon_draft(root, repo):
     with Server(root, env={"DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1"}) as server:
         configure(server)
         project_id = create(server, repo, "[single] abandon replacement", mode="manual")
-        detail(server, project_id, lambda d: d["proposal"] is not None, "initial draft")
-        server.call("POST", f"/api/projects/{project_id}/analysis/confirm", {})
+        draft = detail(server, project_id, lambda d: d["proposal"] is not None, "initial draft")
+        server.call(
+            "POST",
+            f"/api/projects/{project_id}/analysis/confirm",
+            {"proposal": draft["proposal"]},
+        )
         detail(server, project_id, lambda d: d["project"]["replan_active"] == 1 and d["proposal"] is not None, "replacement draft")
         server.call("POST", f"/api/projects/{project_id}/replan/abandon", {})
         current = detail(server, project_id, lambda d: d["project"]["report"] is not None, "original plan restored")

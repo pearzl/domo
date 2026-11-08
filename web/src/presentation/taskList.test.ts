@@ -173,9 +173,31 @@ describe("filterTasks", () => {
       "T3",
     ]);
   });
+
+  it("按阶段与里程碑筛选，可与状态筛选叠加", () => {
+    const rows = [
+      task({ id: "a", key: "T1", stage: "executing", status: "running" }),
+      task({ id: "b", key: "T2", stage: "pending", milestone: true }),
+      task({ id: "c", key: "T3", stage: "completed", milestone: true }),
+    ];
+    expect(filterTasks(rows, "", "all", "pending").map((item) => item.key)).toEqual(["T2"]);
+    expect(filterTasks(rows, "", "all", "all", "milestone").map((item) => item.key)).toEqual([
+      "T2",
+      "T3",
+    ]);
+    expect(filterTasks(rows, "", "all", "all", "plain").map((item) => item.key)).toEqual(["T1"]);
+    expect(
+      filterTasks(rows, "", "all", "completed", "milestone").map((item) => item.key),
+    ).toEqual(["T3"]);
+  });
 });
 
 describe("hasActiveQuery", () => {
+  it("阶段或里程碑筛选生效也算有查询", () => {
+    expect(hasActiveQuery("", "all", "executing")).toBe(true);
+    expect(hasActiveQuery("", "all", "all", "milestone")).toBe(true);
+  });
+
   it("只有空白搜索与全部标签视为无查询", () => {
     expect(hasActiveQuery("", "all")).toBe(false);
     expect(hasActiveQuery("   ", "all")).toBe(false);

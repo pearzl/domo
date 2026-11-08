@@ -21,14 +21,13 @@
 
 import json
 import time
-import urllib.error
-import urllib.request
 
 from harness import (
     Server,
     ensure_server_built,
     git,
     init_repo,
+    raw_call,
     temp_root,
     write_python_launcher,
 )
@@ -54,7 +53,15 @@ started = time.time()
 os.makedirs("domo_mock", exist_ok=True)
 with open("domo_mock/T1.txt", "w", encoding="utf-8") as handle:
     handle.write("hello from %s\\n" % kind)
-result = {"summary": "%s executor finished" % kind, "acceptance": ["domo_mock/T1.txt 存在"], "commit_files": ["domo_mock/T1.txt"]}
+result = {"kind": "done", "summary": "%s executor finished" % kind, "acceptance": ["domo_mock/T1.txt 存在"], "commit_files": ["domo_mock/T1.txt"]}
+if os.path.exists(".git"):
+    subprocess.run(["git", "add", "-A"], check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "commit", "-q", "-m", "deliver domo_mock/T1.txt"],
+            check=True,
+        )
 with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:
     json.dump(result, handle, ensure_ascii=False)
 duration_ms = int((time.time() - started) * 1000)
@@ -63,6 +70,7 @@ duration_ms = int((time.time() - started) * 1000)
 FAKE_HEADER = '''\
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -121,18 +129,8 @@ def write_fake_cli(path, kind, log_path, body):
 
 
 def expect_status(server, method, path, data):
-    body = json.dumps(data).encode() if data is not None else None
-    request = urllib.request.Request(
-        server.base + path,
-        data=body,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return response.status, json.loads(response.read() or b"null")
-    except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read() or b"null")
+    status, body = raw_call(server.base, method, path, data)
+    return status, json.loads(body or "null")
 
 
 def main():
@@ -314,11 +312,16 @@ def main():
                             return current
                         if current.get("proposal") and state["stage"] == "analysis":
                             # confirm_mode=auto 只在收到消息时生效，方案已生成时显式确认。
-                            call(
-                                "POST",
-                                f"/api/projects/{project_id}/analysis/confirm",
-                                {},
-                            )
+                            # 读取详情后阶段可能已经推进，此时确认被拒绝属于正常竞争。
+                            try:
+                                call(
+                                    "POST",
+                                    f"/api/projects/{project_id}/analysis/confirm",
+                                    {"proposal": current["proposal"]},
+                                )
+                            except AssertionError as error:
+                                if "当前阶段不允许项目分析操作" not in str(error):
+                                    raise
                         time.sleep(0.1)
                     raise AssertionError(
                         f"等待超时：{description}\n"

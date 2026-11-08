@@ -5,9 +5,7 @@ use axum::Json;
 
 use crate::domain::now;
 use crate::events::emit;
-use crate::git;
 use crate::models::*;
-use crate::replan;
 use crate::state::AppState;
 use crate::transitions::{TaskAction, Transitions};
 
@@ -157,7 +155,8 @@ pub(super) async fn accept_milestone(
         }
         let merge = {
             let _guard = state.git_lock.lock().await;
-            git::squash_merge(&target.worktree, &branch, &message).await
+            crate::runner::merge_task_branch(&state, &project, &task, &target, &branch, &message)
+                .await
         };
         if let Err(error) = merge {
             emit(
@@ -197,6 +196,10 @@ pub(super) async fn accept_milestone(
 
     {
         let fresh_project = require_project(&state, &project_id).await?;
+        // 先发布记忆、后完成任务：任一步失败任务都不完成。
+        crate::runner::publish_task_memory(&state, &project, &task)
+            .await
+            .map_err(ApiError::internal)?;
         sqlx::query(
             "UPDATE tasks SET stage = ?, status = NULL, human_gate = NULL, last_error = NULL, \
               forced_agent_id = NULL, forced_agent_role = NULL, verifier_issues = '[]', updated_at = ? WHERE id = ?",
@@ -274,15 +277,6 @@ pub(super) async fn accept_milestone(
     load_detail(&state, &project_id).await.map(Json)
 }
 
-pub(super) async fn restore_milestone_gate(
-    state: &AppState,
-    task_id: &str,
-    reason: &str,
-) -> Result<(), ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    restore_milestone_gate_unlocked(state, task_id, reason).await
-}
-
 async fn restore_milestone_gate_unlocked(
     state: &AppState,
     task_id: &str,
@@ -290,7 +284,7 @@ async fn restore_milestone_gate_unlocked(
 ) -> Result<(), ApiError> {
     sqlx::query(
          "UPDATE tasks SET human_gate = ?, status = ?, last_error = ?, updated_at = ? WHERE id = ? \
-          AND human_gate IN ('milestone_replanning', 'milestone_accepting') AND stage != 'completed' AND COALESCE(status, '') != 'canceled' \
+          AND human_gate = 'milestone_accepting' AND stage != 'completed' AND COALESCE(status, '') != 'canceled' \
           AND EXISTS (SELECT 1 FROM projects WHERE id = tasks.project_id AND COALESCE(status, '') != 'archived')",
     )
     .bind(HUMAN_GATE_MILESTONE)
@@ -318,7 +312,7 @@ pub(super) async fn reject_milestone(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let disposition = milestone_reject_disposition(request.action.as_deref())?;
+    milestone_reject_disposition(request.action.as_deref())?;
     let _guard = Transitions::lock(&state).await;
     let (project, task) = _guard
         .task(&project_id, &task_id, TaskAction::Milestone)
@@ -328,29 +322,17 @@ pub(super) async fn reject_milestone(
     {
         return Err(ApiError::bad("任务不在等待人工验收状态"));
     }
-    if disposition == MILESTONE_DISPOSITION_REPLAN {
-        sqlx::query("UPDATE tasks SET human_gate = ?, rejections = ?, updated_at = ? WHERE id = ?")
-            .bind(HUMAN_GATE_MILESTONE_REPLANNING)
-            .bind(task.rejections + 1)
-            .bind(now())
-            .bind(&task.id)
-            .execute(&state.db)
-            .await?;
-        drop(_guard);
-        return replan_rejected_milestone(&state, project, task, &reason, guidance).await;
-    }
     let issues = serde_json::json!([reason]).to_string();
     let guidance = guidance.unwrap_or_else(|| task.guidance.clone());
     sqlx::query(
         "UPDATE tasks SET stage = ?, status = ?, human_gate = NULL, agent_id = NULL, \
          last_error = NULL, verifier_issues = ?, guidance = ?, forced_agent_id = NULL, \
-         forced_agent_role = NULL, rejections = ?, updated_at = ? WHERE id = ?",
+         forced_agent_role = NULL, updated_at = ? WHERE id = ?",
     )
     .bind(TASK_STAGE_EXECUTING)
     .bind(STATUS_QUEUED)
     .bind(&issues)
     .bind(&guidance)
-    .bind(task.rejections + 1)
     .bind(now())
     .bind(&task.id)
     .execute(&state.db)
@@ -377,49 +359,15 @@ pub(super) async fn reject_milestone(
         Some(&project_id),
         Some(&task.id),
         "milestone_rejected",
-        format!(
-            "任务 {} 人工验收被拒绝（第 {} 次验收失败），退回执行：{reason}",
-            task.key,
-            task.rejections + 1
-        ),
+        format!("任务 {} 人工验收被拒绝，退回执行：{reason}", task.key),
     )
     .await;
-    if task.rejections + 1 >= 3 {
-        let reviewed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM replan_requests WHERE task_id = ? AND origin = 'rejections'",
-        )
-        .bind(&task.id)
-        .fetch_one(&state.db)
-        .await?;
-        if reviewed == 0 {
-            let source = sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE task_id = ? AND role = 'verifier' AND status = 'succeeded' ORDER BY rowid DESC LIMIT 1")
-                .bind(&task.id).fetch_optional(&state.db).await?;
-            if let Some(source) = source {
-                crate::replan_review::submit_locked(
-                    &state,
-                    &source,
-                    &format!("连续验收拒绝，最近人工意见：{reason}\n{guidance}"),
-                    "rejections",
-                    TASK_STAGE_EXECUTING,
-                )
-                .await
-                .map_err(ApiError::internal)?;
-            }
-        } else {
-            sqlx::query(
-                "UPDATE tasks SET status = 'blocked', last_error = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(format!("上级指导后仍多次验收拒绝，等待人工裁决：{reason}"))
-            .bind(now())
-            .bind(&task.id)
-            .execute(&state.db)
-            .await?;
-        }
-    }
     state.notify_scheduler();
     load_detail(&state, &project_id).await.map(Json)
 }
 
+/// 里程碑人工拒绝只有一种处置：退回执行者。是否需要重规划由执行者按拒绝理由
+/// 自行判断，人工不能在这里直接发起项目重规划。
 pub(super) fn milestone_reject_disposition(action: Option<&str>) -> Result<&'static str, ApiError> {
     let Some(action) = action.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(MILESTONE_DISPOSITION_RETRY);
@@ -428,69 +376,9 @@ pub(super) fn milestone_reject_disposition(action: Option<&str>) -> Result<&'sta
         "retry" | "rework" | "reject" | "execute" | "execution" | "requeue" => {
             Ok(MILESTONE_DISPOSITION_RETRY)
         }
-        "replan" | "replanning" | "replan_project" | "plan" => Ok(MILESTONE_DISPOSITION_REPLAN),
-        _ => Err(ApiError::bad(
-            "不支持的里程碑拒绝处置，请选择 retry 或 replan",
+        "replan" | "replanning" | "replan_project" | "plan" => Err(ApiError::bad(
+            "里程碑拒绝只退回执行者；是否重规划由执行者根据拒绝理由自行判断",
         )),
+        _ => Err(ApiError::bad("不支持的里程碑拒绝处置，请选择 retry")),
     }
-}
-
-pub(super) async fn replan_rejected_milestone(
-    state: &AppState,
-    project: ProjectRow,
-    task: TaskRow,
-    reason: &str,
-    guidance: Option<String>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    let mut replan_reason = format!("人工里程碑验收拒绝（任务 {}）：{reason}", task.key);
-    if let Some(guidance) = guidance.as_deref() {
-        replan_reason.push_str(&format!("；指导意见：{guidance}"));
-    }
-    let outcome = replan::request(state, &project.id, &replan_reason, REPLAN_SOURCE_HUMAN).await;
-    let summary = match outcome {
-        Ok(Some(summary)) => summary,
-        Ok(None) => {
-            restore_milestone_gate(state, &task.id, "项目状态已变化，未执行重新规划").await?;
-            return Err(ApiError::bad("项目状态已变化，未执行重新规划"));
-        }
-        Err(error) => {
-            let message = format!("重新规划失败：{error:#}");
-            restore_milestone_gate(state, &task.id, &message).await?;
-            return Err(ApiError::internal(error));
-        }
-    };
-    sqlx::query(
-        "UPDATE tasks SET human_gate = NULL, updated_at = ? WHERE id = ? AND human_gate = ?",
-    )
-    .bind(now())
-    .bind(&task.id)
-    .bind(HUMAN_GATE_MILESTONE_REPLANNING)
-    .execute(&state.db)
-    .await?;
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project.id),
-        Some(&task.id),
-        "milestone_rejected",
-        format!(
-            "任务 {} 人工验收被拒绝，要求重新规划：{reason}{}",
-            task.key,
-            guidance
-                .as_deref()
-                .map(|value| format!("；指导意见：{value}"))
-                .unwrap_or_default()
-        ),
-    )
-    .await;
-    tracing::info!(
-        project_id = %project.id,
-        task_key = %task.key,
-        canceled_tasks = summary.canceled_tasks,
-        retained_tasks = summary.retained_tasks,
-        canceled_jobs = summary.canceled_jobs,
-        "里程碑人工验收要求重新规划"
-    );
-    state.notify_scheduler();
-    load_detail(state, &project.id).await.map(Json)
 }

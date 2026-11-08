@@ -235,8 +235,7 @@ export interface ProjectSummary {
   repo_path: string;
   base_branch: string;
   branch: string;
-  /** 缺省按 Git 工作区处理，兼容旧接口。 */
-  workspace_type?: WorkspaceType;
+  workspace_type: WorkspaceType;
   stage: string;
   status: string | null;
   blocked_reason: string | null;
@@ -254,6 +253,8 @@ export interface ProjectSummary {
 export interface Project {
   acceptance?: string | null;
   acceptance_passed?: number;
+  /** 项目验收触发的自动重规划次数。 */
+  acceptance_round?: number;
   id: string;
   name: string;
   goal: string;
@@ -261,8 +262,7 @@ export interface Project {
   base_branch: string;
   branch: string;
   workspace: string;
-  /** 缺省按 Git 工作区处理，兼容旧接口。 */
-  workspace_type?: WorkspaceType;
+  workspace_type: WorkspaceType;
   stage: string;
   status: string | null;
   blocked_reason: string | null;

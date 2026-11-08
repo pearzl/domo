@@ -87,6 +87,9 @@ pub(super) async fn handle_report_plan(
     if current.replan_active != 0 || current.stage != STAGE_SUMMARIZING {
         return Ok(());
     }
+    if !replan::ensure_allowed_locked(state, &current).await? {
+        return Ok(());
+    }
     let goal = plan
         .goal
         .as_deref()
@@ -183,29 +186,41 @@ pub(super) async fn handle_project_acceptance(
         "guidance": action.guidance,
     }))
     .unwrap_or_default();
-    if action.next_action == "replan" {
-        if let Some(plan) = plan {
-            return prepare_acceptance_plan(state, project, plan, &snapshot).await;
-        }
-    }
     let gaps: Vec<&AcceptanceCriterion> = criteria
         .iter()
         .filter(|item| item.blocks_report())
         .collect();
     let passed = gaps.is_empty() && action.next_action == "report";
-    let timestamp = now();
-    let replanning;
-    {
-        replanning = current.replan_active != 0;
-        if !replanning && has_active_tasks(&state.db, &project.id).await? {
-            return apply_stale_result(
-                state,
-                project,
-                "acceptance_superseded",
-                "项目已有未完成任务，验收结论作废，回到执行阶段".into(),
-            )
-            .await;
+    let gap_text = acceptance_gap_text(criteria);
+    let replanning = current.replan_active != 0;
+    if !replanning && has_active_tasks(&state.db, &project.id).await? {
+        return apply_stale_result(
+            state,
+            project,
+            "acceptance_superseded",
+            "项目已有未完成任务，验收结论作废，回到执行阶段".into(),
+        )
+        .await;
+    }
+    // 无论后续是保存替代方案还是交人工，未闭合项都先进入审计记录。
+    if !passed {
+        emit(
+            &state.db,
+            &state.bus,
+            Some(&project.id),
+            None,
+            "project_acceptance_failed",
+            format!("项目验收未通过：\n{gap_text}"),
+        )
+        .await;
+        if action.next_action == "replan" {
+            if let Some(plan) = plan {
+                return prepare_acceptance_plan(state, project, plan, &snapshot).await;
+            }
         }
+    }
+    let timestamp = now();
+    {
         if passed && !replanning {
             sqlx::query(
                 "UPDATE projects SET stage = ?, status = CASE WHEN status IN \
@@ -284,21 +299,11 @@ pub(super) async fn handle_project_acceptance(
         return Ok(());
     }
 
-    let gap_text = acceptance_gap_text(criteria);
     let reason = if replan_reason.trim().is_empty() {
         format!("项目验收存在未闭合条目：\n{gap_text}")
     } else {
         format!("{}\n{gap_text}", replan_reason.trim())
     };
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project.id),
-        None,
-        "project_acceptance_failed",
-        format!("项目验收未通过：\n{gap_text}"),
-    )
-    .await;
 
     if replanning {
         return Ok(());
@@ -409,6 +414,14 @@ async fn prepare_acceptance_plan(
     plan: &domain::ProjectPlan,
     snapshot: &str,
 ) -> Result<()> {
+    // 协议规定 execute 必须带 plan，因此验收触发的重规划只走这条路径：
+    // 自动重规划上限与用户设置的重规划上限都在这里检查并计数。
+    if project.acceptance_round >= domain::MAX_AUTO_ACCEPTANCE_REPLANS {
+        return block_acceptance_limit(state, project, &plan.message, snapshot).await;
+    }
+    if !replan::ensure_allowed_locked(state, project).await? {
+        return Ok(());
+    }
     let goal = plan
         .goal
         .as_deref()
@@ -444,8 +457,9 @@ async fn prepare_acceptance_plan(
          THEN status ELSE ? END, replan_active = 1, replan_generation = replan_generation + 1, \
          replan_source = 'acceptance_plan', replan_proposal = ?, replan_previous_stage = ?, \
          replan_previous_goal = ?, replan_requested_at = ?, blocked_reason = NULL, \
-         acceptance = ?, acceptance_passed = 0, acceptance_at = ?, report = NULL, \
-         report_feedback = NULL, updated_at = ? WHERE id = ? AND replan_active = 0",
+         acceptance = ?, acceptance_passed = 0, acceptance_round = acceptance_round + 1, \
+         acceptance_at = ?, report = NULL, report_feedback = NULL, updated_at = ? \
+         WHERE id = ? AND replan_active = 0",
     )
     .bind(STAGE_ANALYSIS)
     .bind(STATUS_RUNNING)
@@ -467,8 +481,70 @@ async fn prepare_acceptance_plan(
         &state.bus,
         Some(&project.id),
         None,
+        "replan_requested",
+        format!(
+            "项目验收触发的自动重规划（{}/{}）：{}",
+            project.acceptance_round + 1,
+            domain::MAX_AUTO_ACCEPTANCE_REPLANS,
+            plan.message.trim()
+        ),
+    )
+    .await;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
         "acceptance_plan_prepared",
-        "项目验收要求更多 Agent 工作，已保存替代方案，等待在途作业结算后应用",
+        format!(
+            "项目验收要求更多 Agent 工作，已保存替代方案（自动重规划 {}/{}），等待在途作业结算后应用",
+            project.acceptance_round + 1,
+            domain::MAX_AUTO_ACCEPTANCE_REPLANS
+        ),
+    )
+    .await;
+    Ok(())
+}
+
+/// 自动重规划额度用尽：停在总结阶段交人工裁决，不保存替代方案。
+async fn block_acceptance_limit(
+    state: &AppState,
+    project: &ProjectRow,
+    detail: &str,
+    snapshot: &str,
+) -> Result<()> {
+    let detail = if detail.trim().is_empty() {
+        "最近一次验收仍未通过".to_string()
+    } else {
+        detail.trim().to_string()
+    };
+    let blocked_reason = format!(
+        "项目验收自动重规划次数已达上限（{} 次），最近一次仍未通过，等待人工裁决：\n{detail}",
+        domain::MAX_AUTO_ACCEPTANCE_REPLANS
+    );
+    let timestamp = now();
+    sqlx::query(
+        "UPDATE projects SET stage = ?, status = CASE WHEN status IN ('pausing', 'paused', 'archived') \
+         THEN status ELSE ? END, acceptance = ?, acceptance_passed = 0, acceptance_at = ?, \
+         replan_active = 0, replan_proposal = NULL, blocked_reason = ?, report = NULL, \
+         report_feedback = NULL, updated_at = ? WHERE id = ?",
+    )
+    .bind(STAGE_SUMMARIZING)
+    .bind(STATUS_BLOCKED)
+    .bind(snapshot)
+    .bind(&timestamp)
+    .bind(&blocked_reason)
+    .bind(&timestamp)
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "project_acceptance_blocked",
+        blocked_reason,
     )
     .await;
     Ok(())

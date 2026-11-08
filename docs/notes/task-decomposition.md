@@ -164,4 +164,4 @@
 3. [How we built our multi-agent research system](https://www.anthropic.com/engineering/multi-agent-research-system)，Anthropic，2025 年 6 月。多 Agent 研究系统的生产实践及适用边界。
 4. [Single-agent or Multi-agent Systems? Why Not Both?](https://arxiv.org/abs/2505.18286)，2025 年 5 月。单、多 Agent 的实证比较与按请求级联策略。
 
-相关定义与当前行为见 [DESIGN §2.1](../DESIGN.md#21-项目分析) 和 [TECH §5.1](../TECH.md#51-分析结果)。本文记录选择依据，不维护运行协议或实施步骤。
+相关定义与当前行为见 [prod/flow.md §2](../prod/flow.md#2-任务拆分) 和 [tech/verification.md §1](../tech/verification.md#1-规划结果校验)、[tech/prompts.md §8](../tech/prompts.md#8-拆分粒度提示)。本文记录选择依据，不维护运行协议或实施步骤。

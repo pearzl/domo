@@ -141,10 +141,8 @@ export function AgentsPage() {
         model_args: parseJsonArray(form.modelArgs),
         availability,
         usage_limit: usageLimit,
+        add_to_existing_pools: form.addToExistingPools,
       };
-      if (!editing) {
-        input.add_to_existing_pools = form.addToExistingPools;
-      }
       if (editing) {
         await api.updateAgent(editing.id, input);
       } else {

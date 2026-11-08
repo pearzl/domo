@@ -95,6 +95,36 @@ async fn request_inner(
     request_locked(state, project_id, reason, source, goal, expected).await
 }
 
+/// 所有会推进重规划代际的入口共用同一检查：人工、执行者、报告驳回与验收方案
+/// 都必须先通过次数上限。返回 `false` 表示已阻塞并记录原因。
+/// 调用方持有调度锁。
+pub(crate) async fn ensure_allowed_locked(state: &AppState, project: &ProjectRow) -> Result<bool> {
+    let limits = crate::delivery::limits(&state.db, &project.id).await?;
+    let Some(limit) = limits.replan_limit else {
+        return Ok(true);
+    };
+    if project.replan_generation < limit {
+        return Ok(true);
+    }
+    let reason = format!(
+        "项目重规划次数达到上限，累计 {} 次；请提高限制后重新发起重规划",
+        project.replan_generation
+    );
+    sqlx::query("UPDATE projects SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'blocked' END, \
+        blocked_reason = ?, updated_at = ? WHERE id = ?")
+        .bind(&reason).bind(now()).bind(&project.id).execute(&state.db).await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "project_limit_reached",
+        &reason,
+    )
+    .await;
+    Ok(false)
+}
+
 /// Caller holds the scheduling lock; approvals use the same guarded transition
 /// as human and acceptance requests.
 pub(crate) async fn request_locked(
@@ -111,27 +141,7 @@ pub(crate) async fn request_locked(
     if project.status.as_deref() == Some(STATUS_ARCHIVED) {
         return Ok(None);
     }
-    let limits = crate::delivery::limits(&state.db, project_id).await?;
-    if limits
-        .replan_limit
-        .is_some_and(|limit| project.replan_generation >= limit)
-    {
-        let reason = format!(
-            "项目重规划次数达到上限，累计 {} 次；请提高限制后重新发起重规划",
-            project.replan_generation
-        );
-        sqlx::query("UPDATE projects SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'blocked' END, \
-            blocked_reason = ?, updated_at = ? WHERE id = ?")
-            .bind(&reason).bind(now()).bind(project_id).execute(&state.db).await?;
-        emit(
-            &state.db,
-            &state.bus,
-            Some(project_id),
-            None,
-            "project_limit_reached",
-            &reason,
-        )
-        .await;
+    if !ensure_allowed_locked(state, &project).await? {
         return Ok(None);
     }
     if expected.is_some_and(|expected| {

@@ -148,6 +148,10 @@ export function ProjectPage({
     setTaskQuery,
     taskFilter,
     setTaskFilter,
+    taskStage,
+    setTaskStage,
+    taskMilestone,
+    setTaskMilestone,
     merging,
     mergeNotice,
     archiveRefs,
@@ -183,7 +187,10 @@ export function ProjectPage({
         <button className="ghost" onClick={onBack}>
           ← 返回项目
         </button>
-        <ErrorBox message={error || "项目不存在"} />
+        <ErrorBox
+          message={error || "项目不存在"}
+          onRetry={() => void refresh()}
+        />
       </div>
     );
   }
@@ -193,6 +200,8 @@ export function ProjectPage({
     selectedTaskId,
     taskQuery,
     taskFilter,
+    taskStage,
+    taskMilestone,
     message,
     busy,
     confirming,
@@ -577,6 +586,10 @@ export function ProjectPage({
             onTaskQueryChange={setTaskQuery}
             taskFilter={taskFilter}
             onTaskFilterChange={setTaskFilter}
+            taskStage={taskStage}
+            onTaskStageChange={setTaskStage}
+            taskMilestone={taskMilestone}
+            onTaskMilestoneChange={setTaskMilestone}
             taskCounts={taskCounts}
             searchActive={searchActive}
             onResetTaskFilter={resetTaskFilter}
@@ -606,7 +619,17 @@ export function ProjectPage({
         )}
       </section>
 
-      <ProjectTopBlocks detail={detail} onRefresh={() => refresh()} />
+      <ProjectTopBlocks
+        detail={detail}
+        onRefresh={() => refresh()}
+        onOpenTask={(taskId) => selectTask(taskId)}
+        onOpenJob={(jobId) => {
+          // 任务作业打开任务抽屉，项目级作业在信息页展开定位。
+          const job = jobs.find((item) => item.id === jobId);
+          if (job?.task_id) selectTask(job.task_id);
+          else selectTab("info", jobId);
+        }}
+      />
 
       {selectedTask ? (
         <TaskDrawer

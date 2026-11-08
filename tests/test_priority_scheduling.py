@@ -30,6 +30,7 @@ from harness import (
 HIGH_SCRIPT = '''\
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -50,8 +51,14 @@ time.sleep(4)
 os.makedirs(os.path.join(cwd, "domo_mock"), exist_ok=True)
 with open(os.path.join(cwd, "domo_mock", f"{key}.txt"), "w", encoding="utf-8") as handle:
     handle.write(key + "\\n")
-with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:
-    json.dump(
+subprocess.run(["git", "add", "-A"], check=True, cwd=cwd)
+subprocess.run(
+    ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+     "commit", "-q", "-m", "deliver " + key],
+    check=True,
+    cwd=cwd,
+)
+with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:    json.dump(
         {"kind": "done", "summary": f"高优先级 CLI 完成 {key}", "commit_files": [f"domo_mock/{key}.txt"]},
         handle,
         ensure_ascii=False,
@@ -61,6 +68,7 @@ with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle
 FLAKY_SCRIPT = '''\
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -86,8 +94,14 @@ time.sleep(0.2)
 os.makedirs(os.path.join(cwd, "domo_mock"), exist_ok=True)
 with open(os.path.join(cwd, "domo_mock", f"{key}.txt"), "w", encoding="utf-8") as handle:
     handle.write(key + "\\n")
-with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:
-    json.dump(
+subprocess.run(["git", "add", "-A"], check=True, cwd=cwd)
+subprocess.run(
+    ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+     "commit", "-q", "-m", "deliver " + key],
+    check=True,
+    cwd=cwd,
+)
+with open(os.path.join(job_dir, "result.json"), "w", encoding="utf-8") as handle:    json.dump(
         {"kind": "done", "summary": f"换人 Agent 完成 {key}", "commit_files": [f"domo_mock/{key}.txt"]},
         handle,
         ensure_ascii=False,
@@ -163,7 +177,7 @@ def main():
                                 server.base,
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = detail["messages"][-1] if detail["messages"] else None
                         if last and last["role"] == "planner" and not detail.get("proposal"):

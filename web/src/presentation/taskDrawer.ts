@@ -16,6 +16,7 @@ export type DrawerTailSection =
   | "rawError"
   | "guidance"
   | "jobs"
+  | "events"
   | "agentPool";
 
 export interface DrawerTaskInput {
@@ -93,7 +94,7 @@ export function drawerLayout(task: DrawerTaskInput): DrawerLayout {
 
   // 原始错误只保留一个默认收起的入口；有 gate 时由 gate 面板承载。
   if (!gateCarriesError && task.last_error) tail.push("rawError");
-  tail.push("guidance", "jobs", "agentPool");
+  tail.push("guidance", "jobs", "events", "agentPool");
 
   return { lead, tail, gateCarriesError };
 }

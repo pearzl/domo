@@ -6,7 +6,14 @@ import {
   TaskPanel,
   TaskPanelActions,
 } from "./TaskBoard";
-import { TASK_FILTERS, type TaskFilter } from "../presentation/taskList";
+import {
+  TASK_FILTERS,
+  TASK_MILESTONE_FILTERS,
+  TASK_STAGE_FILTERS,
+  type TaskFilter,
+  type TaskMilestoneFilter,
+  type TaskStageFilter,
+} from "../presentation/taskList";
 
 /// 任务选项卡：视图切换、搜索筛选、任务列表或 DAG。
 export function ProjectTasksSection({
@@ -22,6 +29,10 @@ export function ProjectTasksSection({
   onTaskQueryChange,
   taskFilter,
   onTaskFilterChange,
+  taskStage,
+  onTaskStageChange,
+  taskMilestone,
+  onTaskMilestoneChange,
   taskCounts,
   searchActive,
   onResetTaskFilter,
@@ -43,6 +54,10 @@ export function ProjectTasksSection({
   onTaskQueryChange: (query: string) => void;
   taskFilter: TaskFilter;
   onTaskFilterChange: (filter: TaskFilter) => void;
+  taskStage: TaskStageFilter;
+  onTaskStageChange: (stage: TaskStageFilter) => void;
+  taskMilestone: TaskMilestoneFilter;
+  onTaskMilestoneChange: (milestone: TaskMilestoneFilter) => void;
   taskCounts: Record<TaskFilter, number>;
   searchActive: boolean;
   onResetTaskFilter: () => void;
@@ -85,6 +100,38 @@ export function ProjectTasksSection({
         placeholder="按 key 或标题筛选"
         aria-label="按 key 或标题筛选任务"
       />
+      <div className="task-filter-selects">
+        <label className="task-filter-select">
+          <span className="sr-only">按阶段筛选</span>
+          <select
+            value={taskStage}
+            onChange={(event) => onTaskStageChange(event.target.value as TaskStageFilter)}
+            aria-label="按阶段筛选任务"
+          >
+            {TASK_STAGE_FILTERS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="task-filter-select">
+          <span className="sr-only">按里程碑筛选</span>
+          <select
+            value={taskMilestone}
+            onChange={(event) =>
+              onTaskMilestoneChange(event.target.value as TaskMilestoneFilter)
+            }
+            aria-label="按里程碑筛选任务"
+          >
+            {TASK_MILESTONE_FILTERS.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       <div className="task-filters" role="group" aria-label="任务筛选">
         {TASK_FILTERS.map((filter) => (
           <button
@@ -156,7 +203,7 @@ export function ProjectTasksSection({
 
   const taskFooter = tasks.length > 0 && taskView === "list" ? (
     <div className="legend muted">
-      阶段：待启动 → 执行 → 验收 → 完成。待启动表示等待前置任务，排队表示等待 Agent 派发。作业数按当前记录统计，自动尝试与拒绝计数不等于历史轮次。派生任务与普通任务遵循同一验收规则；Git 工作区合入后完成，普通工作区直接保留产物。队列调整不改变依赖关系。
+      阶段：待启动 → 执行 → 验收 → 完成。待启动表示等待前置任务，排队表示等待 Agent 派发。作业数按当前记录统计；验收退回次数决定执行上限的剩余额度，不等于历史轮次。派生任务与普通任务遵循同一验收规则；Git 工作区合入后完成，普通工作区直接保留产物。队列调整不改变依赖关系。
     </div>
   ) : null;
 

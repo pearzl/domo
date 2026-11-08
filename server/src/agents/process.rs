@@ -128,6 +128,7 @@ pub(super) async fn run_process(
             let _ = std::fs::write(spec.job_dir.join("pid"), format!("{pid}:{start}"));
         }
     }
+    apply_kill_intent(&spec.job_dir, pid);
     if let Some(input) = stdin {
         if let Some(mut pipe) = child.stdin.take() {
             tokio::spawn(async move {
@@ -246,11 +247,41 @@ pub fn job_process_alive(job_dir: &Path) -> bool {
 /// Kills the process recorded for a job. Returns true only when the pid file
 /// matched and the process was actually terminated, which lets the runner tell
 /// a watchdog kill from a process that had already exited on its own.
+/// 取消或暂停可能落在进程启动与写入 pid 之间的窗口里。此时把终止意图留在作业
+/// 目录，运行侧写完 pid 后按意图自行终止，避免留下无法回收的 Agent 进程。
+const KILL_INTENT: &str = "kill-intent";
+
 pub fn kill_job_dir(job_dir: &Path) -> bool {
-    let Some(pid) = recorded_job_pid(job_dir) else {
-        return false;
-    };
-    kill_process_group(pid)
+    match recorded_job_pid(job_dir) {
+        Some(pid) => {
+            let killed = kill_process_group(pid);
+            tracing::debug!(pid, killed, "终止作业进程");
+            killed
+        }
+        None => {
+            // pid 文件已存在说明这一轮进程跑过并自行结束，残留的意图会在同一作业的
+            // 续跑里生效、把新进程直接杀掉，所以只有真正没登记过的启动窗口才记意图。
+            if job_dir.join("pid").exists() {
+                return false;
+            }
+            let _ = std::fs::write(job_dir.join(KILL_INTENT), b"1");
+            tracing::debug!(dir = %job_dir.display(), "作业进程尚未登记，记录终止意图");
+            false
+        }
+    }
+}
+
+/// 终止刚启动、但在启动窗口内已被取消的进程。
+fn apply_kill_intent(job_dir: &Path, pid: Option<u32>) {
+    let marker = job_dir.join(KILL_INTENT);
+    if !marker.exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(&marker);
+    if let Some(pid) = pid {
+        kill_process_group(pid);
+        tracing::info!(pid, "作业在启动窗口内被取消，已终止进程");
+    }
 }
 
 /// Reads the pid file and rejects a recycled pid by comparing the recorded
@@ -437,6 +468,24 @@ mod tests {
         assert!(!kill_job_dir(&dir));
         assert!(!job_process_alive(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill_job_dir_records_intent_only_before_a_pid_is_written() {
+        // 启动窗口：还没有 pid，留下意图让启动方自己终止。
+        let window = std::env::temp_dir().join(format!("domo-kill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&window).unwrap();
+        assert!(!kill_job_dir(&window));
+        assert!(window.join(KILL_INTENT).exists());
+        let _ = std::fs::remove_dir_all(&window);
+
+        // 进程跑完再看：pid 已登记，不能留下会误杀续跑进程的意图。
+        let ended = std::env::temp_dir().join(format!("domo-kill-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ended).unwrap();
+        std::fs::write(ended.join("pid"), "999999:stale").unwrap();
+        assert!(!kill_job_dir(&ended));
+        assert!(!ended.join(KILL_INTENT).exists());
+        let _ = std::fs::remove_dir_all(&ended);
     }
 
     #[test]

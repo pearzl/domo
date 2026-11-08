@@ -10,6 +10,8 @@ import {
   replanSummary,
   taskFilterCounts,
   type TaskFilter,
+  type TaskMilestoneFilter,
+  type TaskStageFilter,
 } from "./taskList";
 import {
   resolveProjectTab,
@@ -20,6 +22,8 @@ export interface ProjectPageViewInput {
   selectedTaskId: string | null;
   taskQuery: string;
   taskFilter: TaskFilter;
+  taskStage: TaskStageFilter;
+  taskMilestone: TaskMilestoneFilter;
   message: string;
   busy: boolean;
   confirming: boolean;
@@ -56,7 +60,12 @@ export function projectPageView(
   const queueIds = reordableQueueIds(tasks, archived);
 
   const taskCounts = taskFilterCounts(tasks);
-  const searchActive = hasActiveQuery(input.taskQuery, input.taskFilter);
+  const searchActive = hasActiveQuery(
+    input.taskQuery,
+    input.taskFilter,
+    input.taskStage,
+    input.taskMilestone,
+  );
   const replanPreview = replanSummary(tasks);
   const activeBlock = resolveProjectTab(project.stage, input.activeTab);
   // 选项卡徽标：任务数、待确认方案与报告就绪标记。
@@ -70,7 +79,13 @@ export function projectPageView(
   };
   const selectedTask =
     detail.tasks.find((task) => task.id === input.selectedTaskId) ?? null;
-  const visibleTasks = filterTasks(tasks, input.taskQuery, input.taskFilter);
+  const visibleTasks = filterTasks(
+    tasks,
+    input.taskQuery,
+    input.taskFilter,
+    input.taskStage,
+    input.taskMilestone,
+  );
   // 方案确认：有未发送的修改意见或直接完成冲突时，用提示说明确认被暂时挡住的原因。
   const confirmBlockedReason = !proposal
     ? null

@@ -139,7 +139,8 @@ pub(super) async fn fail_runtime(state: &AppState, job_id: &str, reason: &str) -
         return Ok(());
     }
     if job.role == "merge_conflict" {
-        sqlx::query("UPDATE merge_requests SET state = 'failed', error = ? WHERE job_id = ?")
+        // 用户已停止处理时保留取消结果，不被迟到的失败结算覆盖。
+        sqlx::query("UPDATE merge_requests SET state = 'failed', error = ? WHERE job_id = ? AND state IN ('waiting', 'running')")
             .bind(reason)
             .bind(job_id)
             .execute(&state.db)

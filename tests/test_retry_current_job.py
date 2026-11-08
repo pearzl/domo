@@ -16,14 +16,14 @@ job_dir = pathlib.Path(os.environ["DOMO_JOB_DIR"])
 context = json.loads((job_dir / "context.json").read_text(encoding="utf-8"))
 content = pathlib.Path("domo_mock/T1.txt").read_text(encoding="utf-8")
 passed = "T1" in content and pathlib.Path(PASS_ROOT, context["project"]["id"]).is_file()
-result = {"pass": passed, "reason": "报告核验完成", "issues": [] if passed else ["补充报告结论"],
+result = {
+    "result": "pass" if passed else "execute",
+    "issues": [] if passed else [{"title": "补充报告结论", "detail": "结论不完整"}],
     "evidence": {"contract_id": context["contract"]["id"], "artifact_version": context["artifact_version"],
         "artifacts": ["domo_mock/T1.txt"], "risks": [], "human_checks": [],
         "criteria": [{"criterion": item, "passed": passed,
             "checks": [{"method": "检查报告结论", "result": "满足要求" if passed else "结论不完整"}]}
             for item in context["task"]["acceptance"]]}}
-if not passed:
-    result.update(next_action="execute", guidance="补充报告结论")
 (job_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
 '''
 

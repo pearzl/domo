@@ -25,10 +25,14 @@ mod lifecycle;
 mod merge;
 mod project;
 mod prompt;
+mod task_merge;
 mod verifier;
 mod worktree;
 
 use self::agent::{append_log_separator, continuation_allowed, merge_usage, run_agent_job};
+
+/// 项目工作区出现未提交文件时的阻塞原因前缀；用于去重识别。
+const DIRTY_WORKSPACE_NOTE: &str = "项目工作区存在未提交文件";
 
 async fn validate_job_snapshot(cwd: &std::path::Path, job_dir: &std::path::Path) -> Result<()> {
     let config_path = job_dir.join("config.snapshot");
@@ -63,15 +67,69 @@ async fn validate_worktree_branch(cwd: &std::path::Path, task: Option<&TaskRow>)
     Ok(())
 }
 
-/// The executor owns its task-branch commit. DOMO only checks that nothing was
-/// left uncommitted; it never stages or commits on the executor's behalf.
-async fn require_committed(cwd: &std::path::Path) -> Result<()> {
-    if git::status_porcelain(cwd).await?.trim().is_empty() {
+/// 交付内容由 Agent 自行提交，项目工作区在作业结束后应当干净；出现未提交文件
+/// 说明作业被中断或进程被杀。DOMO 不代为清理，保留现场并把这件事记录到项目状态。
+pub(crate) async fn record_dirty_project_workspace(
+    state: &AppState,
+    project: &ProjectRow,
+    dirty: &str,
+) -> Result<()> {
+    if dirty.trim().is_empty() {
         return Ok(());
     }
-    Err(anyhow!(
-        "执行者未提交交付内容：任务分支仍有未提交改动。请在结束前自行 git add/commit；DOMO 不会代为提交。"
-    ))
+    let Some(current) = load_project(&state.db, &project.id).await? else {
+        return Ok(());
+    };
+    if current.stage == STAGE_COMPLETED
+        || matches!(
+            current.status.as_deref(),
+            Some(STATUS_ARCHIVED | STATUS_PAUSED | STATUS_PAUSING)
+        )
+        || current
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains(DIRTY_WORKSPACE_NOTE))
+    {
+        return Ok(());
+    }
+    let files: Vec<&str> = dirty
+        .lines()
+        .filter_map(|line| line.get(3..).map(str::trim))
+        .filter(|path| !path.is_empty())
+        .take(5)
+        .collect();
+    let note = format!(
+        "{DIRTY_WORKSPACE_NOTE}：{}。请在工作区提交或还原这些改动后继续；DOMO 不会代为清理。",
+        if files.is_empty() {
+            "（无法列出文件名）".to_string()
+        } else {
+            files.join("、")
+        }
+    );
+    let reason = match current.blocked_reason.as_deref().map(str::trim) {
+        Some(existing) if !existing.is_empty() => format!("{existing}\n{note}"),
+        _ => note,
+    };
+    sqlx::query(
+        "UPDATE projects SET status = ?, blocked_reason = ?, blocked_kind = 'workspace', \
+         updated_at = ? WHERE id = ?",
+    )
+    .bind(STATUS_BLOCKED)
+    .bind(&reason)
+    .bind(now())
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "project_blocked",
+        reason,
+    )
+    .await;
+    Ok(())
 }
 
 /// Only analysis may run before a plan is confirmed. Every execution-side role
@@ -203,7 +261,9 @@ use self::project::{
     handle_summary_failure,
 };
 use self::prompt::{build_context, build_prompt_data};
+pub(crate) use self::task_merge::{merge_task_branch, reconcile_task_merges};
 pub(crate) use self::verifier::handoff_merge_conflict_unlocked;
+pub(crate) use self::verifier::publish_task_memory;
 use self::verifier::{handle_verdict, handle_verifier_failure};
 pub(crate) use self::worktree::task_merge_target;
 use self::worktree::{ensure_worktree_root, prepare_task_worktree, prepare_verify_worktree};
@@ -697,10 +757,14 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             CorrectionKind::Missing => (missing_rounds, crate::continuation::MAX_MISSING),
             CorrectionKind::Protocol => (protocol_rounds, crate::continuation::MAX_PROTOCOL),
         };
-        if protocol_error.is_none()
+        let exhausted = protocol_error.is_none()
             || used_rounds >= limit_rounds
-            || !continuation_allowed(state, &job, &project, task.as_ref()).await?
-        {
+            || (job.role == ROLE_EXECUTOR
+                && protocol_error
+                    .as_deref()
+                    .is_some_and(crate::domain::unknown_result_kind_error))
+            || !continuation_allowed(state, &job, &project, task.as_ref()).await?;
+        if exhausted {
             break;
         }
         let remaining = job_deadline.saturating_duration_since(Instant::now());
@@ -838,16 +902,23 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         let _guard = state.git_lock.lock().await;
         let _ = git::remove_worktree(&paths::project_repo(&workspace), &cwd).await;
     }
-    if project.is_git()
+    let dirty_workspace = if project.is_git()
         && !has_checkpoint
         && matches!(
             job.role.as_str(),
             JOB_ROLE_ANALYSIS | JOB_ROLE_ACCEPTANCE | JOB_ROLE_SUMMARY
-        )
-    {
+        ) {
+        // 只读取现场，不代为清理：交付内容由 Agent 自行提交，作业结束后工作区
+        // 应当干净。仍未提交的文件（作业被中断、进程被杀）保留原样，结算后
+        // 连同文件名记录到项目状态，由人工提交或还原。
         let _guard = state.git_lock.lock().await;
-        let _ = git::reset_hard(&paths::project_repo(&workspace)).await;
-    }
+        git::status_porcelain(&paths::project_repo(&workspace))
+            .await
+            .ok()
+            .filter(|status| !status.trim().is_empty())
+    } else {
+        None
+    };
 
     let fresh_project = load_project(&state.db, &project.id)
         .await?
@@ -1036,6 +1107,21 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         )
         .await?
         {
+            if status == JOB_STATUS_FAILED {
+                // 评审失败与其他项目作业共用同一跳过状态：需要换人时记在项目
+                // 规划者或父任务执行者上，下一次成功派发后清除。
+                let reason = error.as_deref().unwrap_or("重规划评审失败");
+                let kind = job
+                    .failure_kind
+                    .as_deref()
+                    .and_then(crate::domain::FailureKind::parse)
+                    .unwrap_or(crate::domain::FailureKind::Transient);
+                let effect =
+                    self::failure::apply_agent_failure(state, &agent, reason, kind).await?;
+                if effect.switch {
+                    crate::replan_review::mark_agent_skipped(state, &job).await?;
+                }
+            }
             crate::replan_review::settle_locked(
                 state,
                 &job,
@@ -1107,6 +1193,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             .await?;
             if finished {
                 transition?;
+                if let Some(dirty) = dirty_workspace.as_deref() {
+                    record_dirty_project_workspace(state, &project, dirty).await?;
+                }
             }
             return Ok(());
         }
@@ -1126,6 +1215,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             .await?;
             if finished {
                 transition?;
+                if let Some(dirty) = dirty_workspace.as_deref() {
+                    record_dirty_project_workspace(state, &project, dirty).await?;
+                }
             }
             return Ok(());
         }
@@ -1167,8 +1259,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let check = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
-                    validate_job_snapshot(&cwd, &job_dir).await?;
-                    require_committed(&cwd).await
+                    validate_job_snapshot(&cwd, &job_dir).await
                 } else {
                     Ok(())
                 };
@@ -1250,8 +1341,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let check = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
-                    validate_job_snapshot(&cwd, &job_dir).await?;
-                    require_committed(&cwd).await
+                    validate_job_snapshot(&cwd, &job_dir).await
                 } else {
                     Ok(())
                 };
@@ -1470,6 +1560,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     .await?;
     if finished {
         transition?;
+        if let Some(dirty) = dirty_workspace.as_deref() {
+            record_dirty_project_workspace(state, &project, dirty).await?;
+        }
     }
     Ok(())
 }

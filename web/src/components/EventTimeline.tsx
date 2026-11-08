@@ -389,6 +389,8 @@ export function EventTimeline({
   defaultFilter = "key",
   showFilters = true,
   emptyText = "暂无事件",
+  onOpenTask,
+  onOpenJob,
 }: {
   events: AuditEvent[];
   tasks?: Task[];
@@ -396,9 +398,19 @@ export function EventTimeline({
   defaultFilter?: EventFilter;
   showFilters?: boolean;
   emptyText?: string;
+  onOpenTask?: (taskId: string) => void;
+  onOpenJob?: (jobId: string) => void;
 }) {
   const [filter, setFilter] = useState<EventFilter>(defaultFilter);
+  // 对象过滤：项目级事件与单个任务的事件分开查看；不跨会话保存。
+  const [object, setObject] = useState<string>("all");
   const [visibleCount, setVisibleCount] = useState(20);
+
+  const scoped = useMemo(() => {
+    if (object === "all") return events;
+    if (object === "project") return events.filter((event) => !event.task_id);
+    return events.filter((event) => event.task_id === object);
+  }, [events, object]);
 
   const taskKeys = useMemo(() => {
     const map = new Map<string, string>();
@@ -421,19 +433,38 @@ export function EventTimeline({
   const counts = useMemo(() => {
     const result: Record<EventFilter, number> = { key: 0, all: 0, jobs: 0, config: 0 };
     for (const definition of FILTERS) {
-      result[definition.key] = buildTimeline(filterEvents(events, definition.key)).length;
+      result[definition.key] = buildTimeline(filterEvents(scoped, definition.key)).length;
     }
     return result;
-  }, [events]);
+  }, [scoped]);
 
   const items = useMemo(() => {
-    return buildTimeline(filterEvents(events, filter)).reverse();
-  }, [events, filter]);
+    return buildTimeline(filterEvents(scoped, filter)).reverse();
+  }, [scoped, filter]);
 
   return (
     <div className="event-timeline">
       {showFilters ? (
         <div className="event-toolbar">
+          {tasks.length > 0 ? (
+            <select
+              className="event-object-filter"
+              aria-label="按对象过滤"
+              value={object}
+              onChange={(event) => {
+                setObject(event.target.value);
+                setVisibleCount(20);
+              }}
+            >
+              <option value="all">全部对象</option>
+              <option value="project">仅项目级</option>
+              {tasks.map((task) => (
+                <option key={task.id} value={task.id}>
+                  {task.key} {task.title}
+                </option>
+              ))}
+            </select>
+          ) : null}
           <div className="event-filters" role="group" aria-label="事件过滤">
             {FILTERS.map((definition) => (
               <button
@@ -464,6 +495,7 @@ export function EventTimeline({
                   item={item}
                   task={jobTask(item.jobId, item.events, jobMap, taskMap, taskKeys)}
                   jobs={jobMap}
+                  onOpenJob={onOpenJob}
                 />
               );
             }
@@ -476,6 +508,7 @@ export function EventTimeline({
                 key={`event-${event.id}`}
                 event={event}
                 taskKey={taskKeyFor(event, taskKeys)}
+                onOpenTask={onOpenTask}
               />
             );
           })}
@@ -486,7 +519,15 @@ export function EventTimeline({
   );
 }
 
-function EventRow({ event, taskKey }: { event: AuditEvent; taskKey: string | null }) {
+function EventRow({
+  event,
+  taskKey,
+  onOpenTask,
+}: {
+  event: AuditEvent;
+  taskKey: string | null;
+  onOpenTask?: (taskId: string) => void;
+}) {
   return (
     <div className="event-item">
       <div className="event">
@@ -497,7 +538,17 @@ function EventRow({ event, taskKey }: { event: AuditEvent; taskKey: string | nul
           <EventMessage event={event} />
         </div>
         <div className="event-meta muted">
-          {taskKey ? <span className="event-task">{taskKey}</span> : null}
+          {taskKey && event.task_id && onOpenTask ? (
+            <button
+              type="button"
+              className="ghost event-task"
+              onClick={() => onOpenTask(event.task_id as string)}
+            >
+              {taskKey}
+            </button>
+          ) : taskKey ? (
+            <span className="event-task">{taskKey}</span>
+          ) : null}
           <span className="event-time">{formatTime(event.created_at)}</span>
         </div>
       </div>
@@ -549,10 +600,12 @@ function JobRow({
   item,
   task,
   jobs,
+  onOpenJob,
 }: {
   item: Extract<TimelineItem, { type: "job" }>;
   task: JobTaskRef;
   jobs: Map<string, JobSummary>;
+  onOpenJob?: (jobId: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const job = jobs.get(item.jobId);
@@ -583,6 +636,15 @@ function JobRow({
               {task.key ? `${task.key} · ` : ""}
               {shortText(task.title, 60)}
             </span>
+          ) : null}
+          {onOpenJob ? (
+            <button
+              type="button"
+              className="ghost event-toggle"
+              onClick={() => onOpenJob(item.jobId)}
+            >
+              查看作业
+            </button>
           ) : null}
           {failure ? (
             <span className="event-failure">

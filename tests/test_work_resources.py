@@ -27,6 +27,9 @@ assert not task.is_relative_to(pathlib.Path.cwd())
 assert not task.is_relative_to(job)
 tool = project / "report_input.py"
 counter = task / "attempt.txt"
+NOTE = "报告核对工具 report_input.py 位于本项目资源目录，版本 v1，运行输出 report-data-v1"
+def remembered(context):
+    return any(r["text"] == NOTE for r in context["shared"]["records"])
 if role == "executor":
     assert "按范围准备持续使用" in prompt
     attempt = int(counter.read_text()) + 1 if counter.exists() else 1
@@ -41,15 +44,10 @@ if role == "executor":
     else:
         assert attempt == 1
         assert not (task / "input.txt").exists()
-    if key != "T1" or attempt > 1:
-        record = next(r for r in context["shared"]["records"] if r["topic"] == "报告核对工具")
-        assert json.loads(record["body"])["tool"] == str(tool)
-    records = []
-    if key == "T1" and attempt == 1:
-        records = [{"topic": "报告核对工具", "body": json.dumps({"tool": str(tool), "version": "v1"}),
-                    "scope": [], "evidence": [str(tool)]},
-                   {"topic": "任务核对输入", "body": str(task / "input.txt"),
-                    "scope": [key], "evidence": [str(task / "input.txt")]}]
+        # 记忆只在任务完成后发布，因此只有 T1 之后的作业能看到这条记录。
+        assert remembered(context), context["shared"]["records"]
+        assert tool.is_file()
+    records = [{"text": NOTE}] if key == "T1" else []
     if sys.argv[1] == "decision" and key == "T1" and attempt == 1:
         result = {"kind": "replan", "reason": "已准备并登记当前输入；仍需上级落实访问条件",
                   "shared_updates": records}
@@ -57,6 +55,11 @@ if role == "executor":
         output = pathlib.Path("domo_mock") / (key + ".txt")
         output.parent.mkdir(exist_ok=True)
         output.write_text(key, encoding="utf-8")
+        if pathlib.Path(".git").exists():
+            subprocess.run(["git", "add", "-A"], check=True)
+            if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+                subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                                "commit", "-q", "-m", "deliver " + key], check=True)
         result = {"kind": "done", "summary": "报告已生成，当前核对环境可复用",
                   "commit_files": [output.as_posix()], "shared_updates": records}
 else:
@@ -64,19 +67,19 @@ else:
     assert "资源目录只读" in prompt
     assert "按范围准备持续使用" not in prompt
     attempt = int(counter.read_text())
-    assert any(r["topic"] == "报告核对工具" for r in context["shared"]["records"])
+    if key != "T1":
+        assert remembered(context), context["shared"]["records"]
     check = subprocess.run([sys.executable, str(tool)], check=True, capture_output=True, text=True)
     assert check.stdout.strip() == "report-data-v1"
     passed = not (sys.argv[1] == "rework" and key == "T1" and attempt == 1)
-    result = {"pass": passed, "reason": "核对当前输入与报告", "issues": [] if passed else ["报告需要补充核对"],
+    result = {"result": "pass" if passed else "execute",
+              "issues": [] if passed else ["报告需要补充核对"],
               "evidence": {"contract_id": context["contract"]["id"],
                            "artifact_version": context["artifact_version"],
                            "artifacts": ["domo_mock/" + key + ".txt"], "risks": [], "human_checks": [],
                            "criteria": [{"criterion": c, "passed": passed,
                                          "checks": [{"method": "运行当前报告核对工具", "result": check.stdout.strip()}]}
                                         for c in context["task"]["acceptance"]]}}
-    if not passed:
-        result.update(next_action="execute", guidance="复用当前任务输入补充核对")
 (job / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 '''
 
@@ -85,7 +88,11 @@ def settled(server, base, predicate):
     def check():
         detail = server.call("GET", base)
         return detail if predicate(detail) and not any(j["status"] == "running" for j in detail["jobs"]) else None
-    return wait_for(check, "资源接力流程结算", 45)
+    try:
+        return wait_for(check, "资源接力流程结算", 45)
+    except AssertionError:
+        print(json.dumps(server.call("GET", base), ensure_ascii=False)[:4000], flush=True)
+        raise
 
 
 def scenario(root, workspace_type, mode):
@@ -115,7 +122,8 @@ def scenario(root, workspace_type, mode):
             review = next(j for j in current["jobs"] if j["role"] == "replan_review")
             review_context = json.loads(Path(project["workspace"], "jobs", review["id"], "context.json").read_text(encoding="utf-8"))
             assert Path(review_context["work_resources"]["task"], "input.txt").is_file()
-            assert any(r["topic"] == "报告核对工具" for r in review_context["shared"]["records"])
+            assert all(r["text"] != "报告核对工具 report_input.py 位于本项目资源目录，版本 v1，运行输出 report-data-v1"
+                       for r in review_context["shared"]["records"])
             count = len(current["jobs"])
             server.restart()
             assert len(call("GET", base)["jobs"]) == count
@@ -138,8 +146,9 @@ def scenario(root, workspace_type, mode):
             files = git(["ls-tree", "-r", "--name-only", project["branch"]], delivery).splitlines()
             assert files == ["domo_mock/T1.txt", "domo_mock/T2.txt"], files
         server.restart()
-        call("POST", base + "/tasks", {"key": "FOLLOWUP", "title": "追加核对", "description": "复用项目核对工具", "acceptance": ["当前工具可用于追加报告"]})
-        settled(server, base, lambda d: bool(d["project"]["report"]) and any(t["key"] == "FOLLOWUP" and t["stage"] == "completed" for t in d["tasks"]))
+        detail = call("GET", base)
+        assert detail["project"]["report"]
+        assert (resource_dir / "report_input.py").is_file()
         call("POST", base + "/archive?force=true", {})
         assert (resource_dir / "report_input.py").is_file()
         assert (task_dir / "input.txt").read_text(encoding="utf-8") == "current task input"

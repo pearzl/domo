@@ -16,10 +16,14 @@
 """
 
 import json
-import urllib.error
-import urllib.request
 
-from harness import Server, ensure_server_built, init_repo, temp_root
+from harness import (
+    Server,
+    ensure_server_built,
+    init_repo,
+    raw_call,
+    temp_root,
+)
 
 
 def main():
@@ -34,18 +38,7 @@ def main():
                 return server.call(method, path, data)
 
             def expect_status(method, path, data, status):
-                body = json.dumps(data).encode() if data is not None else None
-                request = urllib.request.Request(
-                    server.base + path,
-                    data=body,
-                    method=method,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        actual = response.status
-                except urllib.error.HTTPError as error:
-                    actual = error.code
+                actual, _ = raw_call(server.base, method, path, data)
                 assert actual == status, (method, path, status, actual)
 
             def roles_of(payload):
@@ -274,7 +267,11 @@ def main():
             call(
                 "PATCH",
                 f"/api/agents/{alpha['id']}",
-                {"roles": ["planner", "executor", "verifier"]},
+                {
+                    "roles": ["planner", "executor", "verifier"],
+                    # 同步默认关闭：角色恢复只影响默认团队。
+                    "add_to_existing_pools": False,
+                },
             )
             team = call("GET", "/api/team/default")
             team_roles = roles_of(team)

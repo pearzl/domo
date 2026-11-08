@@ -53,7 +53,8 @@ pub(super) async fn handle_verdict(
             let blocked_reason = format!("任务 {} 验收通过，等待人工验收：{verdict}", task.key);
             sqlx::query(
                 "UPDATE tasks SET stage = ?, status = ?, agent_id = ?, human_gate = ?, \
-                  last_error = ?, verifier_issues = '[]', forced_agent_id = NULL, forced_agent_role = NULL, updated_at = ? \
+                  last_error = ?, verifier_issues = '[]', waiting_reason = NULL, \
+                  forced_agent_id = NULL, forced_agent_role = NULL, updated_at = ? \
                  WHERE id = ?",
             )
             .bind(TASK_STAGE_VERIFYING)
@@ -99,35 +100,64 @@ pub(super) async fn handle_verdict(
         let message = format!("domo(task-{}): {}", task.key, task.title);
         let merge = {
             let _guard = state.git_lock.lock().await;
-            git::squash_merge(&target.worktree, &branch, &message).await
+            super::task_merge::merge_task_branch(state, project, task, &target, &branch, &message)
+                .await
         };
         match merge {
-            Ok(_) => {
-                complete_verified_task(
-                    state,
-                    project,
-                    task,
-                    agent,
-                    format!("任务 {} 验收通过并合并到{}", task.key, target.label),
-                )
-                .await?;
+            Ok(super::task_merge::TaskMergeOutcome::Merged { commit }) => {
+                let message = format!(
+                    "任务 {} 验收通过并合并到{}，合入版本 {}",
+                    task.key,
+                    target.label,
+                    commit.chars().take(7).collect::<String>()
+                );
+                complete_verified_task(state, project, task, agent, message).await?;
+            }
+            Ok(super::task_merge::TaskMergeOutcome::UpToDate) => {
+                let message = format!("任务 {} 验收通过，{}已是最新", task.key, target.label);
+                complete_verified_task(state, project, task, agent, message).await?;
             }
             Err(error) => {
-                handoff_merge_conflict_unlocked(
-                    state,
-                    project,
-                    task,
-                    &error,
-                    Some(&agent.id),
-                    Some(job),
-                )
-                .await?;
+                // 只有重放冲突交给执行者；引用、权限、磁盘等失败直接阻塞并保留现场。
+                let conflict = error
+                    .downcast_ref::<git::GitError>()
+                    .is_some_and(|error| matches!(error, git::GitError::SquashFailed { .. }));
+                if conflict {
+                    handoff_merge_conflict_unlocked(
+                        state,
+                        project,
+                        task,
+                        &error,
+                        Some(&agent.id),
+                        Some(job),
+                    )
+                    .await?;
+                } else {
+                    let reason = format!("验收通过但合并失败：{error:#}");
+                    block_task_after_merge_failure(state, project, task, &reason).await?;
+                    emit(
+                        &state.db,
+                        &state.bus,
+                        Some(&project.id),
+                        Some(&task.id),
+                        "task_merge_failed",
+                        format!("任务 {} 合入失败，已阻塞并保留现场：{reason}", task.key),
+                    )
+                    .await;
+                }
             }
         }
     } else {
         let execute = action.next_action == "execute";
         let rejections = task.rejections + i64::from(execute);
-        let threshold = execute && rejections >= 3;
+        let limit = crate::delivery::limits(&state.db, &project.id)
+            .await?
+            .task_attempt_limit;
+        // The user limit and the escalation threshold read the same count.
+        // Whichever is reached first decides: a reached limit goes straight to
+        // human decision instead of another round through the parent planner.
+        let limit_reached = execute && limit.is_some_and(|limit| rejections >= limit);
+        let threshold = execute && !limit_reached && rejections >= 3;
         let reviewed: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM replan_requests WHERE task_id = ? AND origin = 'rejections'",
         )
@@ -135,7 +165,7 @@ pub(super) async fn handle_verdict(
         .fetch_one(&state.db)
         .await?;
         let review = action.next_action == "review" || (threshold && reviewed == 0);
-        let blocked = action.next_action != "execute" || threshold;
+        let blocked = action.next_action != "execute" || threshold || limit_reached;
         let pause = task_pause_intent(state, &task.id).await?;
         let status = match pause {
             Some(paused) => paused,
@@ -149,15 +179,25 @@ pub(super) async fn handle_verdict(
             issues.clone()
         };
         let current_issues = models_list_json(&current_issues);
+        let last_error = if limit_reached {
+            format!(
+                "{reason}\n已达到任务执行尝试上限 {}：请提高限制后继续",
+                limit.unwrap_or_default()
+            )
+        } else {
+            format!("{reason}\n处理指导：{}", action.guidance)
+        };
         sqlx::query(
             "UPDATE tasks SET stage = ?, status = ?, attempts = 0, rejections = ?, verifier_issues = ?, \
-              last_error = ?, last_failure_kind = NULL, agent_id = ?, waiting_reason = ?, updated_at = ? WHERE id = ?",
+              last_error = ?, last_failure_kind = CASE WHEN ? THEN 'limit' ELSE NULL END, \
+              agent_id = ?, waiting_reason = ?, updated_at = ? WHERE id = ?",
         )
         .bind(if execute { TASK_STAGE_EXECUTING } else { TASK_STAGE_VERIFYING })
         .bind(status)
         .bind(rejections)
         .bind(&current_issues)
-        .bind(format!("{reason}\n处理指导：{}", action.guidance))
+        .bind(last_error)
+        .bind(limit_reached)
         .bind(&agent.id)
         .bind((!execute).then_some(reason.as_str()))
         .bind(now())
@@ -180,7 +220,7 @@ pub(super) async fn handle_verdict(
             } else {
                 "task_rejected"
             },
-            if !execute || threshold {
+            if !execute || threshold || limit_reached {
                 format!(
                     "任务 {} 验收未闭合（{}）：{reason}；{}",
                     task.key,
@@ -256,7 +296,11 @@ async fn complete_verified_task(
 
 /// Publishes the executor's memory candidates only after the task has passed
 /// acceptance. Rejected work never reaches the project knowledge base.
-async fn publish_task_memory(state: &AppState, project: &ProjectRow, task: &TaskRow) -> Result<()> {
+pub(crate) async fn publish_task_memory(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+) -> Result<()> {
     let job: Option<(String, String)> = sqlx::query_as(
         "SELECT id, result FROM jobs WHERE task_id = ? AND role = ? AND status = 'succeeded' \
          AND result IS NOT NULL ORDER BY rowid DESC LIMIT 1",
@@ -287,16 +331,19 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
     state: &AppState,
     project: &ProjectRow,
     task: &TaskRow,
-    merge_error: &git::GitError,
+    merge_error: &anyhow::Error,
     agent_id: Option<&str>,
     job: Option<&JobRow>,
 ) -> Result<()> {
     let reason = format!("验收通过但合并失败：{merge_error:#}");
-    if matches!(merge_error, git::GitError::DirtyMergeTarget { .. }) {
+    let dirty_target = merge_error
+        .downcast_ref::<git::GitError>()
+        .is_some_and(|error| matches!(error, git::GitError::DirtyMergeTarget { .. }));
+    if dirty_target {
         return block_task_after_merge_failure(state, project, task, &reason).await;
     }
-    let merge_conflicts = task.merge_conflicts + 1;
-    if merge_conflicts >= 3 {
+    // 冲突额度只统计确认可复现的冲突：非冲突失败由调用方直接阻塞。
+    if task.merge_conflicts >= 3 {
         let reason = format!(
             "合入冲突已达 3 次，停止自动重试；请规划者/父任务判断是否调整任务或交付范围。最近一次：{merge_error:#}"
         );
@@ -316,7 +363,7 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
             )
             .bind(TASK_STAGE_EXECUTING)
             .bind(STATUS_BLOCKED)
-            .bind(merge_conflicts)
+            .bind(task.merge_conflicts)
             .bind(&reason)
             .bind(&reason)
             .bind(models_list_json(std::slice::from_ref(&reason)))
@@ -381,6 +428,7 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
         conflicts.join("、")
     );
     let pause = task_pause_intent(state, &task.id).await?;
+    let merge_conflicts = task.merge_conflicts + 1;
     let issues = models_list_json(std::slice::from_ref(&issue));
     sqlx::query(
         "UPDATE tasks SET stage = ?, status = ?, merge_conflicts = ?, verifier_issues = ?, \
@@ -460,7 +508,17 @@ pub(super) async fn handle_verifier_failure(
     let task = &current;
     let pause = task_pause_intent(state, &task.id).await?;
     let attempts = domain::task_failure_attempts(task.attempts, kind);
-    let mut blocked = kind == FailureKind::Protocol || (kind == FailureKind::Task && attempts >= 3);
+    let mut blocked = kind == FailureKind::Protocol;
+    if domain::counts_consecutive_failure(kind) && attempts >= 3 {
+        blocked = !has_usable_agent(
+            state,
+            &project.id,
+            ROLE_VERIFIER,
+            Some(&agent.id),
+            Some(task),
+        )
+        .await?;
+    }
     if kind.is_agent_failure()
         && effect.switch
         && kind == FailureKind::Permanent

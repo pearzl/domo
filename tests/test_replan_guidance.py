@@ -15,13 +15,12 @@
 
 import json
 import time
-import urllib.error
-import urllib.request
 
 from harness import (
     Server,
     ensure_server_built,
     init_repo,
+    raw_call,
     temp_root,
     wait_for,
 )
@@ -93,7 +92,7 @@ def main():
                             return server.call(
                                 "POST",
                                 f"/api/projects/{project_id}/analysis/confirm",
-                                {},
+                                {"proposal": detail["proposal"]},
                             )
                         last = (
                             detail["messages"][-1] if detail["messages"] else None
@@ -109,21 +108,8 @@ def main():
                 return server.call(method, path, data)
 
             def call_error(method, path, data=None):
-                body = json.dumps(data).encode() if data is not None else None
-                request = urllib.request.Request(
-                    server.base + path,
-                    data=body,
-                    method=method,
-                    headers={"Content-Type": "application/json"},
-                )
-                try:
-                    with urllib.request.urlopen(request, timeout=60) as response:
-                        response.read()
-                        return response.status, None
-                except urllib.error.HTTPError as error:
-                    return error.code, error.read().decode(
-                        "utf-8", errors="replace"
-                    )
+                status, body = raw_call(server.base, method, path, data)
+                return status, (None if status < 400 else body)
 
             def wait_project(project_id, predicate, label, timeout=120):
                 def check():

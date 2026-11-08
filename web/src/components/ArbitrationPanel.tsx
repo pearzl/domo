@@ -117,7 +117,7 @@ export function ArbitrationPanel({
           <div className="kv">
             <span>失败统计</span>
             <span>
-              执行 {context.task.attempts} 次 · 验收拒绝 {context.task.rejections} 次
+              派发 {context.task.attempts} 次 · 验收退回 {context.task.rejections} 次
             </span>
           </div>
           <div className="kv">

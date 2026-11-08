@@ -31,6 +31,17 @@ def gate(name):
 def save(result):
     (job_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
+def deliver():
+    if not pathlib.Path(".git").exists():
+        return
+    subprocess.run(["git", "add", "-A"], check=True)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "commit", "-q", "-m", "deliver " + key],
+            check=True,
+        )
+
 out = pathlib.Path("domo_mock")
 out.mkdir(exist_ok=True)
 if feedback:
@@ -46,14 +57,17 @@ if feedback:
             assert "OLD" not in prompt
         assert "逐项修复并给出对应验证证据" in prompt
         (out / "T1.txt").write_text("T1", encoding="utf-8")
+        deliver()
         save({"kind": "done", "summary": "T1", "commit_files": ["domo_mock/T1.txt"]})
     else:
         assert "本轮确认仍未解决的完整缺口" in prompt
         passed = n >= (1 if empty else 2)
         issues = [] if passed or empty else (["OLD", "KEEP"] if n == 0 else ["KEEP", "NEW"])
-        result = {"pass": passed, "reason": "EMPTY_REASON" if empty and not passed else "current check", "issues": issues}
-        if not passed:
-            result.update(next_action="execute", guidance="EMPTY_REASON" if empty else "KEEP")
+        reason = "EMPTY_REASON" if empty and not passed else "KEEP"
+        result = {
+            "result": "pass" if passed else "execute",
+            "issues": [] if passed else (issues or [reason]),
+        }
         result["evidence"] = {
             "contract_id": context["contract"]["id"],
             "artifact_version": context["artifact_version"],
@@ -68,6 +82,7 @@ elif not task["parent_id"]:
         gate("start-parent")
         (out / "seed.txt").write_text("parent unaccepted seed", encoding="utf-8")
         pathlib.Path("shared.txt").write_text("base\n", encoding="utf-8")
+        deliver()
         save({"kind": "derive", "summary": "parent staged input", "commit_files": ["domo_mock/seed.txt", "shared.txt"], "tasks": [
             {"key": "T1.1", "title": "one", "description": "modify shared and write T1.1",
              "acceptance": ["T1.1 delivered"], "deps": []},
@@ -78,6 +93,7 @@ elif not task["parent_id"]:
         assert (out / "T1.1.txt").exists() and (out / "T1.2.txt").exists()
         assert pathlib.Path("shared.txt").read_text() == "one + two\n"
         (out / "T1.txt").write_text("T1 integrated children", encoding="utf-8")
+        deliver()
         save({"kind": "done", "summary": "parent integrated children", "commit_files": ["domo_mock/T1.txt"]})
 else:
     assert (out / "seed.txt").read_text() == "parent unaccepted seed"
@@ -97,6 +113,7 @@ else:
     (out / (key + ".txt")).write_text(key, encoding="utf-8")
     staged = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--no-renames", "-z"]).decode().split("\0")
     files = list(dict.fromkeys(["shared.txt", "domo_mock/" + key + ".txt"] + [p for p in staged if p]))
+    deliver()
     save({"kind": "done", "summary": "delivered " + key, "commit_files": files})
 '''
 

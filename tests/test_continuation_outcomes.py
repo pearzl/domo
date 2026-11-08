@@ -18,6 +18,13 @@ n = len(calls.read_text().splitlines()) + 1 if calls.exists() else 1
 with calls.open("a") as log: log.write(json.dumps({"job":job.name, "session":session}) + "\n")
 print(json.dumps({"session_id":session}), flush=True)
 out = pathlib.Path("domo_mock/T1.txt"); out.parent.mkdir(exist_ok=True); out.write_text("T1")
+if os.path.exists(".git"):
+    import subprocess
+    subprocess.run(["git", "add", "-A"], check=True)
+    staged = subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0
+    if staged:
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                        "commit", "-q", "-m", "deliver T1"], check=True)
 if mode == "protocol":
     sys.exit(0)
 if mode == "resume_failure":
@@ -62,7 +69,8 @@ def main():
             repo = folder / "repo"; init_repo(repo)
             control = folder / "control"; control.mkdir()
             script = folder / "agent.py"; script.write_text(SCRIPT)
-            with Server(folder, env={"DOMO_MOCK_DELAY_MS":"10", "DOMO_JOB_TIMEOUT_SECS":"1" if mode == "timeout" else "30"}) as server:
+            # 模拟超时重试用例的超时同样要留余量：并发下成功那轮也要在窗口内跑完。
+            with Server(folder, env={"DOMO_MOCK_DELAY_MS":"10", "DOMO_JOB_TIMEOUT_SECS":"4" if mode == "timeout" else "30"}) as server:
                 call = server.call
                 for agent in call("GET", "/api/agents"):
                     call("PATCH", "/api/agents/" + agent["id"], {"enabled":False})
@@ -73,7 +81,14 @@ def main():
                     "goal":"[single] continuation outcome", "confirm_mode":"auto"})["project"]
                 base = "/api/projects/" + project["id"]
                 if mode == "collect":
-                    wait_for(lambda: (control / "ready").exists(), "result written")
+                    try:
+                        wait_for(lambda: (control / "ready").exists(), "result written")
+                    except AssertionError:
+                        d = call("GET", base)
+                        print(json.dumps({"project": d["project"], "tasks": d["tasks"],
+                                          "jobs": [{k: j.get(k) for k in ("role", "status", "error", "stdout", "stderr")}
+                                                   for j in d["jobs"]]}, ensure_ascii=False), flush=True)
+                        raise
                     server.restart()
                 if mode in ("protocol", "resume_failure", "repeat"):
                     d = current(server, base, lambda d: bool(d["tasks"]) and d["tasks"][0]["status"] == "blocked"
@@ -84,7 +99,8 @@ def main():
                     if mode == "protocol":
                         assert not call("GET", endpoint)["can_continue"]
                         assert "没有写 result.json" in job["error"]
-                        assert len((control / "calls").read_text().splitlines()) == 6
+                        # 首轮 + 2 轮结果缺失续写，之后协议失败阻塞。
+                        assert len((control / "calls").read_text().splitlines()) == 3
                     else:
                         for turn in range(1 if mode == "resume_failure" else 2):
                             wait_for(lambda: call("GET", endpoint)["can_continue"], "settlement completed")

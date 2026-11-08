@@ -12,7 +12,13 @@
 退出码 0 表示全部通过。
 """
 
-from harness import Server, ensure_server_built, temp_root, wait_for
+from harness import (
+    Server,
+    ensure_server_built,
+    raw_call,
+    temp_root,
+    wait_for,
+)
 
 
 def main():
@@ -166,23 +172,8 @@ def main():
 
 
 def raw_status(base, method, path, data=None):
-    import json
-    import urllib.error
-    import urllib.request
-
-    body = json.dumps(data).encode() if data is not None else None
-    request = urllib.request.Request(
-        base + path,
-        data=body,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            response.read()
-            return response.status, None
-    except urllib.error.HTTPError as error:
-        return error.code, error.read().decode("utf-8", errors="replace")
+    status, body = raw_call(base, method, path, data)
+    return status, (None if status < 400 else body)
 
 
 def workspace_key(project_id):

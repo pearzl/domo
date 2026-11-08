@@ -23,6 +23,7 @@ FAKE_AGENT = """\
 import json
 import os
 import pathlib
+import subprocess
 import sys
 
 args = sys.argv[1:]
@@ -84,10 +85,16 @@ if role == "executor":
     artifact = pathlib.Path(os.getcwd()) / "domo_mock" / "T1.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("T1", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+         "commit", "-q", "-m", "deliver T1"],
+        check=True,
+    )
     result = {"kind": "done", "summary": "继续后完成", "commit_files": ["domo_mock/T1.txt"]}
 elif role == "verifier":
     context = json.loads((job_dir / "context.json").read_text(encoding="utf-8"))
-    result = {"pass": True, "reason": "产物齐全", "issues": [], "evidence": {
+    result = {"result": "pass", "reason": "产物齐全", "issues": [], "evidence": {
         "contract_id": context["contract"]["id"], "artifact_version": context["artifact_version"],
         "artifacts": ["domo_mock/T1.txt"], "risks": [], "human_checks": [],
         "criteria": [{"criterion": item, "passed": True, "checks": [{"method": "检查产物文件", "result": "存在"}]}
@@ -108,20 +115,7 @@ elif role == "analysis":
         "skip_confirmation": True,
     }
 elif role == "project_acceptance":
-    result = {
-        "kind": "project_acceptance",
-        "summary": "项目验收通过",
-        "next_action": "report", "report": "# 报告：完成",
-        "criteria": [{
-            "id": "A1",
-            "source": "proposal_acceptance",
-            "criterion": "产物存在",
-            "verdict": "met",
-            "evidence": ["file: domo_mock/T1.txt"],
-            "gap": "",
-        }],
-        "replan_reason": "",
-    }
+    result = {"result": "deliver", "issues": [], "report": "# 报告：完成"}
 elif role == "summary":
     result = {"kind": "report", "report": "# 报告\\n\\n完成。"}
 else:

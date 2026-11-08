@@ -235,9 +235,14 @@ export function TaskList({
           task.stage === "pending" &&
           childCompleted < children.length;
         const taskJobs = jobs.filter(job => job.task_id === task.id);
-        const counts = taskJobs.length
-          ? `执行作业 ${taskJobs.filter(job => job.role === "executor").length} · 验收作业 ${taskJobs.filter(job => job.role === "verifier").length}`
-          : "";
+        const counts = [
+          taskJobs.length
+            ? `执行作业 ${taskJobs.filter(job => job.role === "executor").length} · 验收作业 ${taskJobs.filter(job => job.role === "verifier").length}`
+            : "",
+          task.rejections > 0 ? `验收退回 ${task.rejections} 次` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
         const deps = [
           depsText(task),
           children.length ? `子任务 ${childCompleted}/${children.length}` : "",
@@ -256,7 +261,7 @@ export function TaskList({
             agent={agentName(task.agent_id)}
             counts={counts}
             deps={deps}
-            summary={`${counts || "无作业记录"}；作业数来自当前项目记录，自动尝试与拒绝计数为调度计数，不等于历史执行轮次。`}
+            summary={`${counts || "无作业记录"}；作业数来自当前项目记录；验收退回次数按验收结论累计，不等于历史执行轮次。`}
             onSelect={() => onSelect(task.id)}
           >
             {isReordableQueueTask(task, archived) ? (

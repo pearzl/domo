@@ -2445,6 +2445,26 @@ small {
   gap: 6px;
 }
 
+/* 阶段与里程碑筛选用下拉：状态标签仍是可数按钮组。 */
+.task-filter-selects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.task-filter-select {
+  display: inline-flex;
+}
+
+.task-filter-select select {
+  max-width: 160px;
+}
+
+.task-control-note {
+  margin: 0;
+  font-size: 12px;
+}
+
 .task-filters button {
   display: inline-flex;
   align-items: center;
@@ -3709,6 +3729,10 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.event-object-filter {
+  max-width: 240px;
 }
 
 button.event-filter {

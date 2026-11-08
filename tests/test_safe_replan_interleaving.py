@@ -3,27 +3,14 @@
 
 import concurrent.futures
 import json
-import urllib.error
-import urllib.request
 
 from harness import Server, ensure_server_built, init_repo, temp_root, wait_for
+from harness import raw_call as send
 
 
 def raw_call(base, method, path, data=None):
-    body = json.dumps(data).encode() if data is not None else None
-    request = urllib.request.Request(
-        base + path,
-        data=body,
-        method=method,
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            raw = response.read()
-            return response.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as error:
-        raw = error.read()
-        return error.code, json.loads(raw) if raw else None
+    status, body = send(base, method, path, data)
+    return status, (json.loads(body) if body else None)
 
 
 def main():
@@ -137,18 +124,18 @@ def main():
                 "status"
             ] != "canceled"
 
-            # fail_runtime 在业务回调结束前保持 running，旧 direct 不能提前穿透屏障。
-            server.env["DOMO_MOCK_RUNTIME_FAIL_ROLE"] = "direct"
+            # fail_runtime 在业务回调结束前保持 running，旧验收作业不能提前穿透屏障。
+            server.env["DOMO_MOCK_RUNTIME_FAIL_ROLE"] = "project_acceptance"
             server.env["DOMO_MOCK_FAILURE_CALLBACK_DELAY_MS"] = "1200"
             server.restart()
-            runtime_id = new_project("RuntimeFailureInterleave", "[direct] 运行时失败交错")
+            runtime_id = new_project("RuntimeFailureInterleave", "[single] 运行时失败交错")
             running = wait_project(
                 runtime_id,
                 lambda item: any(
-                    job["role"] == "direct" and job["status"] == "running"
+                    job["role"] == "project_acceptance" and job["status"] == "running"
                     for job in item["jobs"]
                 ),
-                "direct 运行时失败回调",
+                "验收运行时失败回调",
             )
             original_goal = running["project"]["goal"]
             status, _ = raw_call(
@@ -159,23 +146,23 @@ def main():
             )
             assert status == 200, status
             detail = wait_applied(runtime_id, "运行时失败后重规划自动应用")
-            direct = next(job for job in detail["jobs"] if job["role"] == "direct")
-            assert direct["status"] == "canceled", direct
+            acceptance = next(job for job in detail["jobs"] if job["role"] == "project_acceptance")
+            assert acceptance["status"] == "canceled", acceptance
             assert detail["project"]["goal"] == original_goal
             # 延迟期间强制取消后，旧异常回调和失败事件都不能落到新计划。
-            server.env["DOMO_MOCK_RUNTIME_FAIL_ROLE"] = "direct"
+            server.env["DOMO_MOCK_RUNTIME_FAIL_ROLE"] = "project_acceptance"
             server.env["DOMO_MOCK_FAILURE_CALLBACK_DELAY_MS"] = "1200"
             server.restart()
-            canceled_id = new_project("CanceledRuntimeFailure", "[direct] 强制取消异常回调")
+            canceled_id = new_project("CanceledRuntimeFailure", "[single] 强制取消异常回调")
             running = wait_project(
                 canceled_id,
                 lambda item: any(
-                    job["role"] == "direct" and job["status"] == "running"
+                    job["role"] == "project_acceptance" and job["status"] == "running"
                     for job in item["jobs"]
                 ),
-                "待强制取消的 direct",
+                "待强制取消的验收作业",
             )
-            old_job = next(job for job in running["jobs"] if job["role"] == "direct")
+            old_job = next(job for job in running["jobs"] if job["role"] == "project_acceptance")
             call("POST", f"/api/projects/{canceled_id}/pause", {"force": True})
             call(
                 "POST",
@@ -188,7 +175,7 @@ def main():
                 event
                 for event in detail["events"]
                 if event.get("job_id") == old_job["id"]
-                and event["kind"] in ("job_failed", "direct_failed")
+                and event["kind"] in ("job_failed", "acceptance_retry", "project_blocked")
             ]
             assert not old_job_events, old_job_events
             assert next(job for job in detail["jobs"] if job["id"] == old_job["id"])[
@@ -196,6 +183,7 @@ def main():
             ] == "canceled"
             server.env.pop("DOMO_MOCK_RUNTIME_FAIL_ROLE")
             server.env.pop("DOMO_MOCK_FAILURE_CALLBACK_DELAY_MS")
+            server.restart()
 
             # accept/reject 与 replan 交错时，旧报告动作不能跨代际完成或改写新项目。
             for action in ("accept", "reject"):
