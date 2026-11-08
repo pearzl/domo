@@ -185,6 +185,34 @@ pub(super) async fn build_prompt_data(
         .as_ref()
         .map(|value| value.assumptions.clone())
         .unwrap_or_default();
+    // A rejected report is cleared from the project, so the rewrite job reads
+    // the last successfully produced report from the audit trail.
+    let previous_report = if job.role == JOB_ROLE_SUMMARY {
+        let rows: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT result FROM jobs WHERE project_id = ? AND id != ? \
+             AND role IN (?, ?) AND status = 'succeeded' AND result IS NOT NULL \
+             AND contract_id = (SELECT contract_id FROM jobs WHERE id = ?) \
+             ORDER BY rowid DESC LIMIT 10",
+        )
+        .bind(&project.id)
+        .bind(&job.id)
+        .bind(JOB_ROLE_ACCEPTANCE)
+        .bind(JOB_ROLE_SUMMARY)
+        .bind(&job.id)
+        .fetch_all(&state.db)
+        .await?;
+        rows.into_iter().flatten().find_map(|raw| {
+            let value = crate::domain::extract_json(&raw)?;
+            value
+                .get("report")
+                .and_then(|value| value.as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+    } else {
+        None
+    };
     Ok(PromptData {
         role: job.role.clone(),
         project_id: project.id.clone(),
@@ -211,6 +239,7 @@ pub(super) async fn build_prompt_data(
         task_states,
         diff_stat,
         job_dir: job_dir.to_string_lossy().to_string(),
+        verify_dir: job_dir.join("verify").to_string_lossy().to_string(),
         project_resources_dir: paths::project_resources(&workspace)
             .to_string_lossy()
             .to_string(),
@@ -222,6 +251,7 @@ pub(super) async fn build_prompt_data(
         result_path: job_dir.join("result.json").to_string_lossy().to_string(),
         attempt: job.attempt,
         report_feedback: project.report_feedback.clone(),
+        previous_report,
         replan_reason: project.replan_reason.clone(),
         replan_source: project.replan_source.clone(),
         acceptance_criteria,
@@ -278,6 +308,7 @@ pub(super) fn build_context(
         "work_resources": {
             "project": data.project_resources_dir,
             "task": data.task_resources_dir,
+            "verify": data.verify_dir,
         },
         "project": {
             "id": project.id,
@@ -338,8 +369,8 @@ pub(super) fn build_context(
         "diff_stat": data.diff_stat,
         "acceptance_criteria": data.acceptance_criteria,
         "acceptance_result": data.acceptance_result,
-        "direct_result": serde_json::Value::Null,
         "report_feedback": data.report_feedback,
+        "previous_report": data.previous_report,
         "project_summary": data.project_summary,
         "project_assumptions": data.project_assumptions,
     })

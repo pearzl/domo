@@ -75,11 +75,13 @@ pub struct PromptData {
     pub task_states: Vec<TaskStateInfo>,
     pub diff_stat: String,
     pub job_dir: String,
+    pub verify_dir: String,
     pub project_resources_dir: String,
     pub task_resources_dir: Option<String>,
     pub result_path: String,
     pub attempt: i64,
     pub report_feedback: Option<String>,
+    pub previous_report: Option<String>,
     pub replan_reason: Option<String>,
     pub replan_source: Option<String>,
     pub acceptance_criteria: Vec<String>,
@@ -98,6 +100,11 @@ const MAX_PROJECT_SUMMARY_CHARS: usize = 1_200;
 const MAX_ACCEPTANCE_RESULT_CHARS: usize = 12_000;
 const MAX_FEEDBACK_CHARS: usize = 4_000;
 const MAX_REVIEW_MESSAGE_CHARS: usize = 500;
+const MAX_TASK_TEXT_CHARS: usize = 6_000;
+const MAX_CONTRACT_CHARS: usize = 6_000;
+const MAX_REPLAN_REASON_CHARS: usize = 4_000;
+const MAX_ACCEPTANCE_CRITERIA_CHARS: usize = 6_000;
+const MAX_PREVIOUS_REPORT_CHARS: usize = 12_000;
 
 fn clip(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
@@ -236,7 +243,27 @@ fn contract_context(data: &PromptData, contract: &serde_json::Value) -> String {
             "当前契约未包含方案正文；按项目目标与任务记录核实，不推断既有验收结论。"
         );
     }
+    cap_contract(&mut snapshot);
     format!("当前版本契约，只含本轮需要稳定复用的项目级字段：\n{snapshot}")
+}
+
+/// A confirmed plan can carry many acceptance items and assumptions. Keep the
+/// prompt bounded; the full snapshot stays in the job's context.json.
+fn cap_contract(snapshot: &mut serde_json::Value) {
+    if snapshot.to_string().chars().count() <= MAX_CONTRACT_CHARS {
+        return;
+    }
+    for key in ["acceptance", "assumptions"] {
+        if snapshot
+            .get(key)
+            .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty()))
+        {
+            snapshot[key] = serde_json::json!([
+                "（内容过长，完整内容见作业目录 context.json 的 contract 字段）"
+            ]);
+        }
+    }
+    snapshot["truncated"] = serde_json::json!(true);
 }
 
 /// Task records carry execution state, while the confirmed contract carries the
@@ -290,7 +317,7 @@ pub fn artifact_context(data: &PromptData, artifacts: &serde_json::Value) -> Str
     } else if plain_workspace(data) {
         "普通工作区：所选目录及其内容就是项目输入，任务串行接力。先按需检查当前文件、已有结果与未完成操作，再按已确认目标、任务范围及明确的用户约束修改已有文件和前序任务产物，不因文件来源任务不同要求逐路径授权。用户明确要求只读或保留的资料必须保护；能够安全接续时继续，无法判断或涉及不可逆风险时说明具体问题并请求处理。"
     } else {
-        "Git 工作区：可在当前目录内按已确认目标、任务范围及明确的用户约束修改源码、配置、测试、文档和前序任务产物，无需额外逐路径覆盖授权。DOMO 负责暂存、提交和合并；主工作树和其他工作区保持只读。"
+        "Git 工作区：可在当前目录内按已确认目标、任务范围及明确的用户约束修改源码、配置、测试、文档和前序任务产物，无需额外逐路径覆盖授权。你在当前任务分支自行暂存并提交；DOMO 只负责后续合并，不代为提交。主工作树和其他工作区保持只读。"
     };
     let items = artifacts["items"].as_array();
     let index: Vec<_> = items
@@ -427,7 +454,7 @@ fn common_header(data: &PromptData) -> String {
             "交付文件可在当前目录内按任务范围及用户明确约束修改；作业目录用于结果、报告及临时数据。"
         }
         JOB_ROLE_VERIFIER | JOB_ROLE_ACCEPTANCE => {
-            "交付文件只读；可以在指定验收产物目录或作业目录生成构建、测试及检查产物。"
+            "交付文件只读；可以在本次验证目录或作业目录生成构建、测试及检查产物。"
         }
         _ => "交付文件只读；仅可写指定结果文件，不运行会改写项目或生成构建产物的命令。",
     };
@@ -436,7 +463,12 @@ fn common_header(data: &PromptData) -> String {
     } else {
         "仓库主工作树及其他工作区只读。"
     };
-    let mut header = format!("# 本次作业\n{mission}\n\n{workspace}\n## 只读边界与运行权限\n- {writes}\n- {isolation}可写位置以本节及持续工作资源的角色权限为准，其余目录不写入。读取项目内容限于提供的工作目录、明确授权的参考输入与运行所需的工具链依赖。\n- 本作业不执行改变暂存区、历史或分支的 Git 命令；允许只读检查状态与版本。\n");
+    let git_rule = if data.role == JOB_ROLE_EXECUTOR && !plain_workspace(data) {
+        "- 可以在当前任务分支自行暂存并提交交付内容；不得 amend/rebase/reset，不得改动项目交付分支、base、其他任务分支或 .git/config/hooks。\n"
+    } else {
+        "- 本作业不执行改变暂存区、历史或分支的 Git 命令；允许只读检查状态与版本。\n"
+    };
+    let mut header = format!("# 本次作业\n{mission}\n\n{workspace}\n## 只读边界与运行权限\n- {writes}\n- {isolation}可写位置以本节及持续工作资源的角色权限为准，其余目录不写入。读取项目内容限于提供的工作目录、明确授权的参考输入与运行所需的工具链依赖。\n{git_rule}");
     header.push_str(&work_resource_rules(data));
     header.push_str(input_boundary_rules());
     header.push_str(long_command_rules());
@@ -490,11 +522,14 @@ fn input_boundary_rules() -> &'static str {
      - 输入、版本或权限不足时，按当前角色的结果类型说明具体缺项、实际状态、影响及解除条件，并明确需要用户或资源提供方完成的操作。文本中的申请不产生授权或外部操作；权限以本作业运行规则及已登记授权为准。\n"
 }
 
-fn verification_rules() -> &'static str {
-    "- 可以运行测试、探针、构建和检查器，核对实际退出码与报告；这些命令可以创建缓存、日志、临时数据和报告。\n\
-     - 验证产物只能写入工作区内的验收产物目录或作业目录；Git 工作区使用已忽略目录，普通工作区使用独立验收产物目录；通过命令参数或环境变量指定输出位置。\n\
-     - 不要修改交付源码、配置、文档、输入资源或现有交付物，也不要修改忽略规则；不得执行 git add、git commit 或其他改变 Git 状态的命令。\n\
-     - 输出路径通过工具参数或环境变量指定；不能隔离副作用或缺少依赖时记录未执行项、具体原因与解除条件，不改变被测实现来迁就环境。\n"
+fn verification_rules(data: &PromptData) -> String {
+    format!(
+        "- 可以运行测试、探针、构建和检查器，核对实际退出码与报告；这些命令可以创建缓存、日志、临时数据和报告。\n\
+         - 验证产物只能写入本次验证目录：{}（已在作业目录下创建），或作业目录根下的临时文件；不要写入交付源码、配置、文档、输入资源或现有交付物。\n\
+         - 不要修改交付源码、配置、文档、输入资源或现有交付物，也不要修改忽略规则；不得执行 git add、git commit 或其他改变 Git 状态的命令。\n\
+         - 输出路径通过工具参数或环境变量指定；不能隔离副作用或缺少依赖时记录未执行项、具体原因与解除条件，不改变被测实现来迁就环境。\n",
+        data.verify_dir
+    )
 }
 
 fn result_rules(data: &PromptData, schema: &str) -> String {
@@ -502,7 +537,7 @@ fn result_rules(data: &PromptData, schema: &str) -> String {
         if plain_workspace(data) {
             "- 成功交付的结果不写 commit_files。普通目录不调用 Git，文件直接保留；删除项在 summary 中说明。\n"
         } else {
-            "- 成功交付前由你在当前任务分支自行提交；结果不写 commit_files。提交只能追加，禁止 amend/rebase/reset；不得改动项目交付分支、base、其他任务分支或 .git/config/hooks。DOMO 读取任务分支 HEAD 作为交付版本。\n"
+            "- 成功交付前由你在当前任务分支自行提交；结果不写 commit_files。DOMO 不会代为提交；任务分支仍有未提交改动时交付不完整。提交只能追加，禁止 amend/rebase/reset；不得改动项目交付分支、base、其他任务分支或 .git/config/hooks。DOMO 读取任务分支 HEAD 作为交付版本。\n"
         }
     } else {
         ""
@@ -631,6 +666,11 @@ fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
     }
     if data.role == JOB_ROLE_EXECUTOR && data.derived_from.is_none() {
         text.push_str("\n{\"kind\":\"derive\",\"summary\":\"分工依据及父任务已完成的工作\",\"tasks\":[{\"key\":\"T1.1\",\"title\":\"标题\",\"description\":\"目标和边界\",\"acceptance\":[\"验收标准\"],\"deps\":[]}]}");
+        if !plain_workspace(data) {
+            text.push_str(
+                "\n派生结果也按成功交付处理：先提交父任务分支上的已完成工作，再返回分工；DOMO 不会代为提交。",
+            );
+        }
     }
     if data.role == JOB_ROLE_EXECUTOR {
         text.push_str("\n需要供用户查看、使用或后续任务直接引用的重要成果入口，可在结果中添加 artifacts 数组，最多 4 条，例如 [{\"path\":\"outputs/report.md\",\"format\":\"text/markdown\",\"verification\":\"核对报告结论与证据\"}]。path 为当前目录内已存在的文件或目录；不区分类型，format 与 verification 可省略。Git 成果必须在任务分支 HEAD 可达。按成果用途选择入口，不复制提交清单或枚举全部源码与测试；目录优先，重要单文件仍可独立登记。verification 说明检查方式；引用已执行结果时标明范围与证据，不当作当前文件持续有效的验收结论。无需登记时省略或填写 []。登记不表示验收通过。");
@@ -659,6 +699,7 @@ fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
 
 pub fn merge_prompt(
     project_name: &str,
+    goal: &str,
     target_branch: &str,
     original: &str,
     base: &str,
@@ -666,7 +707,7 @@ pub fn merge_prompt(
     result_path: &str,
     initial: &str,
 ) -> String {
-    format!("# 本次作业\n合入冲突处理者：完成用户已授权的项目合入，不创建任务或改变交付范围。\n\n## 输入\n- 项目：{project_name}\n- 项目原提交：{original}\n- 目标分支：{target_branch} @ {base}\n- 隔离工作目录：{cwd}\n- DOMO 尝试 rebase 的结果：{}\n\n## 运行权限与工作要求\n- 检查隔离目录当前 rebase 状态；已完成时核对结果，未完成时逐步解决冲突，保留项目与目标的有效修改及线性历史。\n- 只修改隔离目录的冲突文件；允许对明确解决的文件执行 git add，并使用 git -c core.editor=true rebase --continue 继续。不得修改其他工作区、切换分支、推送或重置历史。\n- 运行与冲突涉及行为相关的安全检查，说明实际结果和未验证项；无法继续时保留现场并报告具体阻塞。\n- DOMO 核对引用后直接继续合入，本流程不另行派发验收或确认；不要把此流程描述成已完成独立验收。\n{}{}\n## 结果文件\n用文件工具向 {result_path} 写入一个完整 JSON 对象并确认可读取，stdout 不作为结果协议。二选一：\n{{\"kind\":\"done\",\"summary\":\"解决的冲突、检查结果与风险\"}}\n{{\"kind\":\"failed\",\"reason\":\"具体阻塞与解除条件\"}}\n", clip(initial, MAX_FEEDBACK_CHARS), long_command_rules(), output_boundary_rules())
+    format!("# 本次作业\n合入冲突处理者：完成用户已授权的项目合入，不创建任务或改变交付范围。\n\n## 输入\n- 项目：{project_name}\n- 项目目标：{goal}\n- 项目原提交：{original}\n- 目标分支：{target_branch} @ {base}\n- 隔离工作目录：{cwd}\n- DOMO 尝试 rebase 的结果：{}\n\n## 运行权限与工作要求\n- 检查隔离目录当前 rebase 状态；已完成时核对结果，未完成时逐步解决冲突，保留项目与目标的有效修改及线性历史。\n- 只修改隔离目录的冲突文件；允许对明确解决的文件执行 git add，并使用 git -c core.editor=true rebase --continue 继续。不得修改其他工作区、切换分支、推送或重置历史。\n- 运行与冲突涉及行为相关的安全检查，说明实际结果和未验证项；无法继续时保留现场并报告具体阻塞。\n- DOMO 核对引用后直接继续合入，本流程不另行派发验收或确认；不要把此流程描述成已完成独立验收。\n{}{}\n## 结果文件\n用文件工具向 {result_path} 写入一个完整 JSON 对象并确认可读取，stdout 不作为结果协议。二选一：\n{{\"kind\":\"done\",\"summary\":\"解决的冲突、检查结果与风险\"}}\n{{\"kind\":\"failed\",\"reason\":\"具体阻塞与解除条件\"}}\n", clip(initial, MAX_FEEDBACK_CHARS), long_command_rules(), output_boundary_rules())
 }
 
 /// Conversation messages are display records, not a prompt format. A planner
@@ -754,7 +795,7 @@ fn analysis_prompt(data: &PromptData) -> String {
          - 每个任务写清目标、边界和验收方式；单个方案最多包含 {MAX_PLAN_TASKS} 个任务；大型项目分阶段，后续通过重规划派发下一批；\n\
          - 每个任务在依赖满足后可执行并可单独验收；deps 表示实际工程前置关系，须为无环 DAG，不因平台串行派发人为串联任务；key 使用 T1、T2 等短标识；\n\
          - 项目 acceptance 描述最终集成交付的可观察结果，任务 acceptance 描述该任务的验证方法与判据；已知缺少的必需环境应明确责任方与解除条件，不能把资源申请当成成果已验证；\n\
-         - questions：只询问无法通过调查获得、且影响目标理解、方案可行性或验收方式的必要信息；合并相关问题，不设置固定数量上限；plan：按任务执行并独立验收，可以只有一个任务；direct：仅在工作量、验证难度、影响可逆性与外部风险适合实现、自检和报告直接完成时选择，提供执行步骤和自检方法，不为减少任务数绕过必要的独立验收。本作业仍不实施。\n\
+         - questions：只询问无法通过调查获得、且影响目标理解、方案可行性或验收方式的必要信息；合并相关问题，不设置固定数量上限；plan：按任务执行并独立验收，可以只有一个任务；不为减少任务数绕过必要的独立验收。本作业仍不实施。\n\
          {}\
          {}\
          {}\
@@ -783,8 +824,14 @@ fn replan_section(data: &PromptData) -> String {
         Some(REPLAN_SOURCE_HUMAN) => "人工",
         _ => "未知",
     };
+    let clipped_reason = clip(reason, MAX_REPLAN_REASON_CHARS);
+    let reason_note = if reason.chars().count() > MAX_REPLAN_REASON_CHARS {
+        "\n（重规划原因已截断，完整内容见作业目录 context.json 的 replan_reason 字段。）"
+    } else {
+        ""
+    };
     format!(
-        "\n## 重规划上下文\n重规划原因（来源：{source}）：\n{reason}\n\n保留与取消范围见“当前状态”；已完成任务的成果摘要只作定位线索，不代替当前文件与版本核对。\n\n## 重规划约束\n- 必须沿用当前项目目标，重规划不得修改目标；只有用户主动提交新目标才能改变它；\n- 新计划只包含仍需完成的工作，保留并复用已完成成果；发现实际缺陷可安排针对性修复，不重复已满足的交付；\n- 新计划最多包含 {MAX_PLAN_TASKS} 个任务；大型项目按阶段推进，本次只规划距离关键进展最近的一批，后续再通过重规划派发新任务；\n- deps 只能引用新计划里的任务 key，不得引用已完成或已取消的旧任务；\n- 可以复用当前未完成或已取消任务的 key；\n- 如果重规划原因表明原计划存在事实错误，必须在新计划中修正；\n- 不得降低项目级验收口径；如需调整范围，必须在方案摘要中说明原因和影响。\n"
+        "\n## 重规划上下文\n重规划原因（来源：{source}）：\n{clipped_reason}{reason_note}\n\n保留与取消范围见“当前状态”；已完成任务的成果摘要只作定位线索，不代替当前文件与版本核对。\n\n## 重规划约束\n- 必须沿用当前项目目标，重规划不得修改目标；只有用户主动提交新目标才能改变它；\n- 新计划只包含仍需完成的工作，保留并复用已完成成果；发现实际缺陷可安排针对性修复，不重复已满足的交付；\n- 新计划最多包含 {MAX_PLAN_TASKS} 个任务；大型项目按阶段推进，本次只规划距离关键进展最近的一批，后续再通过重规划派发新任务；\n- deps 只能引用新计划里的任务 key，不得引用已完成或已取消的旧任务；\n- 可以复用当前未完成或已取消任务的 key；\n- 如果重规划原因表明原计划存在事实错误，必须在新计划中修正；\n- 不得降低项目级验收口径；如需调整范围，必须在方案摘要中说明原因和影响。\n"
     )
 }
 
@@ -849,22 +896,25 @@ fn current_state_section(data: &PromptData) -> String {
             "未完成任务（{}，应用新计划时会取消，需要重新安排；可复用其 key）：\n",
             remaining.len()
         ));
-        body.push_str(&joined(&remaining, MAX_TASK_STATE_CHARS / 3));
+        body.push_str(&joined(&remaining, MAX_TASK_STATE_CHARS / 4));
     }
     if !partial.is_empty() {
         body.push_str(&format!(
             "\n失败或部分完成（{}，旧结论不保留；新计划需先核实并复用可行部分）：\n",
             partial.len()
         ));
-        body.push_str(&joined(&partial, MAX_TASK_STATE_CHARS / 4));
+        body.push_str(&joined(&partial, MAX_TASK_STATE_CHARS / 5));
     }
     if !completed.is_empty() {
         body.push_str(&format!("\n已完成任务（{}）：\n", completed.len()));
-        body.push_str(&joined(&completed, MAX_TASK_STATE_CHARS / 3));
+        body.push_str(&joined(&completed, MAX_TASK_STATE_CHARS / 4));
     }
     if !canceled.is_empty() {
-        body.push_str(&format!("\n已取消任务（{}，不再需要）：\n", canceled.len()));
-        body.push_str(&joined(&canceled, MAX_TASK_STATE_CHARS / 8));
+        let heading = format!("\n已取消任务（{}，不再需要）：\n", canceled.len());
+        let used = body.chars().count() + heading.chars().count();
+        let budget = MAX_TASK_STATE_CHARS.saturating_sub(used + 80);
+        body.push_str(&heading);
+        body.push_str(&joined(&canceled, budget));
     }
     format!(
         "\n## 当前状态\n任务记录是规划的事实基线；结果摘要只用于定位成果，完整内容见作业目录 context.json、任务结果与工作区。\n{}",
@@ -877,13 +927,17 @@ fn executor_prompt(data: &PromptData) -> String {
         Some(task) => task,
         None => return "执行作业缺少任务信息".into(),
     };
-    let acceptance = task
-        .acceptance
-        .iter()
-        .enumerate()
-        .map(|(i, item)| format!("{}. {}", i + 1, item))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let acceptance = if task.acceptance.is_empty() {
+        "（未提供验收标准）".to_string()
+    } else {
+        joined(&task.acceptance, MAX_TASK_TEXT_CHARS)
+    };
+    let description = clip(&task.description, MAX_TASK_TEXT_CHARS);
+    let description_note = if task.description.chars().count() > MAX_TASK_TEXT_CHARS {
+        "\n（任务描述已截断，完整内容见作业目录 context.json 的 task.description。）"
+    } else {
+        ""
+    };
     let deps = if data.dependencies.is_empty() {
         "（无前置任务）".to_string()
     } else {
@@ -896,15 +950,12 @@ fn executor_prompt(data: &PromptData) -> String {
     let issues = if data.verifier_issues.is_empty() {
         "（暂无待处理验收问题）".to_string()
     } else {
-        clip(
-            &data
-                .verifier_issues
-                .iter()
-                .map(|issue| format!("- {issue}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            MAX_FEEDBACK_CHARS,
-        )
+        let items: Vec<String> = data
+            .verifier_issues
+            .iter()
+            .map(|issue| clip(issue, MAX_REVIEW_MESSAGE_CHARS))
+            .collect();
+        joined(&items, MAX_FEEDBACK_CHARS)
     };
     let guidance = if task.guidance.trim().is_empty() {
         "（暂无执行指导）".to_string()
@@ -940,9 +991,9 @@ fn executor_prompt(data: &PromptData) -> String {
                     child.title,
                     state,
                     if child.summary.is_empty() {
-                        "尚无结果"
+                        "尚无结果".to_string()
                     } else {
-                        &child.summary
+                        clip(&child.summary, MAX_TASK_SUMMARY_CHARS)
                     }
                 )
             })
@@ -961,12 +1012,12 @@ fn executor_prompt(data: &PromptData) -> String {
     let merge_rules = if plain_workspace(data) {
         ""
     } else {
-        "- 合并冲突状态下，编辑冲突文件消除标记并保留有效修改；DOMO 负责暂存、提交和合并，再次派发验收。\n"
+        "- 合并冲突状态下，编辑冲突文件消除标记并保留有效修改；由你在当前任务分支暂存并提交解决结果，DOMO 只负责后续合并，不代为提交；提交后再次派发验收。\n"
     };
     format!(
         "## 执行轮次\n第 {} 次执行。\n\
          {}\
-         \n## 任务\n{} - {}\n\n{}\n\
+         \n## 任务\n{} - {}\n\n{}{}\n\
          \n## 当前执行指导\n{}\n\
          \n## 验收标准\n{}\n\
          \n## 前置任务（成果已在当前分支）\n{}\n\
@@ -985,7 +1036,8 @@ fn executor_prompt(data: &PromptData) -> String {
         derivation,
         task.key,
         task.title,
-        task.description,
+        description,
+        description_note,
         guidance,
         acceptance,
         deps,
@@ -1016,25 +1068,26 @@ fn verifier_prompt(data: &PromptData) -> String {
         Some(task) => task,
         None => return "验收作业缺少任务信息".into(),
     };
-    let acceptance = task
-        .acceptance
-        .iter()
-        .enumerate()
-        .map(|(i, item)| format!("{}. {}", i + 1, item))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let acceptance = if task.acceptance.is_empty() {
+        "（未提供验收标准）".to_string()
+    } else {
+        joined(&task.acceptance, MAX_TASK_TEXT_CHARS)
+    };
+    let description = clip(&task.description, MAX_TASK_TEXT_CHARS);
+    let description_note = if task.description.chars().count() > MAX_TASK_TEXT_CHARS {
+        "\n（任务描述已截断，完整内容见作业目录 context.json 的 task.description。）"
+    } else {
+        ""
+    };
     let issues = if data.verifier_issues.is_empty() {
         "（暂无待复核问题）".to_string()
     } else {
-        clip(
-            &data
-                .verifier_issues
-                .iter()
-                .map(|issue| format!("- {issue}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            MAX_FEEDBACK_CHARS,
-        )
+        let items: Vec<String> = data
+            .verifier_issues
+            .iter()
+            .map(|issue| clip(issue, MAX_REVIEW_MESSAGE_CHARS))
+            .collect();
+        joined(&items, MAX_FEEDBACK_CHARS)
     };
     let guidance = if task.guidance.trim().is_empty() {
         "（暂无执行指导）".to_string()
@@ -1054,7 +1107,7 @@ fn verifier_prompt(data: &PromptData) -> String {
     };
     format!(
         "## 验收位置\n{opening}\n\
-         \n## 任务\n{} - {}\n\n{}\n\
+         \n## 任务\n{} - {}\n\n{}{}\n\
          \n## 当前执行指导\n{}\n\
          \n## 验收标准\n{}\n\
           \n## 上一轮待处理问题（本轮必须复核）\n{}\n\
@@ -1062,14 +1115,15 @@ fn verifier_prompt(data: &PromptData) -> String {
          \n## 验收要求\n\
          - 以任务描述和验收标准为唯一判据，由你决定核验方式，不扩大范围；\n\
          - 按当前产物完整核验全部验收标准，并复核上一轮问题。检查实际交付路径及行为；测试替身只能证明隔离部分的行为，不能代替标准要求的生产集成或实机证据；\n\
-         - reason 先给本任务的验收结论与主要缺口，逐项方法和结果放 evidence，不重复整份日志；每条标准在 evidence.criteria 写 passed 和非空 checks，method/result 记录实际方法与结果。未执行时写明已检查到的阻塞及缺失证据，不能将静态检查描述为运行通过；\n\
+         - 本任务的验收结论与主要缺口写入 issues（pass 时写入 evidence），逐项方法和结果放 evidence，不重复整份日志；每条标准在 evidence.criteria 写 passed 和非空 checks，method/result 记录实际方法与结果。未执行时写明已检查到的阻塞及缺失证据，不能将静态检查描述为运行通过；\n\
          - 全部标准有充分证据时 result=pass、issues=[]；否则 result=execute（可修复缺陷）或 request（缺外部条件、授权或需要上级决策），issues 列出本轮确认仍未解决的完整缺口，包括具体位置、实际行为或环境缺项、违反的标准与所需修复或补齐条件。已解决项仅在证据中记录，不继续列入 issues；由你结合当前上下文选择 execute 或 request，不按关键词分类；同时存在可修复缺陷和环境缺项时可先退回执行处理缺陷；\n\
          - 对合并冲突反馈核对文件与标记是否已处理，再验证任务行为；冲突处理本身不增加项目验收标准。\n\
          - {workspace_note}\n\
          {}",
         task.key,
         task.title,
-        task.description,
+        description,
+        description_note,
         guidance,
         acceptance,
         issues,
@@ -1078,7 +1132,7 @@ fn verifier_prompt(data: &PromptData) -> String {
         } else {
             &data.diff_stat
         },
-        verification_rules(),
+        verification_rules(data),
     )
 }
 
@@ -1122,16 +1176,17 @@ fn dialogue_history(data: &PromptData) -> String {
     history
 }
 
-fn acceptance_criteria(data: &PromptData) -> String {
+fn acceptance_criteria(data: &PromptData, empty: &str) -> String {
     if data.acceptance_criteria.is_empty() {
-        "（项目方案未给出验收条目，请从项目目标和对话派生可核查的验收条目）".to_string()
+        empty.to_string()
     } else {
-        data.acceptance_criteria
+        let items: Vec<String> = data
+            .acceptance_criteria
             .iter()
             .enumerate()
             .map(|(index, item)| format!("{}. {}", index + 1, item))
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect();
+        joined(&items, MAX_ACCEPTANCE_CRITERIA_CHARS)
     }
 }
 
@@ -1157,22 +1212,22 @@ fn acceptance_prompt(data: &PromptData) -> String {
     let assumptions = if data.project_assumptions.is_empty() {
         "（方案未记录关键假设）".to_string()
     } else {
-        clip(
-            &data
-                .project_assumptions
-                .iter()
-                .map(|item| format!("- {item}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            MAX_FEEDBACK_CHARS,
-        )
+        joined(&data.project_assumptions, MAX_FEEDBACK_CHARS)
     };
     let replan = data
         .replan_reason
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(|reason| format!("\n## 上次重规划原因（本次验收需核对是否已闭合）\n{reason}\n"))
+        .map(|reason| {
+            let clipped = clip(reason, MAX_REPLAN_REASON_CHARS);
+            let note = if reason.chars().count() > MAX_REPLAN_REASON_CHARS {
+                "（重规划原因已截断，完整内容见作业目录 context.json 的 replan_reason 字段。）"
+            } else {
+                ""
+            };
+            format!("\n## 上次重规划原因（本次验收需核对是否已闭合）\n{clipped}\n{note}\n")
+        })
         .unwrap_or_default();
     let (completion_note, workspace_label, evidence_rule) = if plain_workspace(data) {
         (
@@ -1200,14 +1255,17 @@ fn acceptance_prompt(data: &PromptData) -> String {
          \n## 验收要求\n\
          - {evidence_rule}\n\
          {}\
-         - 每条验收条目给出 verdict：met（证据充分）、unmet（实现或交付不满足标准）、unverifiable（缺少验证条件或证据）、human_required（标准本身要求人的判断、签字等）；设备或 SDK 暂不可用属于 unverifiable，不据此豁免硬性验收；\n\
-         - 方案明确允许以 UNKNOWN 收口的条目，判为 met，并在 evidence 中引用允许该口径的方案条文；不为通过验收而放宽标准；\n\
-         - human_required 作为人工待办写入项目报告；unmet 和 unverifiable 不自动要求重规划，由你选择等待条件、安排重规划或请求人工裁决；未验证不能视为通过；\n\
-         - evidence 写实际方法、命令与退出码、文件路径或版本；执行集成标准要求的检查，任务验收通过不能代替集成验证；\n\
-         - gap 说明未满足或未验证部分；选择 replan 时，replan_reason 汇总待修复工作。\n\
-         - summary 简述整体验收结论及主要缺口；无 unmet 或 unverifiable 时可选择 report，并按面向用户的报告要求同时提交报告；报告与本轮验收证据一致，不另起报告作业。\n",
+         - 在报告的「验收执行记录」中按项目验收条目逐条记录：检查对象、检查范围、检查方法或命令、实际结果与证据位置；需要处置判断时给出 met（证据充分）、unmet（实现或交付不满足标准）、unverifiable（缺少验证条件或证据）或 human_required（标准本身要求人的判断、签字等）。这些是报告内容，不是结果 JSON 的字段；设备或 SDK 暂不可用属于 unverifiable，不据此豁免硬性验收；\n\
+         - 方案明确允许以 UNKNOWN 收口的条目，判为 met，并在报告中引用允许该口径的方案条文；不为通过验收而放宽标准；\n\
+         - human_required 作为人工待办写入项目报告；unmet 和 unverifiable 不自动要求重规划。需要更多 Agent 工作时返回 result=execute，附 issues 与完整 plan；等待外部条件或需要人的判断时仍返回 result=deliver，并在 issues 与报告中说明处置；未验证不能视为通过；\n\
+         - 报告中的 evidence 写实际方法、命令与退出码、文件路径或版本；执行集成标准要求的检查，任务验收通过不能代替集成验证；报告中的 gap 说明未满足或未验证部分；\n\
+         - 结果只填 result=deliver（必须附非空 report）或 result=execute（必须附 issues 与完整 plan）；不要用 report 或 replan 作为 result 值，也不要填 replan_reason、criteria、next_action 或 guidance；\n\
+         - 报告简述整体验收结论及主要缺口；无 unmet 或 unverifiable 时可返回 deliver，并按面向用户的报告要求同时提交报告；报告与本轮验收证据一致，不另起报告作业。\n",
         summary,
-        acceptance_criteria(data),
+        acceptance_criteria(
+            data,
+            "（项目方案未给出验收条目，请从项目目标和对话派生可核查的验收条目）"
+        ),
         assumptions,
         tasks,
         canceled,
@@ -1218,7 +1276,7 @@ fn acceptance_prompt(data: &PromptData) -> String {
         },
         dialogue_history(data),
         replan,
-        verification_rules(),
+        verification_rules(data),
     )
 }
 
@@ -1242,23 +1300,20 @@ fn summary_prompt(data: &PromptData) -> String {
     let feedback = if reviews.is_empty() {
         String::new()
     } else {
-        let items = clip(
-            &reviews
-                .iter()
-                .enumerate()
-                .map(|(index, message)| {
-                    format!(
-                        "{}. {}",
-                        index + 1,
-                        clip(message.content.trim(), MAX_REVIEW_MESSAGE_CHARS)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-            MAX_FEEDBACK_CHARS,
-        );
+        let items: Vec<String> = reviews
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                format!(
+                    "{}. {}",
+                    index + 1,
+                    clip(message.content.trim(), MAX_REVIEW_MESSAGE_CHARS)
+                )
+            })
+            .collect();
+        let items = joined(&items, MAX_FEEDBACK_CHARS);
         format!(
-            "\n## 人工对报告的评议记录（共 {} 条，必须逐条回应）\n{items}\n",
+            "\n## 人工对报告的评议记录（共 {} 条，必须逐条回应；完整内容见作业目录 context.json）\n{items}\n",
             reviews.len()
         )
     };
@@ -1277,6 +1332,29 @@ fn summary_prompt(data: &PromptData) -> String {
             format!("\n## 项目验收结论\n```json\n{clipped}\n```\n{note}")
         })
         .unwrap_or_else(|| "\n## 项目验收结论\n（未提供验收记录，只能报告可核查的事实，不能宣称整体验收已通过。）\n".into());
+    let criteria = acceptance_criteria(
+        data,
+        "（项目方案未给出验收条目；以项目目标和验收结论为准，不自行新增标准。）",
+    );
+    let previous = data
+        .previous_report
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|report| {
+            let clipped = clip(report, MAX_PREVIOUS_REPORT_CHARS);
+            let note = if report.chars().count() > MAX_PREVIOUS_REPORT_CHARS {
+                "（上一版报告已截断，完整内容见作业目录 context.json 的 previous_report。）"
+            } else {
+                ""
+            };
+            format!(
+                "\n## 上一版报告（仅供重写参考）\n{clipped}\n{note}\n这是旧稿，不代表当前交付已通过；不要原样复制未核实内容。\n"
+            )
+        })
+        .unwrap_or_else(|| {
+            "\n## 上一版报告\n（未找到上一版报告；按项目验收结论和人工评议重写，不臆造旧内容。）\n".into()
+        });
     let decision = if data
         .report_feedback
         .as_deref()
@@ -1294,25 +1372,25 @@ fn summary_prompt(data: &PromptData) -> String {
             "交付分支改动规模",
         )
     };
+    let diff = if data.diff_stat.is_empty() {
+        "（未提供差异统计，请检查当前文件）"
+    } else {
+        &data.diff_stat
+    };
     format!(
         "## 报告范围\n{completion_note}\n\
-         \n## 已完成任务结果\n{}\n\
+         \n## 已完成任务结果\n{tasks}\n\
          {canceled}\
-         \n## {workspace_label}\n{}\n\
-         {}{}\n\
+         \n## {workspace_label}\n{diff}\n\
+         \n## 项目验收条目\n{criteria}\n\
+         {acceptance}\
+         {previous}\
+         {feedback}\
          ## 报告要求\n\
          - 按面向用户的报告要求组织结果，必要时解释关键方案；\n\
          - 报告必须与项目验收结论一致；verdict 为 human_required 的条目作为人工待办列出；\n\
-         - 引用验收记录、检查报告或实际文件；缺少证据时标注未验证，不将取消任务、空摘要或历史自述计为完成证据；\n\
-         - 根据当前产物处理全部有效报告评议，说明结论及依据；仅在影响使用或交付结论时说明平台限制。\n{decision}",
-        tasks,
-        if data.diff_stat.is_empty() {
-            "（未提供差异统计，请检查当前文件）"
-        } else {
-            &data.diff_stat
-        },
-        acceptance,
-        feedback,
+         - 引用上方项目验收条目、验收记录、检查报告或实际文件；缺少证据时标注未验证，不将取消任务、空摘要或历史自述计为完成证据；\n\
+         - 根据当前产物处理全部有效报告评议，说明结论及依据；仅在影响使用或交付结论时说明平台限制。\n{decision}"
     )
 }
 
@@ -1400,11 +1478,13 @@ mod tests {
             ],
             diff_stat: "1 file changed".into(),
             job_dir: "/workspace/jobs/job-1".into(),
+            verify_dir: "/workspace/jobs/job-1/verify".into(),
             project_resources_dir: "/workspace/resources/project".into(),
             task_resources_dir: Some("/workspace/resources/tasks/1".into()),
             result_path: RESULT_PATH.into(),
             attempt: 0,
             report_feedback: None,
+            previous_report: None,
             replan_reason: None,
             replan_source: None,
             acceptance_criteria: vec!["项目验收条目".into()],
@@ -1659,6 +1739,7 @@ mod tests {
     fn merge_assistance_has_scoped_git_authority_and_its_own_result_types() {
         let prompt = merge_prompt(
             "project",
+            "完成用户目标",
             "main",
             "original",
             "base",
@@ -2192,7 +2273,8 @@ mod tests {
             assert!(git.contains("无需额外逐路径覆盖授权"));
             assert!(git.contains("明确的用户约束"));
             assert!(git.contains("主工作树和其他工作区保持只读"));
-            assert!(git.contains("DOMO 负责暂存、提交和合并"));
+            assert!(git.contains("你在当前任务分支自行暂存并提交"));
+            assert!(git.contains("DOMO 只负责后续合并，不代为提交"));
             assert!(!git.contains("只能修改自己任务的产物"));
             assert!(!git.contains("请求用户在产物区域登记"));
 
@@ -2244,8 +2326,7 @@ mod tests {
                 let prompt = render(&data);
                 assert!(prompt.contains(criterion));
                 assert!(prompt.contains("可以创建缓存、日志、临时数据和报告"));
-                assert!(prompt.contains("Git 工作区使用已忽略目录"));
-                assert!(prompt.contains("普通工作区使用独立验收产物目录"));
+                assert!(prompt.contains(&data.verify_dir));
                 assert!(prompt.contains("或作业目录"));
                 assert!(prompt.contains("不要修改交付源码、配置、文档、输入资源或现有交付物"));
                 assert!(prompt.contains("也不要修改忽略规则"));
@@ -2329,6 +2410,18 @@ mod tests {
     }
 
     #[test]
+    fn summary_prompt_carries_project_criteria_and_previous_report() {
+        let mut data = sample_data(JOB_ROLE_SUMMARY);
+        data.acceptance_criteria = vec!["产物可以运行".into()];
+        data.previous_report = Some("上一版报告正文".into());
+        let prompt = render(&data);
+        assert!(prompt.contains("## 项目验收条目"), "缺少项目验收条目标题");
+        assert!(prompt.contains("产物可以运行"), "缺少项目验收条目内容");
+        assert!(prompt.contains("上一版报告正文"), "缺少上一版报告");
+        assert!(prompt.contains("不代表当前交付已通过"), "缺少旧稿效力说明");
+    }
+
+    #[test]
     fn summary_prompt_keeps_review_feedback() {
         let mut data = sample_data(JOB_ROLE_SUMMARY);
         data.messages.push(MessageRow {
@@ -2351,8 +2444,12 @@ mod tests {
             "执行者缺少合并冲突处理说明"
         );
         assert!(
-            executor.contains("不执行改变暂存区、历史或分支的 Git 命令"),
-            "执行者缺少冲突处理时的 Git 边界"
+            executor.contains("可以在当前任务分支自行暂存并提交"),
+            "执行者缺少提交责任说明"
+        );
+        assert!(
+            executor.contains("由你在当前任务分支暂存并提交解决结果"),
+            "执行者缺少冲突处理时的提交责任"
         );
         let verifier = render_role(JOB_ROLE_VERIFIER);
         assert!(

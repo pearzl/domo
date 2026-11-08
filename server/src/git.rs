@@ -280,7 +280,10 @@ pub async fn diff_summary_between(
     to: &str,
     limit: usize,
 ) -> GitResult<String> {
-    let raw = run_git(dir, &["diff", "--numstat", &format!("{from}..{to}")]).await?;
+    // Three-dot compares from the merge base. A task branch is cut from its
+    // source branch; if that source advances before verification, a two-dot
+    // diff would report other tasks' commits as deletions in this task.
+    let raw = run_git(dir, &["diff", "--numstat", &format!("{from}...{to}")]).await?;
     Ok(summarize_numstat(&raw, limit))
 }
 

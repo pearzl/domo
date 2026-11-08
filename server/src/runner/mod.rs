@@ -9,7 +9,7 @@ use tokio::fs;
 
 use crate::agents::{self, AgentSpec};
 use crate::domain::{self, now, parse_result, ParsedResult};
-use crate::events::emit_job;
+use crate::events::{emit, emit_job};
 use crate::git;
 use crate::models::*;
 use crate::paths;
@@ -63,11 +63,128 @@ async fn validate_worktree_branch(cwd: &std::path::Path, task: Option<&TaskRow>)
     Ok(())
 }
 
-async fn commit_worktree(cwd: &std::path::Path, message: &str) -> Result<bool> {
+/// The executor owns its task-branch commit. DOMO only checks that nothing was
+/// left uncommitted; it never stages or commits on the executor's behalf.
+async fn require_committed(cwd: &std::path::Path) -> Result<()> {
     if git::status_porcelain(cwd).await?.trim().is_empty() {
-        return Ok(false);
+        return Ok(());
     }
-    git::commit_all(cwd, message).await.map_err(Into::into)
+    Err(anyhow!(
+        "执行者未提交交付内容：任务分支仍有未提交改动。请在结束前自行 git add/commit；DOMO 不会代为提交。"
+    ))
+}
+
+/// Only analysis may run before a plan is confirmed. Every execution-side role
+/// needs the frozen proposal for task text and acceptance; without it the job
+/// has no authoritative contract to act on.
+fn contract_has_proposal(contract: &serde_json::Value) -> bool {
+    contract.get("proposal").is_some_and(|proposal| {
+        !proposal.is_null() && proposal.as_object().is_some_and(|value| !value.is_empty())
+    })
+}
+
+async fn block_missing_contract(
+    state: &AppState,
+    job: &JobRow,
+    project: &ProjectRow,
+    task: Option<&TaskRow>,
+) -> Result<()> {
+    let contract_id = job
+        .contract_id
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "未知".into());
+    let reason = format!(
+        "交付契约缺少已确认方案正文（contract_id={contract_id}），无法执行{}作业。请先确认项目方案或重新规划后再继续；项目已阻塞。",
+        role_label(&job.role)
+    );
+    let timestamp = now();
+    sqlx::query(
+        "UPDATE projects SET status = CASE WHEN status IN \
+         ('pausing', 'paused', 'archived') THEN status ELSE ? END, \
+         blocked_reason = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(STATUS_BLOCKED)
+    .bind(&reason)
+    .bind(&timestamp)
+    .bind(&project.id)
+    .execute(&state.db)
+    .await?;
+    if let Some(task) = task {
+        sqlx::query(
+            "UPDATE tasks SET status = ?, last_error = ?, updated_at = ? \
+             WHERE id = ? AND COALESCE(status, '') != ?",
+        )
+        .bind(STATUS_BLOCKED)
+        .bind(&reason)
+        .bind(&timestamp)
+        .bind(&task.id)
+        .bind(STATUS_CANCELED)
+        .execute(&state.db)
+        .await?;
+    }
+    let updated = sqlx::query(
+        "UPDATE jobs SET status = ?, error = ?, failure_kind = ?, \
+         started_at = COALESCE(started_at, ?), finished_at = ? \
+         WHERE id = ? AND status = 'running'",
+    )
+    .bind(JOB_STATUS_FAILED)
+    .bind(&reason)
+    .bind(FAILURE_PERMANENT)
+    .bind(&timestamp)
+    .bind(&timestamp)
+    .bind(&job.id)
+    .execute(&state.db)
+    .await?;
+    if updated.rows_affected() > 0 {
+        emit_job(
+            &state.db,
+            &state.bus,
+            Some(&project.id),
+            job.task_id.as_deref(),
+            Some(&job.id),
+            "job_failed",
+            format!("{}作业阻塞：{reason}", role_label(&job.role)),
+        )
+        .await;
+    }
+    if let Some(task) = task {
+        emit(
+            &state.db,
+            &state.bus,
+            Some(&project.id),
+            Some(&task.id),
+            "task_blocked",
+            format!("任务 {} 已阻塞：{reason}", task.key),
+        )
+        .await;
+    }
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "project_blocked",
+        reason,
+    )
+    .await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contract_has_proposal;
+
+    #[test]
+    fn only_a_non_empty_proposal_counts_as_a_contract() {
+        assert!(contract_has_proposal(
+            &serde_json::json!({"proposal": {"tasks": [{"key": "T1"}]}})
+        ));
+        assert!(!contract_has_proposal(
+            &serde_json::json!({"proposal": null})
+        ));
+        assert!(!contract_has_proposal(&serde_json::json!({"proposal": {}})));
+        assert!(!contract_has_proposal(&serde_json::json!({})));
+    }
 }
 pub(crate) use self::analysis::apply_analysis_plan_locked;
 use self::analysis::{handle_analysis_failure, handle_analysis_plan, handle_analysis_questions};
@@ -150,6 +267,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         return Err(anyhow!("作业没有关联可用 Agent"));
     };
     let contract = crate::delivery::job_contract(&state.db, &job.id).await?;
+    if job.role != JOB_ROLE_ANALYSIS && !contract_has_proposal(&contract) {
+        return block_missing_contract(state, &job, &project, task.as_ref()).await;
+    }
     if job.role != JOB_ROLE_ANALYSIS {
         if let Some(goal) = contract["goal"].as_str() {
             project.goal = goal.to_string();
@@ -175,6 +295,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     };
     let mut timeout_continuations = resumed.as_ref().map_or(0, |r| r.turns + 1);
     fs::create_dir_all(&job_dir).await?;
+    fs::create_dir_all(job_dir.join("verify")).await?;
     state.register_job(job_dir.clone());
     let result_path = job_dir.join("result.json");
     if !collect {
@@ -1043,20 +1164,16 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let Some(task) = task.as_ref() else {
                     return Err(anyhow!("派生命中缺少任务"));
                 };
-                let message = format!(
-                    "domo(task-{}): {} (attempt {})",
-                    task.key, task.title, job.attempt
-                );
-                let commit = if project.is_git() {
+                let check = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
                     validate_job_snapshot(&cwd, &job_dir).await?;
-                    commit_worktree(&cwd, &message).await
+                    require_committed(&cwd).await
                 } else {
-                    Ok(false)
+                    Ok(())
                 };
-                if let Err(commit_error) = commit {
-                    let error_text = format!("提交执行结果失败: {commit_error:#}");
+                if let Err(commit_error) = check {
+                    let error_text = format!("交付检查失败: {commit_error:#}");
                     let transition = handle_executor_failure(
                         state,
                         &project,
@@ -1130,20 +1247,16 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let Some(task) = task.as_ref() else {
                     return Ok(());
                 };
-                let message = format!(
-                    "domo(task-{}): {} (attempt {})",
-                    task.key, task.title, job.attempt
-                );
-                let commit = if project.is_git() {
+                let check = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
                     validate_job_snapshot(&cwd, &job_dir).await?;
-                    commit_worktree(&cwd, &message).await
+                    require_committed(&cwd).await
                 } else {
-                    Ok(false)
+                    Ok(())
                 };
-                if let Err(commit_error) = commit {
-                    let error_text = format!("提交执行结果失败: {commit_error:#}");
+                if let Err(commit_error) = check {
+                    let error_text = format!("交付检查失败: {commit_error:#}");
                     let transition = handle_executor_failure(
                         state,
                         &project,

@@ -63,6 +63,7 @@ pub(super) async fn run(state: &AppState, job: &JobRow) -> Result<()> {
     }
     let prompt = crate::prompts::merge_prompt(
         &project.name,
+        &project.goal,
         &project.base_branch,
         &original,
         &base,
