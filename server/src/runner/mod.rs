@@ -30,42 +30,7 @@ mod worktree;
 
 use self::agent::{append_log_separator, continuation_allowed, merge_usage, run_agent_job};
 
-async fn validate_ref_snapshot(
-    cwd: &std::path::Path,
-    job_dir: &std::path::Path,
-    task: Option<&TaskRow>,
-) -> Result<()> {
-    let snapshot_path = job_dir.join("refs.snapshot");
-    if !snapshot_path.exists() {
-        return Ok(());
-    }
-    let expected = fs::read_to_string(&snapshot_path).await?;
-    let current = git::run_git(cwd, &["for-each-ref", "--format=%(refname) %(objectname)"]).await?;
-    let allowed = task
-        .and_then(|task| task.branch.as_deref())
-        .map(|branch| format!("refs/heads/{branch}"));
-    for line in current.lines() {
-        let Some((name, _)) = line.split_once(' ') else {
-            continue;
-        };
-        if Some(name.to_string()) == allowed {
-            continue;
-        }
-        if !expected.lines().any(|old| old == line) {
-            return Err(anyhow!("作业改写了非任务分支的引用：{name}"));
-        }
-    }
-    for line in expected.lines() {
-        let Some((name, _)) = line.split_once(' ') else {
-            continue;
-        };
-        if Some(name.to_string()) == allowed {
-            continue;
-        }
-        if !current.lines().any(|new| new == line) {
-            return Err(anyhow!("作业删除了非任务分支的引用：{name}"));
-        }
-    }
+async fn validate_job_snapshot(cwd: &std::path::Path, job_dir: &std::path::Path) -> Result<()> {
     let config_path = job_dir.join("config.snapshot");
     if config_path.exists() {
         let expected = fs::read_to_string(config_path).await?;
@@ -259,9 +224,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     };
     ensure_worktree_root(&cwd, project.is_git() && !review).await?;
     if !collect && project.is_git() && job.role == JOB_ROLE_EXECUTOR {
-        let refs =
-            git::run_git(&cwd, &["for-each-ref", "--format=%(refname) %(objectname)"]).await?;
-        fs::write(job_dir.join("refs.snapshot"), refs).await?;
         fs::write(
             job_dir.join("start.commit"),
             git::commit_of(&cwd, "HEAD").await?,
@@ -1088,7 +1050,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let commit = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
-                    validate_ref_snapshot(&cwd, &job_dir, Some(task)).await?;
+                    validate_job_snapshot(&cwd, &job_dir).await?;
                     commit_worktree(&cwd, &message).await
                 } else {
                     Ok(false)
@@ -1175,7 +1137,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 let commit = if project.is_git() {
                     let _guard = state.git_lock.lock().await;
                     validate_worktree_branch(&cwd, Some(task)).await?;
-                    validate_ref_snapshot(&cwd, &job_dir, Some(task)).await?;
+                    validate_job_snapshot(&cwd, &job_dir).await?;
                     commit_worktree(&cwd, &message).await
                 } else {
                     Ok(false)
