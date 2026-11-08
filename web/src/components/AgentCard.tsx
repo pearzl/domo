@@ -1,7 +1,6 @@
 import type { Agent, AgentAvailability, UsageMetric, UsageWindowKind } from "../types";
 import { agentFailureStatus } from "../presentation/agentFailure";
 import { Badge, formatTime, formatUsageAmount } from "../ui";
-import { RichContent } from "./RichContent";
 
 const DAY_LABELS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
 const ROLE_TEXT: Record<string, string> = {
@@ -34,7 +33,7 @@ export interface AgentCardProps {
 
 /**
  * 单个 Agent 卡片。失败分类、波动次数、冷却与摘要合并为一行状态徽标，
- * 摘要正文只放在徽标的 title 里悬停查看；原始错误收进卡片内的折叠区。
+ * 摘要正文只放在徽标的 title 里悬停查看；原始错误不在团队页展开，改由作业详情追溯。
  * 每张卡片都恰好渲染一个运行状态徽标；能力与启停徽标换行完整呈现，不裁切重要状态。
  */
 export function AgentCard({
@@ -136,14 +135,6 @@ export function AgentCard({
             重置窗口用量
           </button>
         </div>
-      ) : null}
-      {agent.last_error ? (
-        <details className="raw-error">
-          <summary>查看原始错误</summary>
-          <div className="error-box">
-            <RichContent content={agent.last_error} />
-          </div>
-        </details>
       ) : null}
     </article>
   );

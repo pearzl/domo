@@ -76,7 +76,7 @@ function renderCard(value: Agent): string {
 }
 
 describe("AgentCard 失败状态徽标", () => {
-  it("失败信息合并为一行徽标，摘要进入 title，原始错误位于折叠元素内", () => {
+  it("失败信息合并为一行徽标，摘要进入 title，原始错误不在卡片内展示", () => {
     const markup = renderCard(failing());
     const status = statusBadgeFor(markup);
     expect((status.match(/<span class="badge /g) ?? []).length).toBe(1);
@@ -89,13 +89,9 @@ describe("AgentCard 失败状态徽标", () => {
     // 摘要正文不单独占行：徽标行内只出现压缩文案，完整摘要只在 title 中。
     expect(status.replace(title, "")).not.toContain("配额已用尽");
 
-    const statusEnd = markup.indexOf("</div>", markup.indexOf('class="agent-status"'));
-    const detailsIndex = markup.indexOf('<details class="raw-error">');
-    expect(detailsIndex).toBeGreaterThan(statusEnd);
-    const detailsTag = markup.slice(detailsIndex, markup.indexOf(">", detailsIndex));
-    expect(detailsTag).not.toContain("open");
-    expect(markup.slice(detailsIndex)).toContain(RAW);
-    expect(markup.slice(0, detailsIndex)).not.toContain(RAW);
+    // 团队页只给出可读的失败摘要，原始错误留在作业详情中追溯。
+    expect(markup).not.toContain(RAW);
+    expect(markup).not.toContain("查看原始错误");
 
     // 失败卡片不再使用整块警示横幅。
     expect(markup).not.toContain('class="warn-banner"');
