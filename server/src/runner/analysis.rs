@@ -667,6 +667,7 @@ mod tests {
         let cfg = crate::config::Config {
             data_root: root.join("data"),
             workspace_root: root.join("workspace"),
+            worktree_root: root.join("worktrees"),
             log_root: root.join("log"),
             web_dist: root.join("web"),
             bind: "127.0.0.1".into(),

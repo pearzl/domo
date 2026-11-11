@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS task_merge_operations (
     target_before TEXT NOT NULL,
     reviewed_commit TEXT NOT NULL,
     merged_commit TEXT,
-    replay_worktree TEXT,
+    worktree TEXT,
     phase TEXT NOT NULL,
     conflicts TEXT,
     error TEXT,

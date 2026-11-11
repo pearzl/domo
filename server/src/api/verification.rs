@@ -160,6 +160,7 @@ pub(super) fn verification_verdict(result: Option<&str>) -> VerificationVerdict 
             reason,
             issues,
             action,
+            ..
         }) => VerificationVerdict {
             passed: Some(pass),
             next_action: (!pass).then_some(action.next_action),

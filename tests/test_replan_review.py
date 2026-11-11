@@ -104,7 +104,8 @@ def test_project_plan(root, repo):
         completed = [t for t in current["tasks"] if t["stage"] == "completed" and t["status"] != "canceled"]
         assert len(context["summary_tasks"]) == len(completed), context["summary_tasks"]
         assert len(context["canceled_tasks"]) == 1, context["canceled_tasks"]
-        assert "已取消任务" in (summary_dir / "prompt.md").read_text(encoding="utf-8")
+        prompt = server.call("GET", f"/api/jobs/{summary_job['id']}")["prompt"] or ""
+        assert "已取消任务" in prompt
         assert request_rows(root)[0]["state"] == "applied"
 
 
@@ -125,7 +126,9 @@ def test_parent_plan(root, repo):
         assert review["agent_id"] == executor["id"]
         context = json.loads((Path(current["project"]["workspace"]) / "jobs" / review["id"] / "context.json").read_text())
         assert context["replan_review"]["reviewer"] == "parent"
-        assert context["cwd"] == context["job_dir"]
+        # 控制作业的 cwd 在检出根内，不与作业目录重叠，管理面不在其祖先链上。
+        assert context["cwd"] != context["job_dir"]
+        assert "jobs" not in Path(context["cwd"]).parts
         assert not any(t["status"] == "canceled" and not t["parent_id"] for t in current["tasks"])
         current = detail(server, project_id, lambda d: d["project"]["report"] is not None, "local replacement completes")
         parent = next(t for t in current["tasks"] if t["key"] == "T1")

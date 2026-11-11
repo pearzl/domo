@@ -108,6 +108,7 @@ pub enum ParsedResult {
         reason: String,
         issues: Vec<String>,
         action: AcceptanceAction,
+        merge: Option<MergeReport>,
     },
     Report {
         summary: String,
@@ -131,6 +132,15 @@ pub struct AcceptanceAction {
     pub next_action: String,
     pub guidance: String,
     pub report: String,
+}
+
+/// 验收者完成的合入：Git 工作区里由验收者在任务工作树内生成线性候选提交，
+/// 由 DOMO 只快进目标分支。冲突未解决时 `commit` 为空，`files` 列出冲突文件。
+#[derive(Debug, Clone, Default)]
+pub struct MergeReport {
+    pub commit: String,
+    pub conflict: bool,
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -400,7 +410,7 @@ fn parse_verifier_result(value: &Value) -> Result<ParsedResult, String> {
     let result = string_field(value, "result")
         .ok_or_else(|| "验收结果缺少 result，必须是 pass、execute 或 request".to_string())?;
     let parsed = parse_issues(value)?;
-    let issues: Vec<String> = parsed
+    let mut issues: Vec<String> = parsed
         .iter()
         .map(|issue| {
             if issue.detail.is_empty() {
@@ -410,19 +420,34 @@ fn parse_verifier_result(value: &Value) -> Result<ParsedResult, String> {
             }
         })
         .collect();
+    let merge = parse_merge_report(value);
     match result.as_str() {
         "pass" => {
             if !issues.is_empty() {
                 return Err("验收通过时 issues 必须为空".into());
+            }
+            if let Some(report) = &merge {
+                if report.conflict {
+                    return Err("验收通过时 merge.conflict 不能为 true".into());
+                }
+                if report.commit.trim().is_empty() {
+                    return Err("验收通过时 merge.commit 必须是合入的候选提交".into());
+                }
             }
             Ok(ParsedResult::Verdict {
                 pass: true,
                 reason: "验收通过".into(),
                 issues,
                 action: AcceptanceAction::default(),
+                merge,
             })
         }
         "execute" | "request" => {
+            if let Some(report) = &merge {
+                if report.conflict && !report.files.is_empty() && issues.is_empty() {
+                    issues.push(format!("合入冲突未解决：{}", report.files.join("、")));
+                }
+            }
             if issues.is_empty() {
                 return Err(format!("{result} 结果必须至少包含一条 issues"));
             }
@@ -455,12 +480,45 @@ fn parse_verifier_result(value: &Value) -> Result<ParsedResult, String> {
                     guidance,
                     report: String::new(),
                 },
+                merge,
             })
         }
         other => Err(format!(
             "result 必须是 pass、execute 或 request，实际为 {other}"
         )),
     }
+}
+
+/// `merge` 是验收者完成合入后的自述：候选提交、是否冲突未解决、冲突文件。
+fn parse_merge_report(value: &Value) -> Option<MergeReport> {
+    let merge = value.get("merge")?;
+    if merge.is_null() {
+        return None;
+    }
+    let files = merge
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(MergeReport {
+        commit: merge
+            .get("commit")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+        conflict: merge
+            .get("conflict")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        files,
+    })
 }
 
 /// A project failure reason is user-authored task content, not evidence of

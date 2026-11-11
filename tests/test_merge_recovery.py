@@ -5,7 +5,7 @@
 import sqlite3
 from pathlib import Path
 
-from harness import Server, git, init_repo, temp_root, wait_for
+from harness import Server, checkouts, git, init_repo, temp_root, wait_for
 
 
 def main():
@@ -42,7 +42,7 @@ def main():
 
             server.stop()
             record("rebasing")
-            checkout = Path(p["workspace"]) / "repo"
+            checkout = checkouts(root, p) / "repo"
             marker = checkout / "user-note.txt"
             marker.write_text("不可覆盖的人工现场", encoding="utf-8")
             server.start()

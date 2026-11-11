@@ -23,7 +23,8 @@ pub(super) async fn run(state: &AppState, job: &JobRow) -> Result<()> {
         .bind(&project.id).bind(&job.id).fetch_one(&state.db).await?;
     let job_dir = paths::job_dir(&PathBuf::from(&project.workspace), &job.id);
     tokio::fs::create_dir_all(&job_dir).await?;
-    let cwd = job_dir.join("resolution");
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let cwd = paths::resolution_dir(&checkouts, &job.id);
     let branch = format!("domo-merge/{}", job.id);
     let repo = PathBuf::from(&project.repo_path);
     {
@@ -71,7 +72,6 @@ pub(super) async fn run(state: &AppState, job: &JobRow) -> Result<()> {
         &job_dir.join("result.json").to_string_lossy(),
         &format!("{initial:?}"),
     );
-    tokio::fs::write(job_dir.join("prompt.md"), &prompt).await?;
     tokio::fs::write(job_dir.join("context.json"), json!({"job_id": job.id, "role": "merge_conflict", "base_commit": base, "project_commit": original, "cwd": cwd}).to_string()).await?;
     sqlx::query("UPDATE jobs SET prompt = ?, started_at = ? WHERE id = ?")
         .bind(&prompt)

@@ -121,7 +121,7 @@ pub(super) async fn preview(
         if selected.is_some() {
             return Err(ApiError::bad("普通工作区不提供历史产物回溯"));
         }
-        let full = resources::contained(&resources::delivery_root(&project), &path)
+        let full = resources::contained(&resources::delivery_root(&state, &project), &path)
             .await
             .map_err(|e| ApiError::bad(e.to_string()))?;
         if tokio::fs::metadata(&full)
@@ -156,7 +156,7 @@ pub(super) async fn reveal(
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| ApiError::not_found("产物不存在"))?;
-    let full = resources::contained(&resources::delivery_root(&project), &path)
+    let full = resources::contained(&resources::delivery_root(&state, &project), &path)
         .await
         .map_err(|e| ApiError::bad(e.to_string()))?;
     let directory = full

@@ -162,8 +162,8 @@ def main():
                 return completed.returncode == 0
 
             def task_merge_commits(branch, key):
-                log = git(["log", "--format=%s", branch], repo).splitlines()
-                return [line for line in log if line.startswith(f"domo(task-{key})")]
+                # 每次合入在目标分支上产生一个触碰该任务产物的提交。
+                return git(["log", "--format=%H", branch, "--", f"domo_mock/{key}.txt"], repo).splitlines()
 
             for agent in call("GET", "/api/agents"):
                 call("PATCH", f"/api/agents/{agent['id']}", {"enabled": False})

@@ -153,13 +153,14 @@ pub(super) async fn build_prompt_data(
     }
     canceled_tasks.extend(canceled);
     let workspace = PathBuf::from(&project.workspace);
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
     let diff_stat = if project.is_git() {
         match job.role.as_str() {
             JOB_ROLE_VERIFIER => {
                 let branch = task.and_then(|task| task.branch.clone());
                 if let Some(branch) = branch {
                     let from = verifier_base_branch(state, project, task).await;
-                    git::diff_summary_between(&paths::project_repo(&workspace), &from, &branch, 20)
+                    git::diff_summary_between(&paths::project_repo(&checkouts), &from, &branch, 20)
                         .await
                         .unwrap_or_default()
                 } else {
@@ -167,7 +168,7 @@ pub(super) async fn build_prompt_data(
                 }
             }
             JOB_ROLE_SUMMARY | JOB_ROLE_ACCEPTANCE => git::diff_summary_between(
-                &paths::project_repo(&workspace),
+                &paths::project_repo(&checkouts),
                 &project.base_branch,
                 &project.branch,
                 20,
@@ -221,6 +222,25 @@ pub(super) async fn build_prompt_data(
     } else {
         None
     };
+    // 验收者负责合入、执行者可能在冲突返工时合入目标分支，两者都要知道目标分支；
+    // 候选分支只在验收者构建候选提交时使用。父任务分支由任务结构决定。
+    let merge_roles = job.role == JOB_ROLE_VERIFIER || job.role == JOB_ROLE_EXECUTOR;
+    let (merge_target, merge_target_label, merge_branch) = if merge_roles && project.is_git() {
+        match task {
+            Some(task) => match super::worktree::task_merge_target(state, project, task).await {
+                Ok(target) => (
+                    Some(target.branch.clone()),
+                    Some(target.label.to_string()),
+                    (job.role == JOB_ROLE_VERIFIER)
+                        .then(|| super::task_merge::candidate_branch(task)),
+                ),
+                Err(_) => (None, None, None),
+            },
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
     Ok(PromptData {
         role: job.role.clone(),
         project_id: project.id.clone(),
@@ -247,6 +267,9 @@ pub(super) async fn build_prompt_data(
         task_states,
         diff_stat,
         job_dir: job_dir.to_string_lossy().to_string(),
+        merge_target,
+        merge_target_label,
+        merge_branch,
         verify_dir: job_dir.join("verify").to_string_lossy().to_string(),
         project_resources_dir: paths::project_resources(&workspace)
             .to_string_lossy()
@@ -332,8 +355,14 @@ pub(super) fn build_context(
             "confirmed_at": project.confirmed_at,
             "acceptance_at": project.acceptance_at,
         },
+        "merge_target": data.merge_target.as_ref().map(|branch| json!({
+            "branch": branch,
+            "label": data.merge_target_label,
+            "candidate_branch": data.merge_branch,
+        })),
         "task": task.map(|task| json!({
             "id": task.id,
+            "branch": task.branch,
             "key": task.key,
             "title": task.title,
             "description": task.description,

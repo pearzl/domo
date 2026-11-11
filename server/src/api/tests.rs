@@ -124,6 +124,7 @@ async fn verification_test_state() -> (AppState, PathBuf) {
     let cfg = crate::config::Config {
         data_root: root.join("data"),
         workspace_root: root.join("workspace"),
+        worktree_root: root.join("worktrees"),
         log_root: root.join("log"),
         web_dist: root.join("web"),
         bind: "127.0.0.1".into(),
@@ -1430,7 +1431,10 @@ async fn raising_attempt_limit_unblocks_only_limit_blocked_tasks() {
 #[tokio::test]
 async fn removing_role_entries_keeps_pool_priority_contiguous() {
     let (state, root) = verification_test_state().await;
-    for (index, agent_id) in ["executor_a", "executor_b", "executor_c"].iter().enumerate() {
+    for (index, agent_id) in ["executor_a", "executor_b", "executor_c"]
+        .iter()
+        .enumerate()
+    {
         sqlx::query(
             "INSERT INTO agents(id, name, kind, roles, created_at, updated_at) \
              VALUES(?, ?, 'mock', '[\"executor\"]', 't', 't')",
@@ -1463,10 +1467,7 @@ async fn removing_role_entries_keeps_pool_priority_contiguous() {
     .unwrap();
     assert_eq!(
         rows,
-        vec![
-            ("executor_a".to_string(), 0),
-            ("executor_c".to_string(), 1)
-        ]
+        vec![("executor_a".to_string(), 0), ("executor_c".to_string(), 1)]
     );
     let _ = std::fs::remove_dir_all(root);
 }

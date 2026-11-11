@@ -186,8 +186,9 @@ def main():
 
             branch_log = git(["log", "--format=%s", branch], repo).splitlines()
             assert not any("Merge" in line for line in branch_log), branch_log
-            assert branch_log[0].startswith("domo(task-T2)"), branch_log
-            assert branch_log[1].startswith("domo(task-T1)"), branch_log
+            # 每个任务在项目分支上留下一个线性提交，不是合并提交。
+            assert len(branch_log) == 3, branch_log
+            assert branch_log[0] == branch_log[1] == "domo: mock task delivery", branch_log
 
             call("POST", f"/api/projects/{project_id}/report", {"action": "accept"})
             completed = call("GET", f"/api/projects/{project_id}")

@@ -45,7 +45,10 @@ pub(crate) async fn task_merge_target(
         })
     } else {
         Ok(TaskMergeTarget {
-            worktree: paths::project_repo(&PathBuf::from(&project.workspace)),
+            worktree: paths::project_repo(&paths::project_checkouts(
+                &state.cfg.worktree_root,
+                &project.id,
+            )),
             branch: project.branch.clone(),
             label: "项目交付分支",
         })
@@ -91,9 +94,9 @@ pub(super) async fn prepare_task_worktree(
             return Ok(path);
         }
     }
-    let workspace = PathBuf::from(&project.workspace);
-    let repo = paths::project_repo(&workspace);
-    let path = paths::task_worktree(&workspace, task.seq);
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    let path = paths::task_worktree(&checkouts, task.seq);
     let branch = format!(
         "domo-task/{}/{}-{}",
         short_id(&project.id),
@@ -138,36 +141,25 @@ pub(super) async fn prepare_task_worktree(
     Ok(path)
 }
 
-pub(super) async fn prepare_verify_worktree(
+/// 验收与执行共用同一个任务工作树：交接前把工作树恢复到任务分支 HEAD，丢弃执行
+/// 留下的未提交内容与临时合并分支现场（未提交内容不属于交付）。
+pub(super) async fn prepare_verification_worktree(
     state: &AppState,
     project: &ProjectRow,
     task: Option<&TaskRow>,
-    job_id: &str,
 ) -> Result<PathBuf> {
     let task = task.ok_or_else(|| anyhow!("验收作业缺少任务"))?;
+    let path = prepare_task_worktree(state, project, Some(task)).await?;
     if !project.is_git() {
-        // 普通工作区不提供隔离副本，验收者只读核验同一交付目录。
-        let path = PathBuf::from(&project.repo_path);
-        fs::create_dir_all(&path).await?;
         return Ok(path);
     }
     let branch = task
         .branch
         .clone()
         .ok_or_else(|| anyhow!("任务没有执行分支，无法验收"))?;
-    let workspace = PathBuf::from(&project.workspace);
-    let repo = paths::project_repo(&workspace);
-    let path = paths::verify_worktree(&workspace, task.seq, job_id);
     {
         let _guard = state.git_lock.lock().await;
-        if path.exists() {
-            let _ = git::remove_worktree(&repo, &path).await;
-            if path.exists() {
-                let _ = crate::platform::remove_dir_all(&path).await;
-            }
-        }
-        git::prune_worktrees(&repo).await?;
-        git::create_verify_worktree(&repo, &branch, &path).await?;
+        git::checkout_forced(&path, &branch).await?;
     }
     Ok(path)
 }

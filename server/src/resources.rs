@@ -341,9 +341,12 @@ pub async fn recover(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-pub fn delivery_root(project: &ProjectRow) -> PathBuf {
+pub fn delivery_root(state: &AppState, project: &ProjectRow) -> PathBuf {
     if project.is_git() {
-        crate::paths::project_repo(Path::new(&project.workspace))
+        crate::paths::project_repo(&crate::paths::project_checkouts(
+            &state.cfg.worktree_root,
+            &project.id,
+        ))
     } else {
         PathBuf::from(&project.repo_path)
     }
@@ -481,7 +484,7 @@ pub async fn artifact_snapshot(state: &AppState, project: &ProjectRow) -> Result
         "id": id, "path": path, "format": format, "verification": verification,
         "task_id": task_id, "job_id": job_id, "commit": commit, "contract_id": contract, "updated_at": at
     })).collect::<Vec<_>>();
-    Ok(json!({"root": delivery_root(project), "items": items}))
+    Ok(json!({"root": delivery_root(state, project), "items": items}))
 }
 
 pub async fn settle_artifacts(

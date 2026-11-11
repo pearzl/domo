@@ -78,7 +78,10 @@ async fn merge_project_inner(
     }
     let _guard = state.git_lock.lock().await;
     let repo = PathBuf::from(&project.repo_path);
-    let worktree = paths::project_repo(&PathBuf::from(&project.workspace));
+    let worktree = paths::project_repo(&paths::project_checkouts(
+        &state.cfg.worktree_root,
+        &project.id,
+    ));
     let base_branch = project.base_branch.clone();
     let project_branch = project.branch.clone();
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM merge_operations WHERE project_id = ? AND phase NOT IN ('completed', 'rolled_back')")
@@ -225,7 +228,10 @@ pub(crate) async fn publish_assisted(
 ) -> Result<(), ApiError> {
     let _guard = state.git_lock.lock().await;
     let repo = PathBuf::from(&project.repo_path);
-    let checkout = paths::project_repo(&PathBuf::from(&project.workspace));
+    let checkout = paths::project_repo(&paths::project_checkouts(
+        &state.cfg.worktree_root,
+        &project.id,
+    ));
     if git::commit_of(&repo, &project.base_branch).await? != base_before
         || git::commit_of(&repo, &project.branch).await? != project_before
     {
@@ -477,7 +483,10 @@ pub(crate) async fn recover_merges(state: &AppState) -> Result<(), ApiError> {
     for (id, base_before, project_before, prepared) in operations {
         let project = require_project(state, &id).await?;
         let repo = PathBuf::from(&project.repo_path);
-        let worktree = paths::project_repo(&PathBuf::from(&project.workspace));
+        let worktree = paths::project_repo(&paths::project_checkouts(
+            &state.cfg.worktree_root,
+            &project.id,
+        ));
         let base = git::commit_of(&repo, &project.base_branch).await?;
         let branch = git::commit_of(&repo, &project.branch).await?;
         if prepared.as_deref() == Some(base.as_str()) && branch == base {

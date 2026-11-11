@@ -13,6 +13,9 @@ use crate::platform;
 pub struct Config {
     pub data_root: PathBuf,
     pub workspace_root: PathBuf,
+    /// Git checkouts live under a root of their own: a job's cwd must not have
+    /// the managed tree (`jobs/`, `resources/`, `shared/`) among its ancestors.
+    pub worktree_root: PathBuf,
     pub log_root: PathBuf,
     pub web_dist: PathBuf,
     pub bind: String,
@@ -31,6 +34,7 @@ impl Config {
         let home = platform::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let data_root = path_from_env("DOMO_DATA_ROOT", &home, &[".domo", "data"]);
         let workspace_root = path_from_env("DOMO_WORKSPACE_ROOT", &home, &[".domo", "workspace"]);
+        let worktree_root = path_from_env("DOMO_WORKTREE_ROOT", &home, &[".domo", "worktrees"]);
         let log_root = path_from_env("DOMO_LOG_ROOT", &home, &[".domo", "log"]);
         let (port, port_explicit) = match env::var("DOMO_SERVER_PORT") {
             Ok(value) => (value.parse().unwrap_or(DEFAULT_PORT), true),
@@ -54,6 +58,7 @@ impl Config {
         Ok(Self {
             data_root,
             workspace_root,
+            worktree_root,
             log_root,
             web_dist,
             bind,

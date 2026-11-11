@@ -1,5 +1,7 @@
-//! Project workspace layout. Directory names use a bounded prefix of an entity
-//! id so repository checkouts stay within platform path limits.
+//! Project layout: the managed tree and the Git checkouts live under two
+//! different roots. A job runs with a checkout as cwd, so no managed directory
+//! may be an ancestor of it. Directory names use a bounded prefix of an entity
+//! id to stay within platform path limits.
 
 use std::path::{Path, PathBuf};
 
@@ -7,12 +9,21 @@ use std::path::{Path, PathBuf};
 /// workspaces while keeping every generated path much shorter than the id.
 const DIR_KEY_LEN: usize = 16;
 
+/// Managed tree (`jobs/`, `resources/`, `shared/`), separate from checkouts.
 pub fn project_workspace(root: &Path, project_id: &str) -> PathBuf {
     root.join(prefixed_key(project_id))
 }
 
-pub fn project_repo(workspace: &Path) -> PathBuf {
-    workspace.join("repo")
+/// Git checkouts of one project: the task worktree, the project reference
+/// checkout, and the scratch checkouts of conflict resolution and read-only
+/// control jobs. Not derived from the managed tree, so walking up from a job's
+/// cwd reaches other checkouts only.
+pub fn project_checkouts(root: &Path, project_id: &str) -> PathBuf {
+    root.join(prefixed_key(project_id))
+}
+
+pub fn project_repo(checkouts: &Path) -> PathBuf {
+    checkouts.join("repo")
 }
 
 /// Job directories hold only flat run files, so they keep the full job id and
@@ -33,19 +44,18 @@ pub fn task_resources(workspace: &Path, task_seq: i64) -> PathBuf {
         .join(task_seq.to_string())
 }
 
-pub fn task_worktree(workspace: &Path, task_seq: i64) -> PathBuf {
-    workspace.join("tasks").join(task_seq.to_string())
+pub fn task_worktree(checkouts: &Path, task_seq: i64) -> PathBuf {
+    checkouts.join("tasks").join(task_seq.to_string())
 }
 
-/// 任务交付合入的隔离重放工作区：合入在这里生成候选提交，冲突现场保留在这里。
-pub fn merge_worktree(workspace: &Path, task_seq: i64) -> PathBuf {
-    workspace.join("merge").join(task_seq.to_string())
+/// 合入冲突处理作业的隔离检出：同样是检出根的子树，不在管理根内。
+pub fn resolution_dir(checkouts: &Path, job_id: &str) -> PathBuf {
+    checkouts.join("resolution").join(dir_key(job_id))
 }
 
-pub fn verify_worktree(workspace: &Path, task_seq: i64, job_id: &str) -> PathBuf {
-    workspace
-        .join("verify")
-        .join(format!("{task_seq}-{}", dir_key(job_id)))
+/// 只读控制作业（报告评议）的 cwd：空目录，避免把管理根当作工作目录。
+pub fn control_dir(checkouts: &Path, job_id: &str) -> PathBuf {
+    checkouts.join("control").join(dir_key(job_id))
 }
 
 fn dir_key(id: &str) -> String {
@@ -82,10 +92,27 @@ mod tests {
 
     #[test]
     fn worktree_paths_use_short_directory_names() {
-        let root = Path::new("/home/domo/.domo/workspace");
-        let workspace = project_workspace(root, "prj_0123456789abcdef0123456789abcdef");
-        assert_eq!(workspace, root.join("prj_0123456789abcdef"));
-        assert_eq!(task_worktree(&workspace, 128), workspace.join("tasks/128"));
+        let id = "prj_0123456789abcdef0123456789abcdef";
+        let workspace = project_workspace(Path::new("/home/domo/.domo/workspace"), id);
+        let checkouts = project_checkouts(Path::new("/home/domo/.domo/worktrees"), id);
+        assert_eq!(
+            workspace,
+            Path::new("/home/domo/.domo/workspace/prj_0123456789abcdef")
+        );
+        assert_eq!(
+            checkouts,
+            Path::new("/home/domo/.domo/worktrees/prj_0123456789abcdef")
+        );
+        assert_eq!(task_worktree(&checkouts, 128), checkouts.join("tasks/128"));
+        assert_eq!(project_repo(&checkouts), checkouts.join("repo"));
+        assert_eq!(
+            resolution_dir(&checkouts, "job_0123456789abcdef"),
+            checkouts.join("resolution/0123456789abcdef")
+        );
+        assert_eq!(
+            control_dir(&checkouts, "job_0123456789abcdef"),
+            checkouts.join("control/0123456789abcdef")
+        );
         assert_eq!(
             project_resources(&workspace),
             workspace.join("resources/project")
@@ -94,9 +121,27 @@ mod tests {
             task_resources(&workspace, 128),
             workspace.join("resources/tasks/128")
         );
-        assert_eq!(
-            verify_worktree(&workspace, 128, "job_0123456789abcdef0123456789abcdef"),
-            workspace.join("verify/128-0123456789abcdef")
-        );
+    }
+
+    /// 作业以检出目录为 cwd：管理面不得出现在其祖先链上。
+    #[test]
+    fn managed_dirs_are_not_ancestors_of_a_checkout() {
+        let id = "prj_0123456789abcdef";
+        let workspace = project_workspace(Path::new("/home/domo/.domo/workspace"), id);
+        let checkouts = project_checkouts(Path::new("/home/domo/.domo/worktrees"), id);
+        let cwd = task_worktree(&checkouts, 7);
+        assert!(!cwd.starts_with(&workspace), "检出不能落在管理根内");
+        for dir in [
+            job_dir(&workspace, "job_0123456789abcdef"),
+            project_resources(&workspace),
+            workspace.join("shared"),
+        ] {
+            assert!(
+                !cwd.starts_with(&dir),
+                "{} 不应是检出目录 {} 的祖先",
+                dir.display(),
+                cwd.display()
+            );
+        }
     }
 }

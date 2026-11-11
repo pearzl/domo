@@ -168,7 +168,10 @@ pub(super) async fn create_project(
         if git::has_branch(&repo, &branch).await {
             return Err(ApiError::bad(format!("分支 {branch} 已存在")));
         }
-        let repo_worktree = paths::project_repo(&workspace);
+        let repo_worktree = paths::project_repo(&paths::project_checkouts(
+            &state.cfg.worktree_root,
+            &project_id,
+        ));
         {
             let _guard = state.git_lock.lock().await;
             git::create_project_worktree(&repo, &base, &repo_worktree, &branch)

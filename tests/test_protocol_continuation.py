@@ -19,7 +19,9 @@ import json
 import sys
 from pathlib import Path
 
-from harness import Server, init_repo, temp_root, wait_for, write_python_launcher
+from harness import (
+    MERGE_HELPER, Server, init_repo, temp_root, wait_for, write_python_launcher,
+)
 
 
 FAKE_OPENCODE = """\
@@ -102,11 +104,14 @@ if role == "executor":
     result = {"kind": "done", "summary": "继续后完成", "commit_files": ["domo_mock/T1.txt"]}
 elif role == "verifier":
     context = json.loads((job_dir / "context.json").read_text(encoding="utf-8"))
+    merge = domo_merge_candidate(context)
     result = {"result": "pass", "reason": "产物齐全", "issues": [], "evidence": {
         "contract_id": context["contract"]["id"], "artifact_version": context["artifact_version"],
         "artifacts": ["domo_mock/T1.txt"], "risks": [], "human_checks": [],
         "criteria": [{"criterion": item, "passed": True, "checks": [{"method": "检查产物文件", "result": "存在"}]}
                      for item in context["task"]["acceptance"]]}}
+    if merge:
+        result["merge"] = merge
 elif role == "analysis":
     result = {
         "kind": "plan",
@@ -207,7 +212,7 @@ def main():
         repo = temp / "repo"
         init_repo(repo)
         fake = temp / "fake_opencode.py"
-        fake.write_text(FAKE_OPENCODE, encoding="utf-8")
+        fake.write_text(MERGE_HELPER + FAKE_OPENCODE, encoding="utf-8")
         launcher = write_python_launcher(fake)
 
         base_env = {

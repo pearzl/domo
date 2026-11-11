@@ -2,7 +2,6 @@ use anyhow::{anyhow, Result};
 
 use crate::domain::{self, now, FailureKind};
 use crate::events::emit;
-use crate::git;
 use crate::models::*;
 use crate::state::AppState;
 use crate::transitions::Transitions;
@@ -12,7 +11,7 @@ use super::executor::cleanup_task_artifacts;
 use super::failure::{
     apply_agent_failure, failure_kind_label, has_usable_agent, task_pause_intent,
 };
-use super::worktree::{prepare_task_worktree, task_merge_target};
+use super::worktree::task_merge_target;
 
 pub(super) async fn handle_verdict(
     state: &AppState,
@@ -27,6 +26,7 @@ pub(super) async fn handle_verdict(
         reason,
         issues,
         action,
+        merge,
     } = verdict
     else {
         anyhow::bail!("缺少验收结论")
@@ -44,44 +44,10 @@ pub(super) async fn handle_verdict(
     }
     let task = &current;
     if *pass {
-        if current.milestone != 0 {
-            let verdict = if reason.trim().is_empty() {
-                "验收通过".to_string()
-            } else {
-                reason.trim().to_string()
-            };
-            let blocked_reason = format!("任务 {} 验收通过，等待人工验收：{verdict}", task.key);
-            sqlx::query(
-                "UPDATE tasks SET stage = ?, status = ?, agent_id = ?, human_gate = ?, \
-                  last_error = ?, verifier_issues = '[]', waiting_reason = NULL, \
-                  forced_agent_id = NULL, forced_agent_role = NULL, updated_at = ? \
-                 WHERE id = ?",
-            )
-            .bind(TASK_STAGE_VERIFYING)
-            .bind(STATUS_BLOCKED)
-            .bind(&agent.id)
-            .bind(HUMAN_GATE_MILESTONE)
-            .bind(&blocked_reason)
-            .bind(now())
-            .bind(&task.id)
-            .execute(&state.db)
-            .await?;
-            // 里程碑 gate 只阻塞当前任务；项目可推进性由调度器统一计算。
-            emit(
-                &state.db,
-                &state.bus,
-                Some(&project.id),
-                Some(&task.id),
-                "milestone_acceptance_required",
-                format!(
-                    "任务 {} 是里程碑任务，验收通过后等待人工确认：{verdict}",
-                    task.key
-                ),
-            )
-            .await;
-            return Ok(());
-        }
         if !project.is_git() {
+            if current.milestone != 0 {
+                return wait_for_milestone(state, project, task, reason, agent).await;
+            }
             complete_verified_task(
                 state,
                 project,
@@ -92,19 +58,42 @@ pub(super) async fn handle_verdict(
             .await?;
             return Ok(());
         }
-        let branch = task
-            .branch
-            .clone()
-            .ok_or_else(|| anyhow!("任务缺少执行分支"))?;
+        let candidate = merge
+            .as_ref()
+            .map(|report| report.commit.trim().to_string())
+            .unwrap_or_default();
+        if candidate.is_empty() {
+            let issue = format!(
+                "任务 {} 验收通过但未报告合入提交：Git 工作区需要验收者在任务工作树内完成合入，\
+                 并在结果中给出 merge.commit",
+                task.key
+            );
+            block_task_after_merge_failure(state, project, task, &issue).await?;
+            return Ok(());
+        }
         let target = task_merge_target(state, project, task).await?;
+        if current.milestone != 0 {
+            let prepared = {
+                let _guard = state.git_lock.lock().await;
+                super::task_merge::prepare_candidate(state, project, task, &target, &candidate)
+                    .await
+            };
+            if let Err(error) = prepared {
+                let issue = format!("验收通过但合入登记失败：{error:#}");
+                block_task_after_merge_failure(state, project, task, &issue).await?;
+                return Ok(());
+            }
+            return wait_for_milestone(state, project, task, reason, agent).await;
+        }
         let message = format!("domo(task-{}): {}", task.key, task.title);
-        let merge = {
+        let applied = {
             let _guard = state.git_lock.lock().await;
-            super::task_merge::merge_task_branch(state, project, task, &target, &branch, &message)
+            super::task_merge::apply_candidate(state, project, task, &target, &candidate, &message)
                 .await
         };
-        match merge {
-            Ok(super::task_merge::TaskMergeOutcome::Merged { commit }) => {
+        match applied {
+            Ok(super::task_merge::TaskMergeOutcome::Merged { commit })
+            | Ok(super::task_merge::TaskMergeOutcome::Prepared { commit }) => {
                 let message = format!(
                     "任务 {} 验收通过并合并到{}，合入版本 {}",
                     task.key,
@@ -117,36 +106,41 @@ pub(super) async fn handle_verdict(
                 let message = format!("任务 {} 验收通过，{}已是最新", task.key, target.label);
                 complete_verified_task(state, project, task, agent, message).await?;
             }
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::git::GitError>(),
+                    Some(crate::git::GitError::MergeTargetMoved { .. })
+                ) =>
+            {
+                retry_verification_after_target_moved(
+                    state,
+                    project,
+                    task,
+                    &format!("{error:#}"),
+                )
+                .await?;
+            }
             Err(error) => {
-                // 只有重放冲突交给执行者；引用、权限、磁盘等失败直接阻塞并保留现场。
-                let conflict = error
-                    .downcast_ref::<git::GitError>()
-                    .is_some_and(|error| matches!(error, git::GitError::SquashFailed { .. }));
-                if conflict {
-                    handoff_merge_conflict_unlocked(
-                        state,
-                        project,
-                        task,
-                        &error,
-                        Some(&agent.id),
-                        Some(job),
-                    )
-                    .await?;
-                } else {
-                    let reason = format!("验收通过但合并失败：{error:#}");
-                    block_task_after_merge_failure(state, project, task, &reason).await?;
-                    emit(
-                        &state.db,
-                        &state.bus,
-                        Some(&project.id),
-                        Some(&task.id),
-                        "task_merge_failed",
-                        format!("任务 {} 合入失败，已阻塞并保留现场：{reason}", task.key),
-                    )
-                    .await;
-                }
+                let reason = format!("验收通过但合入失败：{error:#}");
+                block_task_after_merge_failure(state, project, task, &reason).await?;
+                emit(
+                    &state.db,
+                    &state.bus,
+                    Some(&project.id),
+                    Some(&task.id),
+                    "task_merge_failed",
+                    format!("任务 {} 合入失败，已阻塞并保留现场：{reason}", task.key),
+                )
+                .await;
             }
         }
+    } else if merge.as_ref().is_some_and(|report| report.conflict) {
+        let files = merge
+            .as_ref()
+            .map(|report| report.files.clone())
+            .unwrap_or_default();
+        handoff_merge_conflict_unlocked(state, project, task, &files, Some(&agent.id), Some(job))
+            .await?;
     } else {
         let execute = action.next_action == "execute";
         let rejections = task.rejections + i64::from(execute);
@@ -294,6 +288,51 @@ async fn complete_verified_task(
     Ok(())
 }
 
+/// 里程碑任务验收通过后等待人工二次验收：候选提交已登记，人工通过时才快进。
+async fn wait_for_milestone(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+    reason: &str,
+    agent: &AgentRow,
+) -> Result<()> {
+    let verdict = if reason.trim().is_empty() {
+        "验收通过".to_string()
+    } else {
+        reason.trim().to_string()
+    };
+    let blocked_reason = format!("任务 {} 验收通过，等待人工验收：{verdict}", task.key);
+    sqlx::query(
+        "UPDATE tasks SET stage = ?, status = ?, agent_id = ?, human_gate = ?, \
+          last_error = ?, verifier_issues = '[]', waiting_reason = NULL, \
+          forced_agent_id = NULL, forced_agent_role = NULL, updated_at = ? \
+         WHERE id = ?",
+    )
+    .bind(TASK_STAGE_VERIFYING)
+    .bind(STATUS_BLOCKED)
+    .bind(&agent.id)
+    .bind(HUMAN_GATE_MILESTONE)
+    .bind(&blocked_reason)
+    .bind(now())
+    .bind(&task.id)
+    .execute(&state.db)
+    .await?;
+    // 里程碑 gate 只阻塞当前任务；项目可推进性由调度器统一计算。
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        Some(&task.id),
+        "milestone_acceptance_required",
+        format!(
+            "任务 {} 是里程碑任务，验收通过后等待人工确认：{verdict}",
+            task.key
+        ),
+    )
+    .await;
+    Ok(())
+}
+
 /// Publishes the executor's memory candidates only after the task has passed
 /// acceptance. Rejected work never reaches the project knowledge base.
 pub(crate) async fn publish_task_memory(
@@ -321,31 +360,28 @@ pub(crate) async fn publish_task_memory(
     crate::resources::publish(state, project, Some(&task.id), Some(&job_id), &records).await
 }
 
-/// A rejected verdict returns the task to the executor with verifier issues and
-/// counts against the rejection limit. A merge conflict uses the same handoff
-/// path but keeps the rejection count intact: the executor only resolves the
-/// conflict, then the verifier checks the task again.
-/// Caller holds the scheduler lock through Git conflict preparation and the
-/// task transition, including milestone acceptance initiated through the API.
+/// 验收者报告合入冲突且无法解决时，任务退回执行者调整任务分支，重新验收；
+/// 冲突单独计额度，不计验收退回次数。
+/// Caller holds the scheduler lock through the task transition.
 pub(crate) async fn handoff_merge_conflict_unlocked(
     state: &AppState,
     project: &ProjectRow,
     task: &TaskRow,
-    merge_error: &anyhow::Error,
+    files: &[String],
     agent_id: Option<&str>,
     job: Option<&JobRow>,
 ) -> Result<()> {
-    let reason = format!("验收通过但合并失败：{merge_error:#}");
-    let dirty_target = merge_error
-        .downcast_ref::<git::GitError>()
-        .is_some_and(|error| matches!(error, git::GitError::DirtyMergeTarget { .. }));
-    if dirty_target {
-        return block_task_after_merge_failure(state, project, task, &reason).await;
-    }
+    let target = task_merge_target(state, project, task).await?;
+    let files = if files.is_empty() {
+        "（验收者未列出具体文件）".to_string()
+    } else {
+        files.join("、")
+    };
+    let reason = format!("合入{}时存在未解决的冲突：{files}", target.label);
     // 冲突额度只统计确认可复现的冲突：非冲突失败由调用方直接阻塞。
     if task.merge_conflicts >= 3 {
         let reason = format!(
-            "合入冲突已达 3 次，停止自动重试；请规划者/父任务判断是否调整任务或交付范围。最近一次：{merge_error:#}"
+            "合入冲突已达 3 次，停止自动重试；请规划者/父任务判断是否调整任务或交付范围。最近一次：{reason}"
         );
         if let Some(job) = job {
             crate::replan_review::submit_locked(
@@ -383,49 +419,10 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
         .await;
         return Ok(());
     }
-    let target = task_merge_target(state, project, task).await?;
-    let worktree = match prepare_task_worktree(state, project, Some(task)).await {
-        Ok(path) => path,
-        Err(error) => {
-            return block_task_after_merge_failure(
-                state,
-                project,
-                task,
-                &format!("{reason}；准备冲突处理工作区失败：{error:#}"),
-            )
-            .await;
-        }
-    };
-    let conflicts = {
-        let _guard = state.git_lock.lock().await;
-        git::merge_conflict_files(&worktree, &target.branch).await
-    };
-    let conflicts = match conflicts {
-        Ok(files) if !files.is_empty() => files,
-        Ok(_) => {
-            return block_task_after_merge_failure(
-                state,
-                project,
-                task,
-                &format!("{reason}；任务分支与{}没有文件冲突", target.label),
-            )
-            .await;
-        }
-        Err(error) => {
-            return block_task_after_merge_failure(
-                state,
-                project,
-                task,
-                &format!("{reason}；在任务工作区复现冲突失败：{error:#}"),
-            )
-            .await;
-        }
-    };
     let issue = format!(
-        "验收通过后合并到{}时发生合并冲突，冲突文件：{}。工作区已处于合并冲突状态，\
-          请直接编辑冲突文件消除冲突标记，保留任务需要的改动；DOMO 会负责提交并在解决后重新验收。",
-        target.label,
-        conflicts.join("、")
+        "验收者合并到{}时遇到冲突且未能解决，冲突文件：{}。请在任务分支上调整交付使其可与\
+         目标分支合入（合入动作由验收者在下次验收中执行）；验收者会在本轮产出中说明需要保留的改动。",
+        target.label, files
     );
     let pause = task_pause_intent(state, &task.id).await?;
     let merge_conflicts = task.merge_conflicts + 1;
@@ -452,10 +449,8 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
         Some(&task.id),
         "merge_conflict",
         format!(
-            "任务 {} 合并冲突：合入{}失败，已退回执行者解决，之后重新验收：{}",
-            task.key,
-            target.label,
-            conflicts.join("、")
+            "任务 {} 合并冲突：合入{}失败，已退回执行者调整，之后重新验收：{}",
+            task.key, target.label, files
         ),
     )
     .await;
@@ -488,6 +483,37 @@ async fn block_task_after_merge_failure(
         format!("任务 {} 合并冲突：{reason}", task.key),
     )
     .await;
+    Ok(())
+}
+
+/// 目标分支在验收期间被其他任务推进：交付本身已经通过验收，只需基于新目标重新验收。
+async fn retry_verification_after_target_moved(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+    reason: &str,
+) -> Result<()> {
+    let pause = task_pause_intent(state, &task.id).await?;
+    sqlx::query(
+        "UPDATE tasks SET stage = ?, status = ?, human_gate = NULL, last_error = NULL, \
+         verifier_issues = '[]', updated_at = ? WHERE id = ?",
+    )
+    .bind(TASK_STAGE_VERIFYING)
+    .bind(pause.unwrap_or(STATUS_QUEUED))
+    .bind(now())
+    .bind(&task.id)
+    .execute(&state.db)
+    .await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        Some(&task.id),
+        "task_merge_retry",
+        format!("任务 {} 重新验收：{reason}", task.key),
+    )
+    .await;
+    state.notify_scheduler();
     Ok(())
 }
 

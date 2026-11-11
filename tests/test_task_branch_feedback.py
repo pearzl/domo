@@ -7,7 +7,7 @@
 import sys
 from pathlib import Path
 
-from harness import Server, git, init_repo, run, temp_root, wait_for
+from harness import MERGE_HELPER, Server, git, init_repo, run, temp_root, wait_for
 
 
 SCRIPT = r'''
@@ -68,6 +68,9 @@ if feedback:
             "result": "pass" if passed else "execute",
             "issues": [] if passed else (issues or [reason]),
         }
+        merge = domo_merge_candidate(context) if passed else None
+        if merge:
+            result["merge"] = merge
         result["evidence"] = {
             "contract_id": context["contract"]["id"],
             "artifact_version": context["artifact_version"],
@@ -104,9 +107,14 @@ else:
         gate("release-child-two")
     else:
         gate("child-two-started")
-    status = subprocess.check_output(["git", "status", "--porcelain"], text=True)
-    if "UU shared.txt" in status:
+    # 合入冲突由验收者先处理；验收者报回冲突时，执行者在任务分支上合入目标分支并解决。
+    if any("冲突" in issue for issue in context["verifier_issues"]):
         (control / "conflict-seen").write_text("1")
+        subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "merge", "--no-edit", context["merge_target"]["branch"]],
+            check=False,
+        )
         pathlib.Path("shared.txt").write_text("one + two\n", encoding="utf-8")
     else:
         pathlib.Path("shared.txt").write_text("one\n" if key == "T1.1" else "two\n", encoding="utf-8")
@@ -191,8 +199,8 @@ def test_branches(root, script):
         (root / "release-child-two").write_text("1")
         d = current(server, base, lambda d: task(d, "T1.2")["human_gate"] == "milestone", "child milestone after restart")
         assert (Path(task(d, "T1.2")["worktree"]) / "domo_mock/seed.txt").exists()
-        call("POST", f"{base}/tasks/{second['id']}/milestone/accept", {})
-        d = current(server, base, lambda d: (root / "conflict-seen").exists() and task(d, "T1.2")["human_gate"] == "milestone", "conflict resolved and reverified")
+        # 合入冲突在验收阶段由验收者遇到，退回执行者调整后重新验收；两种状态都不算验收退回。
+        assert (root / "conflict-seen").exists()
         assert task(d, "T1.2")["rejections"] == 0
         assert any(e["kind"] == "merge_conflict" and "父任务分支" in e["message"] for e in d["events"])
         assert task(d, "T1.2")["verifier_issues"] == []
@@ -248,7 +256,7 @@ def test_feedback(root, script):
 def main():
     with temp_root("domo-branch-feedback-") as root:
         script = root / "agent.py"
-        script.write_text(SCRIPT, encoding="utf-8")
+        script.write_text(MERGE_HELPER + SCRIPT, encoding="utf-8")
         test_branches(root / "branches", script)
         test_feedback(root / "feedback", script)
         print("父子分支隔离、合入冲突、里程碑、重启恢复与当前反馈/历史审计通过")

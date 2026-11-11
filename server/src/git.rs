@@ -23,21 +23,14 @@ pub enum GitError {
     RepositoryRootUnknown,
     #[error("无法识别当前分支")]
     BranchUnknown,
-    #[error("执行 git merge --squash 失败: {cause}")]
-    SquashProbeIo { cause: std::io::Error },
-    #[error("合并失败: {detail}")]
-    SquashFailed { detail: String },
+    #[error("合入失败: {detail}")]
+    MergeFailed { detail: String },
     #[error("合并目标工作区有未提交改动，保留现场: {path}")]
     DirtyMergeTarget { path: String },
+    #[error("合入目标 {target} 已被其他任务推进，候选提交基于旧版本，需要重新验收")]
+    MergeTargetMoved { target: String },
     #[error("任务 {task} 上一次合入未恢复，引用或文件现场需人工确认后才能再次合入: {detail}")]
     MergeRecoveryRequired { task: String, detail: String },
-    #[error("执行 git merge {branch} 失败: {cause}")]
-    MergeProbeIo {
-        branch: String,
-        cause: std::io::Error,
-    },
-    #[error("合并 {branch} 失败且没有文件冲突: {detail}")]
-    MergeWithoutConflicts { branch: String, detail: String },
     #[error("执行 git merge-base --is-ancestor 失败: {cause}")]
     AncestorProbeIo { cause: std::io::Error },
     #[error("git merge-base --is-ancestor 失败: {stderr}")]
@@ -163,23 +156,6 @@ pub async fn create_task_worktree(
         )
         .await?;
     }
-    Ok(())
-}
-
-pub async fn create_verify_worktree(
-    project_ws: &Path,
-    task_branch: &str,
-    dest: &Path,
-) -> GitResult<()> {
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let dest_s = dest.to_string_lossy().to_string();
-    run_git(
-        project_ws,
-        &["worktree", "add", "--detach", &dest_s, task_branch],
-    )
-    .await?;
     Ok(())
 }
 
@@ -366,104 +342,20 @@ fn summarize_numstat(raw: &str, limit: usize) -> String {
     clipped
 }
 
-/// Replays `branch` onto the worktree's current commit as staged changes, so the
-/// caller can create one candidate commit. A conflict leaves the markers and the
-/// unmerged index entries in the worktree instead of aborting the scene.
-pub async fn squash_replay(dir: &Path, branch: &str) -> GitResult<()> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["merge", "--squash", branch])
-        .output()
-        .await
-        .map_err(|cause| GitError::SquashProbeIo { cause })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let conflicts = run_git(dir, &["diff", "--name-only", "--diff-filter=U"])
-        .await
-        .unwrap_or_default();
-    let files: Vec<&str> = conflicts
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let detail = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if files.is_empty() {
-        return Err(GitError::MergeWithoutConflicts {
-            branch: branch.to_string(),
-            detail: detail.trim().to_string(),
-        });
-    }
-    Err(GitError::SquashFailed {
-        detail: format!("冲突文件：{}。{}", files.join("、"), detail.trim()),
-    })
-}
-
-pub async fn head_of(dir: &Path) -> GitResult<String> {
-    commit_of(dir, "HEAD").await
-}
-
-/// Starts merging `branch` into the worktree's current branch without creating
-/// a commit. When the merge conflicts, the conflict markers and unmerged index
-/// entries stay in the worktree so an executor can resolve them. A clean merge
-/// or an unrelated failure is aborted so the worktree stays unchanged.
-pub async fn merge_conflict_files(worktree: &Path, branch: &str) -> GitResult<Vec<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["merge", "--no-commit", "--no-ff", branch])
-        .output()
-        .await
-        .map_err(|cause| GitError::MergeProbeIo {
-            branch: branch.to_string(),
-            cause,
-        })?;
-    if output.status.success() {
-        abort_merge(worktree).await;
-        return Ok(Vec::new());
-    }
-    let conflicts = run_git(worktree, &["diff", "--name-only", "--diff-filter=U"])
-        .await
-        .unwrap_or_default();
-    let files: Vec<String> = conflicts
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    if files.is_empty() {
-        let detail = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        abort_merge(worktree).await;
-        return Err(GitError::MergeWithoutConflicts {
-            branch: branch.to_string(),
-            detail: detail.trim().to_string(),
-        });
-    }
-    Ok(files)
-}
-
-async fn abort_merge(dir: &Path) {
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["merge", "--abort"])
-        .output()
-        .await;
-}
-
 pub async fn has_branch(repo: &Path, branch: &str) -> bool {
     run_git(repo, &["rev-parse", "--verify", branch])
         .await
         .is_ok()
+}
+
+/// 删除本地分支；分支不存在时视为成功。候选提交一经快进即由目标分支持有，
+/// 分支只是本轮合入的临时载体。
+pub async fn delete_branch(repo: &Path, branch: &str) -> GitResult<()> {
+    if !has_branch(repo, &format!("refs/heads/{branch}")).await {
+        return Ok(());
+    }
+    run_git(repo, &["branch", "-D", branch]).await?;
+    Ok(())
 }
 
 pub async fn commit_of(repo: &Path, rev: &str) -> GitResult<String> {
@@ -472,6 +364,11 @@ pub async fn commit_of(repo: &Path, rev: &str) -> GitResult<String> {
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
     )
     .await?;
+    Ok(out.trim().to_string())
+}
+
+pub async fn merge_base(repo: &Path, left: &str, right: &str) -> GitResult<String> {
+    let out = run_git(repo, &["merge-base", left, right]).await?;
     Ok(out.trim().to_string())
 }
 
@@ -636,6 +533,13 @@ pub async fn reset_hard_to(dir: &Path, commit: &str) -> GitResult<()> {
     Ok(())
 }
 
+/// Puts the worktree back on `branch` at its tip, discarding uncommitted
+/// changes and any half-finished merge left by the previous job.
+pub async fn checkout_forced(dir: &Path, branch: &str) -> GitResult<()> {
+    run_git(dir, &["checkout", "--force", branch]).await?;
+    Ok(())
+}
+
 pub async fn abort_rebase(dir: &Path) {
     let _ = Command::new("git")
         .arg("-C")
@@ -750,80 +654,6 @@ detached
             archive_ref("domo-task/demo"),
             "refs/domo-archive/heads/domo-task/demo"
         );
-        let _ = std::fs::remove_dir_all(&repo);
-    }
-
-    #[tokio::test]
-    async fn merge_conflict_files_leave_conflicts_in_the_worktree() {
-        let repo = std::env::temp_dir().join(format!("domo-git-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&repo).unwrap();
-        run_git(&repo, &["init", "-b", "main"]).await.unwrap();
-        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
-        run_git(&repo, &["add", "."]).await.unwrap();
-        run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=DOMO",
-                "-c",
-                "user.email=domo@localhost",
-                "commit",
-                "-m",
-                "initial",
-            ],
-        )
-        .await
-        .unwrap();
-        run_git(&repo, &["branch", "domo-task/demo"]).await.unwrap();
-
-        std::fs::write(repo.join("shared.txt"), "main\n").unwrap();
-        run_git(&repo, &["add", "."]).await.unwrap();
-        run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=DOMO",
-                "-c",
-                "user.email=domo@localhost",
-                "commit",
-                "-m",
-                "main change",
-            ],
-        )
-        .await
-        .unwrap();
-
-        run_git(&repo, &["checkout", "domo-task/demo"])
-            .await
-            .unwrap();
-        std::fs::write(repo.join("shared.txt"), "task\n").unwrap();
-        run_git(&repo, &["add", "."]).await.unwrap();
-        run_git(
-            &repo,
-            &[
-                "-c",
-                "user.name=DOMO",
-                "-c",
-                "user.email=domo@localhost",
-                "commit",
-                "-m",
-                "task change",
-            ],
-        )
-        .await
-        .unwrap();
-
-        let conflicts = merge_conflict_files(&repo, "main").await.unwrap();
-        assert_eq!(conflicts, vec!["shared.txt".to_string()]);
-        let unmerged = run_git(&repo, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap();
-        assert_eq!(unmerged.trim(), "shared.txt");
-        let content = std::fs::read_to_string(repo.join("shared.txt")).unwrap();
-        assert!(content.contains("<<<<<<<"), "{content}");
-        let head_content = run_git(&repo, &["show", "HEAD:shared.txt"]).await.unwrap();
-        std::fs::write(repo.join("shared.txt"), head_content).unwrap();
-
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

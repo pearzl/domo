@@ -46,17 +46,7 @@ pub async fn emit_job(
     kind: &str,
     message: impl Into<String>,
 ) {
-    emit_job_payload(
-        pool,
-        bus,
-        project_id,
-        task_id,
-        job_id,
-        kind,
-        message,
-        None,
-    )
-    .await;
+    emit_job_payload(pool, bus, project_id, task_id, job_id, kind, message, None).await;
 }
 
 /// 带附加字段的审计事件。人工指定这类操作除了事件正文，还需要把操作者选择、

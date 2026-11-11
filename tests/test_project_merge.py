@@ -21,6 +21,7 @@ import subprocess
 
 from harness import (
     Server,
+    checkouts,
     ensure_server_built,
     git,
     init_repo,
@@ -79,7 +80,17 @@ def main():
                     detail = server.call("GET", f"/api/projects/{project_id}")
                     return detail if predicate(detail) else None
 
-                return wait_for(check, label, timeout)
+                try:
+                    return wait_for(check, label, timeout)
+                except AssertionError:
+                    detail = server.call("GET", f"/api/projects/{project_id}")
+                    print("project:", detail["project"], flush=True)
+                    print(
+                        "tasks:",
+                        [(t["key"], t["stage"], t["status"], t["last_error"]) for t in detail["tasks"]],
+                        flush=True,
+                    )
+                    raise
 
             def make_project(repo, name, base="main"):
                 project = server.call(
@@ -154,7 +165,7 @@ def main():
 
             def branch_heads(detail):
                 branch = detail["project"]["branch"]
-                workspace = os.path.join(detail["project"]["workspace"], "repo")
+                workspace = str(checkouts(temp, detail["project"]) / "repo")
                 return (
                     branch,
                     git(["rev-parse", branch], workspace).strip(),

@@ -7,7 +7,7 @@
 """
 import sys
 
-from harness import Server, init_repo, temp_root, wait_for
+from harness import MERGE_HELPER, Server, init_repo, temp_root, wait_for
 
 
 VERIFIER = r'''
@@ -16,6 +16,7 @@ job_dir = pathlib.Path(os.environ["DOMO_JOB_DIR"])
 context = json.loads((job_dir / "context.json").read_text(encoding="utf-8"))
 content = pathlib.Path("domo_mock/T1.txt").read_text(encoding="utf-8")
 passed = "T1" in content and pathlib.Path(PASS_ROOT, context["project"]["id"]).is_file()
+merge = domo_merge_candidate(context) if passed else None
 result = {
     "result": "pass" if passed else "execute",
     "issues": [] if passed else [{"title": "补充报告结论", "detail": "结论不完整"}],
@@ -24,6 +25,8 @@ result = {
         "criteria": [{"criterion": item, "passed": passed,
             "checks": [{"method": "检查报告结论", "result": "满足要求" if passed else "结论不完整"}]}
             for item in context["task"]["acceptance"]]}}
+if merge:
+    result["merge"] = merge
 (job_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
 '''
 
@@ -85,7 +88,9 @@ def main():
     with temp_root("domo-retry-current-job-") as root:
         init_repo(root / "repo")
         verifier = root / "verifier.py"
-        verifier.write_text(f"PASS_ROOT = {str(root)!r}\n" + VERIFIER, encoding="utf-8")
+        verifier.write_text(
+            MERGE_HELPER + f"PASS_ROOT = {str(root)!r}\n" + VERIFIER, encoding="utf-8"
+        )
         with Server(root, env={"DOMO_MOCK_DELAY_MS": "20", "DOMO_MOCK_FAIL_ONCE": "1", "DOMO_MOCK_PLANNER_REPLAN_DECISION": "reject"}) as server:
             call = server.call
             for agent in call("GET", "/api/agents"):

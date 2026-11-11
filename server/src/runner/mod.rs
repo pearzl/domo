@@ -261,12 +261,14 @@ use self::project::{
     handle_summary_failure,
 };
 use self::prompt::{build_context, build_prompt_data};
-pub(crate) use self::task_merge::{merge_task_branch, reconcile_task_merges};
-pub(crate) use self::verifier::handoff_merge_conflict_unlocked;
+pub(crate) use self::task_merge::{
+    discard_prepared as discard_prepared_merge, finish_prepared as finish_prepared_candidate,
+    reconcile_task_merges,
+};
 pub(crate) use self::verifier::publish_task_memory;
 use self::verifier::{handle_verdict, handle_verifier_failure};
 pub(crate) use self::worktree::task_merge_target;
-use self::worktree::{ensure_worktree_root, prepare_task_worktree, prepare_verify_worktree};
+use self::worktree::{ensure_worktree_root, prepare_task_worktree, prepare_verification_worktree};
 
 /// Missing or invalid results get up to five correction rounds in the same job.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -378,6 +380,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         fs::create_dir_all(path).await?;
     }
     let review = job.role == JOB_ROLE_REPLAN_REVIEW;
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
     let cwd = if resumed.is_some() || collect {
         let context: serde_json::Value =
             serde_json::from_slice(&fs::read(job_dir.join("context.json")).await?)?;
@@ -387,15 +390,17 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 .ok_or_else(|| anyhow!("继续作业缺少工作区"))?,
         )
     } else if review {
-        job_dir.clone()
+        let dir = paths::control_dir(&checkouts, &job.id);
+        fs::create_dir_all(&dir).await?;
+        dir
     } else if project.is_git() {
         match job.role.as_str() {
             JOB_ROLE_ANALYSIS | JOB_ROLE_ACCEPTANCE | JOB_ROLE_SUMMARY => {
-                paths::project_repo(&workspace)
+                paths::project_repo(&checkouts)
             }
             JOB_ROLE_EXECUTOR => prepare_task_worktree(state, &project, task.as_ref()).await?,
             JOB_ROLE_VERIFIER => {
-                prepare_verify_worktree(state, &project, task.as_ref(), &job.id).await?
+                prepare_verification_worktree(state, &project, task.as_ref()).await?
             }
             other => return Err(anyhow!("未知作业角色: {other}")),
         }
@@ -454,10 +459,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     } else {
         full_prompt.clone()
     };
-    fs::write(job_dir.join("prompt.md"), &full_prompt).await?;
-    if resume {
-        fs::write(job_dir.join("resume.md"), &prompt).await?;
-    }
     let mut context = build_context(
         &project,
         task.as_ref(),
@@ -534,6 +535,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             std::iter::once(project_resources)
                 .chain(task_resources)
                 .collect()
+        } else if job.role == JOB_ROLE_REPLAN_REVIEW {
+            // 控制作业的 cwd 是空目录，结果文件仍在管理根内，需要显式授权。
+            vec![job_dir.clone()]
         } else {
             Vec::new()
         },
@@ -897,11 +901,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         record = crate::continuation::load(&job_dir).await.ok();
     }
     let has_checkpoint = record.as_ref().is_some_and(|r| r.eligible);
-    if job.role == JOB_ROLE_VERIFIER && project.is_git() && !has_checkpoint {
-        // The verifier workspace is disposable and must not leak into later work.
-        let _guard = state.git_lock.lock().await;
-        let _ = git::remove_worktree(&paths::project_repo(&workspace), &cwd).await;
-    }
     let dirty_workspace = if project.is_git()
         && !has_checkpoint
         && matches!(
@@ -912,7 +911,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         // 应当干净。仍未提交的文件（作业被中断、进程被杀）保留原样，结算后
         // 连同文件名记录到项目状态，由人工提交或还原。
         let _guard = state.git_lock.lock().await;
-        git::status_porcelain(&paths::project_repo(&workspace))
+        git::status_porcelain(&paths::project_repo(&checkouts))
             .await
             .ok()
             .filter(|status| !status.trim().is_empty())

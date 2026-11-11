@@ -793,10 +793,103 @@ fn mock_verify(context: &serde_json::Value, cwd: &Path) -> Result<serde_json::Va
         }
     }
     if missing.is_empty() {
-        Ok(serde_json::json!({"result": "pass", "reason": "mock 产物齐全", "issues": []}))
+        // 验收者负责合入：在本工作树内基于目标分支重放任务分支提交。
+        match merge_candidate(context, cwd, key) {
+            None => {
+                Ok(serde_json::json!({"result": "pass", "reason": "mock 产物齐全", "issues": []}))
+            }
+            Some(Ok(commit)) => Ok(serde_json::json!({
+                "result": "pass",
+                "reason": "mock 产物齐全并已合入",
+                "issues": [],
+                "merge": {"commit": commit, "conflict": false, "files": []}
+            })),
+            Some(Err(files)) => Ok(serde_json::json!({
+                "result": "execute",
+                "reason": "mock 合入冲突未解决",
+                "issues": [{"title": "合入冲突未解决", "detail": files.join("、")}],
+                "merge": {"commit": "", "conflict": true, "files": files}
+            })),
+        }
     } else {
         Ok(serde_json::json!({"result": "execute", "reason": "mock 产物缺失", "issues": missing}))
     }
+}
+
+/// 返回 None 表示不是 Git 工作区（没有合入目标）。
+fn merge_candidate(
+    context: &serde_json::Value,
+    cwd: &Path,
+    key: &str,
+) -> Option<std::result::Result<String, Vec<String>>> {
+    let target = context
+        .get("merge_target")
+        .and_then(|value| value.get("branch"))
+        .and_then(|value| value.as_str())?
+        .to_string();
+    let task_branch = context
+        .get("task")
+        .and_then(|value| value.get("branch"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let temp = context
+        .get("merge_target")
+        .and_then(|value| value.get("candidate_branch"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("domo-merge/mock-{key}"));
+    let run = |args: &[&str]| -> Option<String> {
+        let output = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    run(&["switch", "-C", &temp, &target])?;
+    if run(&["merge", "--squash", &task_branch]).is_none() {
+        let files = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(["diff", "--name-only", "--diff-filter=U"])
+            .output()
+            .ok()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        run(&["reset", "--hard", &target]);
+        run(&["switch", &task_branch]);
+        return Some(Err(files));
+    }
+    let staged = run(&["diff", "--cached", "--name-only"]).unwrap_or_default();
+    if staged.trim().is_empty() {
+        // 内容已经在目标分支里，候选提交等同目标当前提交。
+        let head = run(&["rev-parse", "HEAD"])?;
+        run(&["switch", &task_branch])?;
+        return Some(Ok(head));
+    }
+    run(&[
+        "-c",
+        "user.name=DOMO",
+        "-c",
+        "user.email=domo@localhost",
+        "commit",
+        "-q",
+        "-m",
+        "domo: mock task delivery",
+    ])?;
+    let candidate = run(&["rev-parse", "HEAD"])?;
+    run(&["switch", &task_branch])?;
+    Some(Ok(candidate))
 }
 
 fn mock_project_acceptance(context: &serde_json::Value, cwd: &Path) -> Result<serde_json::Value> {

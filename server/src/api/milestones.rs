@@ -134,11 +134,11 @@ pub(super) async fn accept_milestone(
     };
 
     if project.is_git() {
-        let Some(branch) = task.branch.clone() else {
+        if task.branch.as_deref().unwrap_or_default().is_empty() {
             restore_milestone_gate_unlocked(&state, &task.id, "任务缺少执行分支，无法完成人工验收")
                 .await?;
             return Err(ApiError::bad("任务缺少执行分支，无法完成人工验收"));
-        };
+        }
         let target = match crate::runner::task_merge_target(&state, &project, &task).await {
             Ok(target) => target,
             Err(error) => {
@@ -146,44 +146,46 @@ pub(super) async fn accept_milestone(
                 return Err(ApiError::internal(error));
             }
         };
-        let message = format!("domo(task-{}): {}", task.key, task.title);
         if let Some(delay) = std::env::var("DOMO_MOCK_MILESTONE_MERGE_DELAY_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
         {
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
-        let merge = {
+        let applied = {
             let _guard = state.git_lock.lock().await;
-            crate::runner::merge_task_branch(&state, &project, &task, &target, &branch, &message)
-                .await
+            crate::runner::finish_prepared_candidate(&state, &project, &task, &target).await
         };
-        if let Err(error) = merge {
+        if let Err(error) = applied {
+            let reason = format!(
+                "任务 {} 人工验收通过{}，但候选提交无法合入：{error:#}；需要重新验收",
+                task.key,
+                if note.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{note}")
+                }
+            );
             emit(
                 &state.db,
                 &state.bus,
                 Some(&project_id),
                 Some(&task.id),
-                "milestone_merge_conflict",
-                format!(
-                    "任务 {} 人工验收通过{}，合并失败：{error:#}",
-                    task.key,
-                    if note.is_empty() {
-                        String::new()
-                    } else {
-                        format!("：{note}")
-                    }
-                ),
+                "milestone_merge_failed",
+                reason.clone(),
             )
             .await;
-            crate::runner::handoff_merge_conflict_unlocked(
-                &state,
-                &project,
-                &task,
-                &error,
-                task.agent_id.as_deref(),
-                None,
+            sqlx::query(
+                "UPDATE tasks SET stage = ?, status = ?, human_gate = NULL, last_error = ?, \
+                 verifier_issues = ?, updated_at = ? WHERE id = ?",
             )
+            .bind(TASK_STAGE_VERIFYING)
+            .bind(STATUS_QUEUED)
+            .bind(&reason)
+            .bind(serde_json::json!([reason]).to_string())
+            .bind(now())
+            .bind(&task.id)
+            .execute(&state.db)
             .await?;
             sqlx::query("UPDATE projects SET status = CASE WHEN status IN ('pausing', 'paused', 'archived') \
                 THEN status ELSE 'running' END, blocked_reason = NULL, updated_at = ? WHERE id = ?")
@@ -323,6 +325,10 @@ pub(super) async fn reject_milestone(
         return Err(ApiError::bad("任务不在等待人工验收状态"));
     }
     let issues = serde_json::json!([reason]).to_string();
+    // 人工拒绝：登记的候选提交作废，目标分支不动。
+    crate::runner::discard_prepared_merge(&state, &project, &task)
+        .await
+        .map_err(ApiError::internal)?;
     let guidance = guidance.unwrap_or_else(|| task.guidance.clone());
     sqlx::query(
         "UPDATE tasks SET stage = ?, status = ?, human_gate = NULL, agent_id = NULL, \

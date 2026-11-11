@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from harness import Server, git, init_repo, temp_root, wait_for
+from harness import MERGE_HELPER, Server, git, init_repo, temp_root, wait_for
 
 
 SCRIPT = r'''
@@ -19,6 +19,7 @@ job = pathlib.Path(os.environ["DOMO_JOB_DIR"])
 context = json.loads((job / "context.json").read_text(encoding="utf-8"))
 role = context["role"]
 key = context["task"]["key"]
+merge = None
 project = pathlib.Path(context["work_resources"]["project"])
 task = pathlib.Path(context["work_resources"]["task"])
 assert project.is_dir() and task.is_dir()
@@ -72,6 +73,7 @@ else:
     check = subprocess.run([sys.executable, str(tool)], check=True, capture_output=True, text=True)
     assert check.stdout.strip() == "report-data-v1"
     passed = not (sys.argv[1] == "rework" and key == "T1" and attempt == 1)
+    merge = domo_merge_candidate(context) if passed else None
     result = {"result": "pass" if passed else "execute",
               "issues": [] if passed else ["报告需要补充核对"],
               "evidence": {"contract_id": context["contract"]["id"],
@@ -80,6 +82,8 @@ else:
                            "criteria": [{"criterion": c, "passed": passed,
                                          "checks": [{"method": "运行当前报告核对工具", "result": check.stdout.strip()}]}
                                         for c in context["task"]["acceptance"]]}}
+if merge:
+    result["merge"] = merge
 (job / "result.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 '''
 
@@ -103,7 +107,7 @@ def scenario(root, workspace_type, mode):
     else:
         delivery.mkdir()
     script = root / "agent.py"
-    script.write_text(SCRIPT, encoding="utf-8")
+    script.write_text(MERGE_HELPER + SCRIPT, encoding="utf-8")
     with Server(root, env={"DOMO_MOCK_DELAY_MS": "30", "DOMO_MOCK_PLANNER_REPLAN_DECISION": "wait"}) as server:
         call = server.call
         for agent in call("GET", "/api/agents"):

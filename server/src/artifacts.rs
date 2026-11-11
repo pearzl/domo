@@ -54,6 +54,10 @@ pub async fn cleanup_task(
         return Err(ArtifactsError::WorkspaceOutsideRoot);
     }
     let repo = project_repo(project)?;
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    if !managed_child(&state.cfg.worktree_root, &checkouts) {
+        return Err(ArtifactsError::WorkspaceOutsideRoot);
+    }
     let branch = task.branch.as_deref().filter(|value| !value.is_empty());
     let worktree = task.worktree.as_deref().map(PathBuf::from);
     let pending = release_pending(task.artifacts_released_at.as_deref());
@@ -94,8 +98,8 @@ pub async fn cleanup_task(
     let mut remove_worktree = false;
     if let Some(path) = worktree.as_deref() {
         if path.exists() {
-            if !managed_child(&workspace, path) {
-                tracing::warn!(path = %path.display(), "任务工作区不在项目工作区内，跳过清理");
+            if !managed_child(&checkouts, path) {
+                tracing::warn!(path = %path.display(), "任务工作区不在项目检出根内，跳过清理");
                 clean = false;
             } else if !git::is_worktree(path).await {
                 tracing::debug!(
@@ -187,6 +191,10 @@ pub async fn cleanup_project(
         return Err(ArtifactsError::WorkspaceOutsideRoot);
     }
     let repo = project_repo(project)?;
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    if !managed_child(&state.cfg.worktree_root, &checkouts) {
+        return Err(ArtifactsError::WorkspaceOutsideRoot);
+    }
     let tasks =
         sqlx::query_as::<_, TaskRow>("SELECT * FROM tasks WHERE project_id = ? ORDER BY seq ASC")
             .bind(&project.id)
@@ -203,10 +211,10 @@ pub async fn cleanup_project(
         }
     }
 
-    let project_worktree = paths::project_repo(&workspace);
+    let project_worktree = paths::project_repo(&checkouts);
     let guard = state.git_lock.lock().await;
     if project_worktree.exists() {
-        if !managed_child(&workspace, &project_worktree) {
+        if !managed_child(&checkouts, &project_worktree) {
             tracing::warn!(
                 path = %project_worktree.display(),
                 "项目工作区不在项目目录内，跳过清理"
@@ -254,7 +262,7 @@ pub async fn cleanup_project(
     drop(guard);
 
     if clean {
-        remove_project_layout(&workspace).await?;
+        remove_checkouts(&checkouts).await?;
         let timestamp = now();
         sqlx::query(
             "UPDATE tasks SET artifacts_released_at = ? \
@@ -404,15 +412,12 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Releases the checkout directories of an archived project. Job directories
-/// stay in place because they hold the prompt, result, and transcript context
-/// that backs later audit views.
-async fn remove_project_layout(workspace: &Path) -> ArtifactsResult<()> {
-    for name in ["repo", "tasks", "verify"] {
-        let path = workspace.join(name);
-        if path.exists() {
-            platform::remove_dir_all(&path).await?;
-        }
+/// Releases every checkout of an archived project. The managed tree keeps its
+/// `jobs/`, `resources/`, and `shared/` directories: they hold the prompts,
+/// results, and memory versions that back later audit views.
+async fn remove_checkouts(checkouts: &Path) -> ArtifactsResult<()> {
+    if checkouts.exists() {
+        platform::remove_dir_all(checkouts).await?;
     }
     Ok(())
 }
@@ -447,28 +452,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_layout_cleanup_keeps_jobs_and_persistent_resources() {
-        let workspace =
-            std::env::temp_dir().join(format!("domo-artifacts-{}", uuid::Uuid::new_v4()));
-        for name in [
-            "repo",
-            "tasks/1",
-            "verify/1-job",
-            "jobs/job_1",
-            "resources/project",
-            "resources/tasks/1",
-        ] {
+    async fn archiving_drops_checkouts_and_keeps_jobs_and_resources() {
+        let root = std::env::temp_dir().join(format!("domo-artifacts-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace/prj_test");
+        let checkouts = root.join("worktrees/prj_test");
+        for name in ["repo", "tasks/1", "verify/1-job", "merge/1"] {
+            std::fs::create_dir_all(checkouts.join(name)).unwrap();
+        }
+        for name in ["jobs/job_1", "resources/project", "resources/tasks/1"] {
             std::fs::create_dir_all(workspace.join(name)).unwrap();
         }
         std::fs::write(workspace.join("jobs/job_1/stdout.log"), "output").unwrap();
         std::fs::write(workspace.join("resources/project/sdk"), "sdk").unwrap();
         std::fs::write(workspace.join("resources/tasks/1/input"), "input").unwrap();
 
-        remove_project_layout(&workspace).await.unwrap();
+        remove_checkouts(&checkouts).await.unwrap();
 
-        assert!(!workspace.join("repo").exists());
-        assert!(!workspace.join("tasks").exists());
-        assert!(!workspace.join("verify").exists());
+        assert!(!checkouts.exists());
         assert_eq!(
             std::fs::read_to_string(workspace.join("resources/project/sdk")).unwrap(),
             "sdk"
@@ -481,7 +481,7 @@ mod tests {
             std::fs::read_to_string(workspace.join("jobs/job_1/stdout.log")).unwrap(),
             "output"
         );
-        let _ = std::fs::remove_dir_all(&workspace);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -489,9 +489,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("domo-artifacts-{}", uuid::Uuid::new_v4()));
         let repo = root.join("repo");
         let workspace_root = root.join("ws");
+        let worktrees = root.join("wt");
         let workspace = workspace_root.join("prj_test");
-        let project_worktree = workspace.join("repo");
-        let task_worktree = workspace.join("tasks/1");
+        let checkouts = worktrees.join("prj_test");
+        let project_worktree = paths::project_repo(&checkouts);
+        let task_worktree = paths::task_worktree(&checkouts, 1);
         std::fs::create_dir_all(&repo).unwrap();
         git::run_git(&repo, &["init", "-b", "main"]).await.unwrap();
         std::fs::write(repo.join("README.md"), "base").unwrap();
@@ -569,6 +571,7 @@ mod tests {
         let cfg = crate::config::Config {
             data_root: root.join("data"),
             workspace_root: workspace_root.clone(),
+            worktree_root: worktrees.clone(),
             log_root: root.join("log"),
             web_dist: root.join("web"),
             bind: "127.0.0.1".to_string(),

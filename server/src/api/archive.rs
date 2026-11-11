@@ -44,7 +44,10 @@ pub(super) async fn dirty_worktrees(
     }
     let _guard = state.git_lock.lock().await;
     let mut dirty = Vec::new();
-    let project_worktree = paths::project_repo(&PathBuf::from(&project.workspace));
+    let project_worktree = paths::project_repo(&paths::project_checkouts(
+        &state.cfg.worktree_root,
+        &project.id,
+    ));
     if project_worktree.exists() {
         let project_dirty = match git::status_porcelain(&project_worktree).await {
             Ok(output) => !output.trim().is_empty(),
@@ -107,8 +110,9 @@ pub(super) async fn dirty_worktrees(
             .bind(&project.id)
             .fetch_all(&state.db)
             .await?;
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
     for job in jobs {
-        let path = paths::job_dir(&PathBuf::from(&project.workspace), &job).join("resolution");
+        let path = paths::resolution_dir(&checkouts, &job);
         if path.exists()
             && git::status_porcelain(&path)
                 .await

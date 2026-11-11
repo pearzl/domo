@@ -30,6 +30,39 @@ IS_WINDOWS = os.name == "nt"
 
 _built = False
 
+# 脚本化 Agent 共用：验收者在任务工作树内把任务分支合入目标分支，产出线性候选提交。
+# 测试脚本以 `MERGE_HELPER + SCRIPT` 写入磁盘，普通工作区返回 None。
+MERGE_HELPER = r'''
+import subprocess
+
+def domo_merge_candidate(context, cwd="."):
+    target = (context.get("merge_target") or {}).get("branch")
+    branch = (context.get("task") or {}).get("branch")
+    if not target or not branch:
+        return None
+    head = context["merge_target"].get("candidate_branch") or ("domo-merge/" + context["task"]["key"])
+    ident = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
+    def git(*args, check=True):
+        return subprocess.run(["git", *ident, *args], cwd=cwd, check=check,
+                              capture_output=True, text=True)
+    git("switch", "-C", head, target)
+    merged = git("merge", "--squash", branch, check=False)
+    if merged.returncode != 0:
+        files = [f for f in git("diff", "--name-only", "--diff-filter=U").stdout.splitlines() if f]
+        git("reset", "--hard", target, check=False)
+        git("switch", branch, check=False)
+        return {"commit": "", "conflict": True, "files": files}
+    if not git("diff", "--cached", "--name-only").stdout.strip():
+        commit = git("rev-parse", "HEAD").stdout.strip()
+        git("switch", branch)
+        return {"commit": commit, "conflict": False, "files": []}
+    git("commit", "-q", "-m", "domo: verify merge")
+    commit = git("rev-parse", "HEAD").stdout.strip()
+    git("switch", branch)
+    return {"commit": commit, "conflict": False, "files": []}
+'''
+
+
 
 def run(cmd, cwd=None, env=None, check=True, capture=True):
     result = subprocess.run(
@@ -136,6 +169,14 @@ def init_repo(path):
         ],
         path,
     )
+
+
+def checkouts(root, project):
+    """Git 检出的项目根：`<root>/wt/<project key>`，与管理根 `<root>/ws/<key>` 平级。
+
+    作业以检出为 cwd，管理根（jobs/resources/shared）不在其祖先链上。
+    """
+    return Path(root) / "wt" / Path(project["workspace"]).name
 
 
 # Windows 上并发用例不断向 127.0.0.1 建连会把本地端口耗到 WSAEADDRINUSE
@@ -259,6 +300,7 @@ class Server:
             {
                 "DOMO_DATA_ROOT": str(self.root / "data"),
                 "DOMO_WORKSPACE_ROOT": str(self.root / "ws"),
+                "DOMO_WORKTREE_ROOT": str(self.root / "wt"),
                 "DOMO_LOG_ROOT": str(self.root / "log"),
                 "DOMO_SERVER_PORT": str(self.port),
             }

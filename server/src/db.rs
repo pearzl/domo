@@ -288,7 +288,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     )
     .fetch_one(&pool)
     .await?;
-    if tables > 0 && version != 6 {
+    if tables > 0 && version != 7 {
         return Err(DbError::UnsupportedSchema);
     }
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
@@ -297,7 +297,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     crate::queue::initialize(&pool).await?;
     crate::replan_review::initialize(&pool).await?;
     seed_defaults(&pool).await?;
-    sqlx::raw_sql("PRAGMA user_version = 6")
+    sqlx::raw_sql("PRAGMA user_version = 7")
         .execute(&pool)
         .await?;
     Ok(pool)
@@ -863,11 +863,7 @@ async fn compact_priorities(
 }
 
 /// 排序变更后重排单个分组，保持序号连续。
-pub async fn compact_project_pool(
-    pool: &SqlitePool,
-    project_id: &str,
-    role: &str,
-) -> DbResult<()> {
+pub async fn compact_project_pool(pool: &SqlitePool, project_id: &str, role: &str) -> DbResult<()> {
     compact_group(pool, "project_agents", "project_id", project_id, role).await
 }
 

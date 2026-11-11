@@ -1,5 +1,5 @@
-//! 任务交付合入。合入在隔离工作区重放出一个候选提交，操作前引用与合入版本
-//! 写入 `task_merge_operations`，目标分支只做快进，不产生合并提交。
+//! 任务交付合入。内容合并与冲突解决由验收者在任务工作树内完成，DOMO 只校验
+//! 候选提交并把目标分支快进过去；操作前引用与合入版本写入 `task_merge_operations`。
 
 use std::path::Path;
 
@@ -17,62 +17,269 @@ use crate::state::AppState;
 pub(crate) enum TaskMergeOutcome {
     /// 目标分支已包含本次交付，不推进引用。
     UpToDate,
-    /// 已生成并落地一个线性候选提交。
+    /// 已把候选提交快进到目标分支。
     Merged { commit: String },
+    /// 里程碑任务：候选提交已登记，等人工验收后再快进。
+    Prepared { commit: String },
 }
 
-const PHASE_REPLAYING: &str = "replaying";
+const PHASE_PREPARED: &str = "prepared";
 const PHASE_FAST_FORWARDING: &str = "fast_forwarding";
 const PHASE_COMPLETED: &str = "completed";
-const PHASE_CONFLICT: &str = "conflict";
 const PHASE_FAILED: &str = "failed";
 const PHASE_ROLLED_BACK: &str = "rolled_back";
 const PHASE_RECOVERY_REQUIRED: &str = "recovery_required";
 
-/// 验收通过后把任务分支合入目标分支。调用方持有 Git 锁。
-pub(crate) async fn merge_task_branch(
+/// 验收者构建候选提交时使用的临时分支名；每轮重来都从目标分支重新创建。
+pub(crate) fn candidate_branch(task: &TaskRow) -> String {
+    format!("domo-merge/{}", task.key)
+}
+
+/// 候选分支只在本次合入期间有意义，收口后删除，避免同名分支逐轮累积。
+async fn drop_candidate_branch(state: &AppState, project: &ProjectRow, task: &TaskRow) {
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    if let Err(error) = git::delete_branch(&repo, &candidate_branch(task)).await {
+        tracing::debug!(
+            task = %task.key,
+            error = %format!("{error:#}"),
+            "候选分支删除失败，留待下次合入覆盖"
+        );
+    }
+}
+
+/// 校验验收者给出的候选提交：存在、位于目标分支之上、历史线性。
+async fn verify_candidate(repo: &Path, target_before: &str, candidate: &str) -> Result<()> {
+    if git::commit_of(repo, candidate).await.is_err() {
+        return Err(git::GitError::MergeFailed {
+            detail: format!("验收者报告的候选提交 {candidate} 不存在"),
+        }
+        .into());
+    }
+    if !git::is_ancestor(repo, target_before, candidate).await? {
+        // 目标分支在验收期间被其他任务推进时，候选提交基于旧目标，只能重新验收。
+        let base = git::merge_base(repo, candidate, target_before)
+            .await
+            .unwrap_or_default();
+        if base != candidate && base != target_before {
+            return Err(git::GitError::MergeTargetMoved {
+                target: target_before.to_string(),
+            }
+            .into());
+        }
+        return Err(git::GitError::MergeFailed {
+            detail: "候选提交不在目标分支之上，无法快进".into(),
+        }
+        .into());
+    }
+    if git::count_merge_commits(repo, target_before, candidate).await? != 0 {
+        return Err(git::GitError::MergeFailed {
+            detail: "候选提交包含合并提交，目标分支必须保持线性".into(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// 验收通过后把候选提交快进到目标分支。调用方持有 Git 锁。
+pub(crate) async fn apply_candidate(
     state: &AppState,
     project: &ProjectRow,
     task: &TaskRow,
     target: &TaskMergeTarget,
-    task_branch: &str,
+    candidate: &str,
     message: &str,
 ) -> Result<TaskMergeOutcome> {
-    let workspace = std::path::PathBuf::from(&project.workspace);
-    let repo = paths::project_repo(&workspace);
-    // 恢复失败的任务禁止再次合入：上一次操作可能已部分推进引用，重试会覆盖现场。
-    let unresolved: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT error FROM task_merge_operations WHERE task_id = ? AND phase = 'recovery_required' \
-         ORDER BY started_at DESC LIMIT 1",
-    )
-    .bind(&task.id)
-    .fetch_optional(&state.db)
-    .await?;
-    if let Some(error) = unresolved {
-        return Err(git::GitError::MergeRecoveryRequired {
-            task: task.key.clone(),
-            detail: error.unwrap_or_else(|| "操作记录与仓库现状不符".into()),
-        }
-        .into());
-    }
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    reject_unresolved(state, &task.id).await?;
     let target_before = git::commit_of(&repo, &target.branch).await?;
-    let reviewed = git::commit_of(&repo, task_branch).await?;
-
+    let reviewed = git::commit_of(&repo, task.branch.as_deref().unwrap_or_default()).await?;
     let operation_id = new_operation_id();
-    let replay = paths::merge_worktree(&workspace, task.seq);
     let record = OperationRecord {
         id: &operation_id,
         task,
         target_branch: &target.branch,
         target_before: &target_before,
         reviewed: &reviewed,
-        replay_worktree: &replay,
+        worktree: task.worktree.as_deref(),
     };
 
     if git::is_ancestor(&repo, &reviewed, &target_before).await? {
         record.start(state, PHASE_COMPLETED, None).await?;
         return Ok(TaskMergeOutcome::UpToDate);
     }
+    if let Err(error) = verify_candidate(&repo, &target_before, candidate).await {
+        record
+            .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
+            .await?;
+        return Err(error);
+    }
+    if candidate == target_before {
+        let error = git::GitError::MergeFailed {
+            detail: "候选提交与目标分支相同，任务交付未进入候选提交".into(),
+        };
+        record
+            .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
+            .await?;
+        return Err(error.into());
+    }
+    record
+        .prepare(state, candidate, PHASE_FAST_FORWARDING)
+        .await?;
+    finish_to(state, project, task, target, &record, candidate, message).await?;
+    Ok(TaskMergeOutcome::Merged {
+        commit: candidate.to_string(),
+    })
+}
+
+/// 里程碑任务的人工验收发生在合入之后：候选提交先登记，人工通过再快进。
+pub(crate) async fn prepare_candidate(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+    target: &TaskMergeTarget,
+    candidate: &str,
+) -> Result<TaskMergeOutcome> {
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    reject_unresolved(state, &task.id).await?;
+    let target_before = git::commit_of(&repo, &target.branch).await?;
+    let reviewed = git::commit_of(&repo, task.branch.as_deref().unwrap_or_default()).await?;
+    let operation_id = new_operation_id();
+    let record = OperationRecord {
+        id: &operation_id,
+        task,
+        target_branch: &target.branch,
+        target_before: &target_before,
+        reviewed: &reviewed,
+        worktree: task.worktree.as_deref(),
+    };
+    if git::is_ancestor(&repo, &reviewed, &target_before).await? {
+        record.start(state, PHASE_COMPLETED, None).await?;
+        return Ok(TaskMergeOutcome::UpToDate);
+    }
+    verify_candidate(&repo, &target_before, candidate).await?;
+    record.start(state, PHASE_PREPARED, None).await?;
+    record.prepare(state, candidate, PHASE_PREPARED).await?;
+    Ok(TaskMergeOutcome::Prepared {
+        commit: candidate.to_string(),
+    })
+}
+
+/// 人工通过里程碑：把登记的候选提交快进到目标分支。
+pub(crate) async fn finish_prepared(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+    target: &TaskMergeTarget,
+) -> Result<TaskMergeOutcome> {
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    let prepared: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT id, target_branch, target_before, reviewed_commit, merged_commit \
+         FROM task_merge_operations WHERE task_id = ? AND phase = ? \
+         ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(&task.id)
+    .bind(PHASE_PREPARED)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((id, target_branch, target_before, reviewed, candidate)) = prepared else {
+        return Err(anyhow::anyhow!(
+            "任务 {} 没有待合入的候选提交，需要重新验收",
+            task.key
+        ));
+    };
+    let record = OperationRecord {
+        id: &id,
+        task,
+        target_branch: &target_branch,
+        target_before: &target_before,
+        reviewed: &reviewed,
+        worktree: task.worktree.as_deref(),
+    };
+    let tip = git::commit_of(&repo, &target_branch).await?;
+    if tip != target_before {
+        // 人工验收期间目标分支前进了：候选提交的基线过期，不能覆盖。
+        let error = git::GitError::MergeFailed {
+            detail: format!(
+                "目标分支 {target_branch} 已从 {} 前进到 {}，候选提交需要重新生成",
+                short(&target_before),
+                short(&tip)
+            ),
+        };
+        record
+            .finish(state, PHASE_ROLLED_BACK, None, &format!("{error:#}"))
+            .await?;
+        return Err(error.into());
+    }
+    if let Err(error) = verify_candidate(&repo, &target_before, &candidate).await {
+        record
+            .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
+            .await?;
+        return Err(error);
+    }
+    record
+        .prepare(state, &candidate, PHASE_FAST_FORWARDING)
+        .await?;
+    let message = format!("domo(task-{}): {}", task.key, task.title);
+    finish_to(state, project, task, target, &record, &candidate, &message).await?;
+    Ok(TaskMergeOutcome::Merged { commit: candidate })
+}
+
+/// 人工拒绝里程碑：候选提交作废，目标分支不动。
+pub(crate) async fn discard_prepared(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE task_merge_operations SET phase = ?, finished_at = ?, error = ? \
+         WHERE task_id = ? AND phase = ?",
+    )
+    .bind(PHASE_ROLLED_BACK)
+    .bind(now())
+    .bind("人工验收拒绝，候选提交作废")
+    .bind(&task.id)
+    .bind(PHASE_PREPARED)
+    .execute(&state.db)
+    .await?;
+    drop_candidate_branch(state, project, task).await;
+    Ok(())
+}
+
+async fn reject_unresolved(state: &AppState, task_id: &str) -> Result<()> {
+    let unresolved: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT error FROM task_merge_operations WHERE task_id = ? AND phase = 'recovery_required' \
+         ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(error) = unresolved {
+        return Err(git::GitError::MergeRecoveryRequired {
+            task: task_id.to_string(),
+            detail: error.unwrap_or_else(|| "操作记录与仓库现状不符".into()),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// 快进目标分支并收口操作记录；失败时尽量恢复操作前引用。
+async fn finish_to(
+    state: &AppState,
+    project: &ProjectRow,
+    task: &TaskRow,
+    target: &TaskMergeTarget,
+    record: &OperationRecord<'_>,
+    candidate: &str,
+    message: &str,
+) -> Result<()> {
+    let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+    let repo = paths::project_repo(&checkouts);
+    let target_before = record.target_before;
     // 目标分支已检出时要求干净：快进不覆盖未提交改动。
     if git::current_branch(&target.worktree).await.ok().as_deref() == Some(target.branch.as_str())
         && !git::status_porcelain(&target.worktree)
@@ -80,73 +287,14 @@ pub(crate) async fn merge_task_branch(
             .trim()
             .is_empty()
     {
-        return Err(git::GitError::DirtyMergeTarget {
+        let error = git::GitError::DirtyMergeTarget {
             path: target.worktree.display().to_string(),
-        }
-        .into());
-    }
-
-    record.start(state, PHASE_REPLAYING, None).await?;
-    if replay.exists() {
-        let _ = git::remove_worktree(&repo, &replay).await;
-    }
-    if let Err(error) = git::create_verify_worktree(&repo, &target_before, &replay).await {
-        record
-            .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
-            .await?;
-        return Err(error.into());
-    }
-    if let Err(error) = git::squash_replay(&replay, task_branch).await {
-        let conflicts = git::run_git(&replay, &["diff", "--name-only", "--diff-filter=U"])
-            .await
-            .unwrap_or_default();
-        let phase = match error {
-            git::GitError::SquashFailed { .. } => PHASE_CONFLICT,
-            _ => PHASE_FAILED,
         };
         record
-            .finish(state, phase, Some(conflicts.trim()), &format!("{error:#}"))
+            .finish(state, PHASE_ROLLED_BACK, None, &format!("{error:#}"))
             .await?;
-        if phase == PHASE_FAILED {
-            let _ = git::remove_worktree(&repo, &replay).await;
-        }
         return Err(error.into());
     }
-
-    let candidate = match git::commit_all(&replay, message).await {
-        Ok(true) => git::head_of(&replay).await?,
-        Ok(false) => {
-            // 内容一致：目标分支已等价包含交付，不产生空提交。
-            let _ = git::remove_worktree(&repo, &replay).await;
-            record
-                .finish(state, PHASE_COMPLETED, None, "内容一致，未产生提交")
-                .await?;
-            return Ok(TaskMergeOutcome::UpToDate);
-        }
-        Err(error) => {
-            record
-                .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
-                .await?;
-            let _ = git::remove_worktree(&repo, &replay).await;
-            return Err(error.into());
-        }
-    };
-    if !git::is_ancestor(&repo, &target_before, &candidate).await?
-        || git::count_merge_commits(&repo, &target_before, &candidate).await? != 0
-    {
-        let error = git::GitError::SquashFailed {
-            detail: "重放结果不是目标分支之上的线性提交".into(),
-        };
-        record
-            .finish(state, PHASE_FAILED, None, &format!("{error:#}"))
-            .await?;
-        let _ = git::remove_worktree(&repo, &replay).await;
-        return Err(error.into());
-    }
-    record
-        .prepare(state, &candidate, PHASE_FAST_FORWARDING)
-        .await?;
-
     let fast_forward = match git::worktree_for_branch(&repo, &target.branch).await? {
         Some(path) => {
             if !git::status_porcelain(&path).await?.trim().is_empty() {
@@ -154,19 +302,19 @@ pub(crate) async fn merge_task_branch(
                     path: path.display().to_string(),
                 })
             } else {
-                git::merge_ff_only(&path, &candidate).await
+                git::merge_ff_only(&path, candidate).await
             }
         }
-        None => git::update_branch_ref(&repo, &target.branch, &candidate, &target_before).await,
+        None => git::update_branch_ref(&repo, &target.branch, candidate, target_before).await,
     };
     let tip = git::commit_of(&repo, &target.branch).await?;
     if let Err(error) = fast_forward {
         let restored = tip == target_before;
         if !restored {
             if let Some(path) = git::worktree_for_branch(&repo, &target.branch).await? {
-                let _ = git::reset_hard_to(&path, &target_before).await;
+                let _ = git::reset_hard_to(&path, target_before).await;
             }
-            let _ = git::update_branch_ref(&repo, &target.branch, &target_before, &tip).await;
+            let _ = git::update_branch_ref(&repo, &target.branch, target_before, &tip).await;
         }
         record
             .finish(
@@ -183,11 +331,11 @@ pub(crate) async fn merge_task_branch(
         return Err(error.into());
     }
     if tip != candidate {
-        let error = git::GitError::SquashFailed {
+        let error = git::GitError::MergeFailed {
             detail: format!(
                 "目标分支 {} 未快进到候选提交 {}",
                 target.branch,
-                short(&candidate)
+                short(candidate)
             ),
         };
         record
@@ -195,8 +343,8 @@ pub(crate) async fn merge_task_branch(
             .await?;
         return Err(error.into());
     }
-    let _ = git::remove_worktree(&repo, &replay).await;
     record.finish(state, PHASE_COMPLETED, None, "").await?;
+    drop_candidate_branch(state, project, task).await;
     emit(
         &state.db,
         &state.bus,
@@ -204,15 +352,16 @@ pub(crate) async fn merge_task_branch(
         Some(&task.id),
         "task_delivery_merged",
         format!(
-            "任务 {} 交付合入{}，被验收版本 {}，合入版本 {}",
+            "任务 {} 交付合入{}，被验收版本 {}，合入版本 {}（{}）",
             task.key,
             target.label,
-            short(&reviewed),
-            short(&candidate)
+            short(record.reviewed),
+            short(candidate),
+            message
         ),
     )
     .await;
-    Ok(TaskMergeOutcome::Merged { commit: candidate })
+    Ok(())
 }
 
 type PendingMerge = (
@@ -231,14 +380,14 @@ struct OperationRecord<'a> {
     target_branch: &'a str,
     target_before: &'a str,
     reviewed: &'a str,
-    replay_worktree: &'a Path,
+    worktree: Option<&'a str>,
 }
 
 impl OperationRecord<'_> {
     async fn start(&self, state: &AppState, phase: &str, error: Option<&str>) -> Result<()> {
         sqlx::query(
             "INSERT INTO task_merge_operations(id, project_id, task_id, operation, target_branch, \
-             target_before, reviewed_commit, replay_worktree, phase, error, started_at) \
+             target_before, reviewed_commit, worktree, phase, error, started_at) \
              VALUES(?, ?, ?, 'task', ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(self.id)
@@ -247,7 +396,7 @@ impl OperationRecord<'_> {
         .bind(self.target_branch)
         .bind(self.target_before)
         .bind(self.reviewed)
-        .bind(self.replay_worktree.to_string_lossy().to_string())
+        .bind(self.worktree)
         .bind(phase)
         .bind(error)
         .bind(now())
@@ -292,17 +441,17 @@ impl OperationRecord<'_> {
     }
 }
 
-/// 重启时核对未完成的任务合入：目标分支已包含候选提交则补记成功；能证明未推进
-/// 且重放工作区干净则记录回滚；引用意外变化要求人工检查。
+/// 重启时核对未完成的任务合入：目标分支已包含候选提交则补记成功；目标分支未动
+/// 则可判定为回滚；其余情况要求人工检查。
 pub(crate) async fn reconcile_task_merges(state: &AppState) -> Result<()> {
     let operations: Vec<PendingMerge> = sqlx::query_as(
         "SELECT id, project_id, target_branch, target_before, reviewed_commit, merged_commit, \
-             replay_worktree FROM task_merge_operations \
-             WHERE phase NOT IN ('completed', 'rolled_back', 'failed', 'conflict')",
+             worktree FROM task_merge_operations \
+             WHERE phase NOT IN ('completed', 'rolled_back', 'failed')",
     )
     .fetch_all(&state.db)
     .await?;
-    for (id, project_id, target_branch, target_before, reviewed, merged, replay) in operations {
+    for (id, project_id, target_branch, target_before, reviewed, merged, _) in operations {
         let project = sqlx::query_as::<_, ProjectRow>("SELECT * FROM projects WHERE id = ?")
             .bind(&project_id)
             .fetch_optional(&state.db)
@@ -310,8 +459,8 @@ pub(crate) async fn reconcile_task_merges(state: &AppState) -> Result<()> {
         let Some(project) = project else {
             continue;
         };
-        let workspace = std::path::PathBuf::from(&project.workspace);
-        let repo = paths::project_repo(&workspace);
+        let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
+        let repo = paths::project_repo(&checkouts);
         let Ok(tip) = git::commit_of(&repo, &target_branch).await else {
             continue;
         };
@@ -322,26 +471,12 @@ pub(crate) async fn reconcile_task_merges(state: &AppState) -> Result<()> {
         let phase = if reached {
             PHASE_COMPLETED
         } else if tip == target_before {
-            let clean = match replay.as_deref() {
-                Some(path) => git::status_porcelain(Path::new(path))
-                    .await
-                    .map(|status| status.trim().is_empty())
-                    .unwrap_or(true),
-                None => true,
-            };
-            if clean {
-                if let Some(path) = replay.as_deref() {
-                    let _ = git::remove_worktree(&repo, Path::new(path)).await;
-                }
-                PHASE_ROLLED_BACK
-            } else {
-                PHASE_RECOVERY_REQUIRED
-            }
+            PHASE_ROLLED_BACK
         } else {
             PHASE_RECOVERY_REQUIRED
         };
         let error = if phase == PHASE_RECOVERY_REQUIRED {
-            Some("引用或重放工作区与操作记录不符，需人工检查".to_string())
+            Some("引用与操作记录不符，需人工检查".to_string())
         } else {
             None
         };
