@@ -55,6 +55,32 @@ pub(super) async fn load_detail(state: &AppState, id: &str) -> Result<ProjectDet
     .bind(id)
     .fetch_all(&state.db)
     .await?;
+    // 轮次由作业记录投影，项目详情按任务一次算好；前端直接按下发轮号分组，不自行编号。
+    let round_of: HashMap<String, i64> = {
+        let mut by_task: HashMap<&str, Vec<crate::rounds::RoundJob<'_>>> = HashMap::new();
+        for job in &job_rows {
+            if let Some(task_id) = job.task_id.as_deref() {
+                by_task
+                    .entry(task_id)
+                    .or_default()
+                    .push(crate::rounds::RoundJob {
+                        id: &job.id,
+                        role: &job.role,
+                        status: &job.status,
+                        execution_job_id: job.execution_job_id.as_deref(),
+                        result: job.result.as_deref(),
+                        created_at: &job.created_at,
+                    });
+            }
+        }
+        let mut rounds: HashMap<String, i64> = HashMap::new();
+        for (_, jobs) in by_task {
+            for (job_id, position) in crate::rounds::project(&jobs) {
+                rounds.insert(job_id, position.round);
+            }
+        }
+        rounds
+    };
     let mut jobs = Vec::with_capacity(job_rows.len());
     for job in job_rows {
         let can_continue = crate::continuation::can_continue(state, &job).await;
@@ -64,7 +90,7 @@ pub(super) async fn load_detail(state: &AppState, id: &str) -> Result<ProjectDet
             diagnostic,
             execution_job_id: job.execution_job_id,
             contract_id: job.contract_id,
-            id: job.id,
+            id: job.id.clone(),
             project_id: job.project_id,
             task_id: job.task_id,
             role: job.role,
@@ -75,6 +101,7 @@ pub(super) async fn load_detail(state: &AppState, id: &str) -> Result<ProjectDet
                 .and_then(|agent_id| agent_names.get(agent_id).cloned()),
             status: job.status,
             attempt: job.attempt,
+            round: round_of.get(&job.id).copied().unwrap_or(0),
             failure_summary: crate::failure::summarize_classified(
                 job.error.as_deref(),
                 job.failure_kind.as_deref(),

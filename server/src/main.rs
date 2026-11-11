@@ -21,6 +21,7 @@ mod queue;
 mod replan;
 mod replan_review;
 mod resources;
+mod rounds;
 mod runner;
 mod scheduler;
 mod state;

@@ -2,6 +2,7 @@
 ///
 /// 人工核对清单：
 /// - 用“一次执行多次验收异常”的任务记录打开任务抽屉：只有一个轮次，轮内列出全部验收尝试。
+/// - 执行作业失败后再派发仍属同一轮：轮次标题显示“未闭合”，不出现“第 2 轮”。
 /// - 轮次标题行显示“第 N 轮”、执行结论徽标与“验收 X 次 · 失败 Y 次 · 最近…”汇总。
 /// - 轮次与验收尝试只显示轮次、角色、状态、Agent 等元信息，不显示结果或原因长文本。
 /// - 存在未关联执行轮的验收作业时，轮次列表上方出现数量与最近一次状态的提示，点击可跳转。
@@ -16,6 +17,8 @@ import {
   TASK_HISTORY_FILTER_LABEL,
   TASK_HISTORY_JUMP_LABEL,
   TASK_HISTORY_NO_AGENT,
+  TASK_HISTORY_ROUND_OPEN,
+  TASK_HISTORY_ROUND_OPEN_TITLE,
   TASK_HISTORY_TITLE,
   filterFailedRounds,
   roundAnchorId,
@@ -163,6 +166,11 @@ function RoundItem({
             <Badge tone={round.executor.tone}>{round.executor.statusLabel}</Badge>
           ) : (
             <Badge tone="muted">没有执行作业</Badge>
+          )}
+          {round.closed ? null : (
+            <Badge tone="warn" title={TASK_HISTORY_ROUND_OPEN_TITLE}>
+              {TASK_HISTORY_ROUND_OPEN}
+            </Badge>
           )}
           {round.running ? <Badge tone="info">进行中</Badge> : null}
           <span className="task-history-round-summary">{verifierSummary(round)}</span>

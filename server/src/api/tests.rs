@@ -954,6 +954,86 @@ async fn verification_history_parses_orders_and_reports_unknown_results() {
 }
 
 #[tokio::test]
+async fn verification_rounds_advance_only_on_a_rejection() {
+    let (state, root) = verification_test_state().await;
+    for (id, role, status, at, result) in [
+        (
+            "job_e1",
+            JOB_ROLE_EXECUTOR,
+            JOB_STATUS_FAILED,
+            "2026-01-01T00:00:00Z",
+            None,
+        ),
+        (
+            "job_e2",
+            JOB_ROLE_EXECUTOR,
+            JOB_STATUS_SUCCEEDED,
+            "2026-01-01T00:01:00Z",
+            Some(r#"{"kind":"done","summary":"第一次有效执行"}"#),
+        ),
+        (
+            "job_v1",
+            JOB_ROLE_VERIFIER,
+            JOB_STATUS_SUCCEEDED,
+            "2026-01-01T00:02:00Z",
+            Some(r#"{"result":"execute","issues":[{"title":"缺证据"}]}"#),
+        ),
+        (
+            "job_e3",
+            JOB_ROLE_EXECUTOR,
+            JOB_STATUS_SUCCEEDED,
+            "2026-01-01T00:03:00Z",
+            Some(r#"{"kind":"done","summary":"修复后执行"}"#),
+        ),
+        (
+            "job_v2",
+            JOB_ROLE_VERIFIER,
+            JOB_STATUS_RUNNING,
+            "2026-01-01T00:04:00Z",
+            None,
+        ),
+    ] {
+        insert_verification_job(
+            &state,
+            id,
+            "tsk_a",
+            role,
+            status,
+            1,
+            result,
+            true,
+            at,
+            Some("agt_verifier"),
+        )
+        .await;
+    }
+    for (verifier, executor) in [("job_v1", "job_e2"), ("job_v2", "job_e3")] {
+        sqlx::query("UPDATE jobs SET execution_job_id = ? WHERE id = ?")
+            .bind(executor)
+            .bind(verifier)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let response = task_verifications(
+        State(state.clone()),
+        Path(("prj_test".to_string(), "tsk_a".to_string())),
+    )
+    .await
+    .unwrap()
+    .0;
+    let positions: Vec<(&str, i64)> = response
+        .verifications
+        .iter()
+        .map(|item| (item.id.as_str(), item.round))
+        .collect();
+    // 失败的执行作业留在第 1 轮；退回执行一次，第 2 轮从下一次执行开始。
+    assert_eq!(positions, vec![("job_v1", 1), ("job_v2", 2)]);
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn verification_history_keeps_the_newest_entries_and_marks_truncation() {
     let (state, root) = verification_test_state().await;
     for (index, created_at) in [
@@ -976,6 +1056,12 @@ async fn verification_history_keeps_the_newest_entries_and_marks_truncation() {
         .await;
     }
     for index in 1..=55 {
+        // 第 19、39 次验收退回执行，因此第 20 次起是第 2 轮、第 40 次起是第 3 轮。
+        let result = if index == 19 || index == 39 {
+            r#"{"result":"execute","issues":[{"title":"缺证据"}]}"#
+        } else {
+            r#"{"result":"pass","issues":[]}"#
+        };
         insert_verification_job(
             &state,
             &format!("job_{index:02}"),
@@ -983,8 +1069,8 @@ async fn verification_history_keeps_the_newest_entries_and_marks_truncation() {
             JOB_ROLE_VERIFIER,
             JOB_STATUS_SUCCEEDED,
             index,
-            None,
-            false,
+            Some(result),
+            true,
             &format!("2026-01-01T00:{index:02}:00Z"),
             None,
         )

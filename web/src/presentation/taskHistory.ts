@@ -1,5 +1,7 @@
 /// 执行与验收历史按服务端保存的 execution_job_id 关联，不按时间或列表截断推测。
-/// 每个执行作业一轮，验收重试保留在同一轮；缺少关联时明确提示而不猜测。
+/// 轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次。退回执行一次就进入
+/// 下一轮；执行或验收作业失败（进程失败、结果缺失、人工停止）属于轮内的失败尝试，
+/// 可以任意多次，不推进轮次。当前轮还没有验收结论时标注“未闭合”。
 
 import type { JobSummary, VerificationHistory, VerificationRecord } from "../types";
 import { jobStatusLabel, toneForStatus } from "../ui";
@@ -44,8 +46,10 @@ export interface VerifierAttempts {
 }
 
 export interface HistoryRound {
-  /// 执行轮次序号，从 1 开始，按执行作业创建顺序编号。
+  /// 轮次序号，从 1 开始；与验收退回次数同一个计量，第 N 轮表示已退回 N-1 次。
   round: number;
+  /// 本轮是否已有验收结论；未闭合表示仍在执行、验收中，或退回后等待重新执行。
+  closed: boolean;
   /// 本轮执行作业，最近的排在最后。
   executors: HistoryJob[];
   /// 本轮全部验收尝试，按创建顺序排列。
@@ -95,6 +99,10 @@ export const TASK_HISTORY_TITLE = "执行与验收历史";
 export const TASK_HISTORY_FILTER_LABEL = "只看问题轮";
 export const TASK_HISTORY_EMPTY = "还没有执行或验收作业。";
 export const TASK_HISTORY_FILTER_EMPTY = "没有失败的轮次。";
+/// 未闭合轮次的标记文案与说明：失败作业不占新轮次。
+export const TASK_HISTORY_ROUND_OPEN = "未闭合";
+export const TASK_HISTORY_ROUND_OPEN_TITLE =
+  "本轮还没有验收结论。作业失败不占新轮次，修复后仍在同一轮继续；验收退回执行一次就进入下一轮。";
 export const TASK_HISTORY_ALIGNED_LABEL = "来源：作业与验收记录（按执行作业关联）";
 export const TASK_HISTORY_JOBS_LABEL = "来源：作业记录（验收记录未读出）";
 export const TASK_HISTORY_USAGE_UNKNOWN = "用量未知";
@@ -230,34 +238,54 @@ function roundVerdict(attempts: VerifierAttempt[]): HistoryVerdict {
   return "pending";
 }
 
-/// 每个验收只归入其引用的执行作业，不受接口分页、时间精度或输入顺序影响。
+/// 服务端下发的轮号；缺失（旧接口或非任务作业）时返回 null，由调用方顺延。
+function positiveRound(round: number | undefined): number | null {
+  return typeof round === "number" && Number.isFinite(round) && round > 0 ? round : null;
+}
+
+/// 按服务端下发的轮号把作业归轮，不在前端重新编号。
+///
+/// 轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次；执行或验收作业失败不推进
+/// 轮次，只有验收退回执行才进入下一轮。`round=0` 的验收作业没有可关联的执行作业，
+/// 单独提示，不并入相邻轮。
 export function groupExecutionRounds(
   executors: JobSummary[],
   verifiers: JobSummary[],
 ): RoundGrouping {
-  const orderedExecutors = [...executors].sort(compareJobs);
-  const orderedVerifiers = [...verifiers].sort(compareJobs);
-  const rounds: ExecutionRoundGroup[] = orderedExecutors.map((job, index) => ({
-    round: index + 1,
-    executors: [job],
-    verifiers: [],
-  }));
+  const groups = new Map<number, ExecutionRoundGroup>();
   const unlinked: JobSummary[] = [];
-  const byId = new Map(orderedExecutors.map((job, index) => [job.id, rounds[index]]));
-  for (const verifier of orderedVerifiers) {
-    const target = verifier.execution_job_id ? byId.get(verifier.execution_job_id) : undefined;
-    if (target) {
-      target.verifiers.push(verifier);
-    } else {
-      unlinked.push(verifier);
-    }
+  let last = 1;
+  const group = (round: number): ExecutionRoundGroup => {
+    const existing = groups.get(round);
+    if (existing) return existing;
+    const created: ExecutionRoundGroup = { round, executors: [], verifiers: [] };
+    groups.set(round, created);
+    return created;
+  };
+  for (const job of [...executors].sort(compareJobs)) {
+    // 执行作业必有轮号；旧接口未下发时沿用上一轮，避免把作业丢进未关联。
+    const round = positiveRound(job.round) ?? last;
+    last = round;
+    group(round).executors.push(job);
   }
+  for (const job of [...verifiers].sort(compareJobs)) {
+    if (job.round === 0) {
+      unlinked.push(job);
+      continue;
+    }
+    const round = positiveRound(job.round) ?? last;
+    last = round;
+    group(round).verifiers.push(job);
+  }
+  const rounds = [...groups.values()].sort((left, right) => left.round - right.round);
+  unlinked.sort(compareJobs);
   return { rounds, unlinked };
 }
 
 function buildRound(
   entry: ExecutionRoundGroup,
   records: Map<string, VerificationRecord>,
+  verdictsKnown: boolean,
 ): HistoryRound {
   const executorJob = entry.executors[entry.executors.length - 1] ?? null;
   const attempts = entry.verifiers.map((job) =>
@@ -266,13 +294,19 @@ function buildRound(
   const attemptsById = new Map(attempts.map((attempt) => [attempt.job.id, attempt]));
   const latestAttempt = attempts[attempts.length - 1] ?? null;
   const verdict = roundVerdict(attempts);
-  const executorFailed =
-    executorJob !== null && FAILED_STATUSES.has(executorJob.status);
   const latestVerifier = latestAttempt
     ? toHistoryJob(latestAttempt.job, attemptVerdict(latestAttempt))
     : null;
+  // 本轮已有验收结论即视为闭合；结论未读出时按验收作业成功近似判断。
+  const closed = verdictsKnown
+    ? attempts.some((attempt) => attempt.verdict !== null)
+    : entry.verifiers.some((job) => job.status === "succeeded");
+  const executorFailed = entry.executors.some((job) =>
+    FAILED_STATUSES.has(job.status),
+  );
   return {
     round: entry.round,
+    closed,
     executors: entry.executors.map((job) => toHistoryJob(job)),
     verifiers: entry.verifiers.map((job) => {
       const attempt = attemptsById.get(job.id);
@@ -281,7 +315,12 @@ function buildRound(
     executor: executorJob ? toHistoryJob(executorJob) : null,
     verifier: latestVerifier,
     verdict,
-    failed: executorFailed || attempts.some((attempt) => attempt.failed),
+    // 已闭合且结论已知的轮次只在退回时算问题轮；未闭合或结论文本未读出时，
+    // 只要有失败的执行或验收作业就算问题轮。
+    failed:
+      closed && verdict !== "pending"
+        ? verdict === "rejected"
+        : executorFailed || attempts.some((attempt) => attempt.failed),
     running:
       entry.executors.some((job) => RUNNING_STATUSES.has(job.status)) ||
       entry.verifiers.some((job) => RUNNING_STATUSES.has(job.status)),
@@ -300,9 +339,13 @@ interface AlignedHistory {
 }
 
 /// 对齐全部轮次，只保留轮次与作业元信息。
+///
+/// `currentRound` 是任务当前的轮次（验收退回次数加一）。退回后尚未重新派发时，轮次表里
+/// 还没有这一轮的作业，此时补一个空的当前轮，避免轮号与任务上的退回次数对不上。
 function alignHistoryDetail(
   jobs: JobSummary[],
   history: VerificationHistory | null = null,
+  currentRound: number | null = null,
 ): AlignedHistory {
   const taskJobs = jobs.filter((job) => isTaskRole(job.role)).sort(compareJobs);
   const executors = taskJobs.filter((job) => job.role === "executor");
@@ -310,8 +353,25 @@ function alignHistoryDetail(
   const records = new Map<string, VerificationRecord>();
   for (const record of history?.verifications ?? []) records.set(record.id, record);
   const grouping = groupExecutionRounds(executors, verifiers);
+  const rounds = grouping.rounds.map((entry) =>
+    buildRound(entry, records, history !== null),
+  );
+  const latest = rounds[rounds.length - 1];
+  if (
+    latest !== undefined &&
+    currentRound !== null &&
+    currentRound > latest.round
+  ) {
+    rounds.push(
+      buildRound(
+        { round: currentRound, executors: [], verifiers: [] },
+        records,
+        history !== null,
+      ),
+    );
+  }
   return {
-    rounds: grouping.rounds.map((entry) => buildRound(entry, records)),
+    rounds,
     unlinkedVerifiers: grouping.unlinked.length,
     unlinkedJobs: grouping.unlinked.map((job) => {
       const record = records.get(job.id);
@@ -331,16 +391,19 @@ export function alignHistory(
 
 /// 执行与验收历史：把该任务全部执行者与验收者作业按执行轮对齐。
 ///
-/// - state 为 ready 时用接口轮次校正；加载中或读取失败时只按作业时间对齐。
-/// - jobs 只应包含该任务的作业，输入顺序不影响结果。
+/// - state 为 ready 时用接口的验收结论判定轮次是否已有结论；加载中或读取失败时按作业状态近似。
+/// - jobs 只应包含该任务的作业，输入顺序不影响结果；轮号来自服务端，不在前端重排。
+/// - currentRound 为任务当前轮次（验收退回次数加一），退回后尚未重新派发时补一个空的当前轮。
 export function taskHistory(
   jobs: JobSummary[],
   history: VerificationHistory | null,
   state: "loading" | "ready" | "error",
+  currentRound: number | null = null,
 ): TaskHistory {
   const aligned = alignHistoryDetail(
     jobs,
     state === "ready" ? history : null,
+    currentRound,
   );
   const rounds = aligned.rounds;
   const source: TaskHistorySource =

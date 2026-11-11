@@ -79,7 +79,7 @@ export function DeliveryPanel({ detail, onSaved }: { detail: ProjectDetail; onSa
     {!readOnly && !editing ? <button className="secondary" onClick={edit}>设置限制 / 授权继续</button> : null}
     {editing ? <form className="form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <label>费用预算（留空不限）<input type="number" min="0" step="any" value={budget} onChange={e => setBudget(e.target.value)} /></label>
-      <label>每任务验收退回上限（首轮执行不计）<input type="number" min="1" step="1" value={attempts} onChange={e => setAttempts(e.target.value)} /></label>
+      <label>每任务验收退回上限（退回一次进入下一轮，第 1 轮不计）<input type="number" min="1" step="1" value={attempts} onChange={e => setAttempts(e.target.value)} /></label>
       <label>项目累计重规划次数上限<input type="number" min="0" step="1" value={replans} onChange={e => setReplans(e.target.value)} /></label>
       <div className="button-row"><button className="primary" disabled={busy}>保存限制</button><button className="secondary" type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button></div>
     </form> : null}

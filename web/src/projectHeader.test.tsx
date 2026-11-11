@@ -65,6 +65,7 @@ function runningJob(): JobSummary {
     agent_id: null,
     agent_name: "Agent",
     attempt: 1,
+    round: 0,
     status: "running",
     exit_code: null,
     error: null,

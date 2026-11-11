@@ -84,7 +84,11 @@ pub struct PromptData {
     pub project_resources_dir: String,
     pub task_resources_dir: Option<String>,
     pub result_path: String,
-    pub attempt: i64,
+    /// 任务轮次：与验收退回次数同一个计量，第 N 轮表示已退回 N-1 次；作业失败
+    /// 不推进轮次，见 `crate::rounds`。
+    pub round: i64,
+    /// 本轮第几次执行派发，从 1 开始；非执行角色为 0。
+    pub round_dispatch: i64,
     pub report_feedback: Option<String>,
     pub previous_report: Option<String>,
     pub replan_reason: Option<String>,
@@ -1032,7 +1036,7 @@ fn executor_prompt(data: &PromptData) -> String {
         "- 合入由验收者执行，你只调整自己的任务分支。合入冲突未解决时任务退回你：把目标分支合入当前任务分支（`git merge <目标分支>`）并解决冲突后提交，或调整交付使其可与目标分支合入；不要 rebase、不要改写已有提交，也不要在工作树里留下未完成的合并。\n"
     };
     format!(
-        "## 执行轮次\n第 {} 次执行。\n\
+        "## 执行轮次\n第 {} 轮，本轮第 {} 次执行。\n\
          {}\
          \n## 任务\n{} - {}\n\n{}{}\n\
          \n## 当前执行指导\n{}\n\
@@ -1049,7 +1053,8 @@ fn executor_prompt(data: &PromptData) -> String {
          {merge_rules}\
          - 本作业只判断当前任务的完成情况，不承担其他任务或整个项目的进度判断。\n\
          - {}\n",
-        data.attempt + 1,
+        data.round,
+        data.round_dispatch,
         derivation,
         task.key,
         task.title,
@@ -1522,7 +1527,8 @@ mod tests {
             project_resources_dir: "/workspace/resources/project".into(),
             task_resources_dir: Some("/workspace/resources/tasks/1".into()),
             result_path: RESULT_PATH.into(),
-            attempt: 0,
+            round: 1,
+            round_dispatch: 1,
             report_feedback: None,
             previous_report: None,
             replan_reason: None,
@@ -2676,6 +2682,15 @@ mod tests {
             let prompt = render_role(role);
             assert!(prompt.contains(heading), "{role} 缺少 {heading}");
         }
+    }
+
+    #[test]
+    fn executor_prompt_states_round_and_dispatch() {
+        let mut data = sample_data(JOB_ROLE_EXECUTOR);
+        data.round = 2;
+        data.round_dispatch = 3;
+        let prompt = render(&data);
+        assert!(prompt.contains("第 2 轮，本轮第 3 次执行"));
     }
 
     #[test]

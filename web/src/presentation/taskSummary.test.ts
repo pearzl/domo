@@ -55,6 +55,7 @@ function job(overrides: Partial<JobSummary> = {}): JobSummary {
     agent_name: null,
     status: "succeeded",
     attempt: 1,
+    round: 1,
     error: null,
     exit_code: 0,
     failure_kind: null,
@@ -283,7 +284,7 @@ describe("verificationSignature 刷新触发", () => {
     },
   ];
   const jobs = [
-    { id: "v1", task_id: "t1", role: "verifier", status: "running", attempt: 1, finished_at: null },
+    { id: "v1", task_id: "t1", role: "verifier", status: "running", attempt: 1, round: 1, finished_at: null },
   ];
 
   it("同一快照签名稳定，验收相关数据变化时签名改变", () => {

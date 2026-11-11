@@ -239,7 +239,7 @@ export function TaskList({
           taskJobs.length
             ? `执行作业 ${taskJobs.filter(job => job.role === "executor").length} · 验收作业 ${taskJobs.filter(job => job.role === "verifier").length}`
             : "",
-          task.rejections > 0 ? `验收退回 ${task.rejections} 次` : "",
+          task.rejections > 0 ? `第 ${task.rejections + 1} 轮 · 已退回 ${task.rejections} 次` : "",
         ]
           .filter(Boolean)
           .join(" · ");
@@ -261,7 +261,7 @@ export function TaskList({
             agent={agentName(task.agent_id)}
             counts={counts}
             deps={deps}
-            summary={`${counts || "无作业记录"}；作业数来自当前项目记录；验收退回次数按验收结论累计，不等于历史执行轮次。`}
+            summary={`${counts || "无作业记录"}；作业数来自当前项目记录；轮次与验收退回次数是同一个计量，第 N 轮表示已退回 N-1 次。`}
             onSelect={() => onSelect(task.id)}
           >
             {isReordableQueueTask(task, archived) ? (

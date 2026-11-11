@@ -9,6 +9,7 @@ import {
   TASK_HISTORY_EMPTY,
   TASK_HISTORY_FILTER_LABEL,
   TASK_HISTORY_FILTER_EMPTY,
+  TASK_HISTORY_ROUND_OPEN,
   TASK_HISTORY_TITLE,
   taskHistory,
   unlinkedVerifiersLabel,
@@ -39,6 +40,7 @@ function job(
     agent_name: role === "executor" ? `执行者${minute}` : `验收者${minute}`,
     status: "succeeded",
     attempt: 1,
+    round: 1,
     error: null,
     exit_code: 0,
     failure_kind: null,
@@ -186,7 +188,18 @@ function renderHistory(value = oneRoundHistory()) {
 
 describe("TaskHistoryBlock 按执行轮渲染", () => {
   it("长历史默认展示最近三轮，最新在前，保留全部轮次入口", () => {
-    const value = taskHistory(Array.from({ length: 20 }, (_, index) => job(`e${index}`, "executor", index)), history([]), "ready");
+    const jobs = Array.from({ length: 20 }, (_, index) => [
+      job(`e${index}`, "executor", index * 2, { round: index + 1 }),
+      job(`v${index}`, "verifier", index * 2 + 1, {
+        execution_job_id: `e${index}`,
+        round: index + 1,
+      }),
+    ]).flat();
+    const value = taskHistory(
+      jobs,
+      history(Array.from({ length: 20 }, (_, index) => record({ id: `v${index}`, round: index + 1 }))),
+      "ready",
+    );
     const markup = renderHistory(value);
     expect(markup.match(/id="task-round-\d+"/g)).toHaveLength(3);
     expect(markup).toContain("第 20 轮");
@@ -203,11 +216,29 @@ describe("TaskHistoryBlock 按执行轮渲染", () => {
     expect((markup.match(/class="task-history-round[ "]/g) ?? [])).toHaveLength(1);
     expect(markup).not.toContain("第 2 轮");
     expect(markup).not.toContain("尚未产出结果");
-    expect(markup).toContain("1 个执行轮次 · 失败 1 轮");
+    expect(markup).toContain("1 个执行轮次 · 失败 0 轮");
     expect(markup).toContain("验收 3 次");
     expect(markup).toContain("失败 2 次");
     expect(markup).toContain("最近通过");
     expect(markup).toContain(TASK_HISTORY_FILTER_LABEL);
+  });
+
+  it("执行作业失败后重跑仍为第 1 轮并标注未闭合", () => {
+    const markup = renderHistory(
+      taskHistory(
+        [
+          job("e1", "executor", 0, { status: "failed", error: "进程异常退出" }),
+          job("e2", "executor", 1),
+          job("v1", "verifier", 2, { execution_job_id: "e2", status: "running" }),
+        ],
+        history([]),
+        "ready",
+      ),
+    );
+    expect(markup).toContain("第 1 轮");
+    expect(markup).not.toContain("第 2 轮");
+    expect(markup).toContain(TASK_HISTORY_ROUND_OPEN);
+    expect(markup).toContain("1 个执行轮次 · 失败 1 轮");
   });
 
   it("轮内展开“本轮验收”，逐条展示验收者、尝试序号与状态，不渲染原因长文本", () => {
@@ -265,8 +296,8 @@ describe("TaskHistoryBlock 按执行轮渲染", () => {
         [
           job("e1", "executor", 0),
           job("v1", "verifier", 2),
-          job("e2", "executor", 5),
-          job("v2", "verifier", 7, { execution_job_id: "e2" }),
+          job("e2", "executor", 5, { round: 2 }),
+          job("v2", "verifier", 7, { execution_job_id: "e2", round: 2 }),
         ],
         history([
           record({ id: "v1", round: 1 }),
@@ -290,9 +321,14 @@ describe("TaskHistoryBlock 按执行轮渲染", () => {
   });
 
   it("未关联执行轮的验收作业在轮次列表上方给出数量与最近状态提示", () => {
-    const early = job("v0", "verifier", 0, { execution_job_id: null, created_at: beforeFirst(59) });
+    const early = job("v0", "verifier", 0, {
+      execution_job_id: null,
+      round: 0,
+      created_at: beforeFirst(59),
+    });
     const unanchored = job("v1", "verifier", 6, {
       execution_job_id: null,
+      round: 0,
       status: "failed",
       error: "验收进程异常退出",
     });
@@ -323,10 +359,17 @@ describe("TaskHistoryBlock 按执行轮渲染", () => {
   });
 
   it("问题轮筛选按钮沿用“只看问题轮”并在没有问题时不可用", () => {
-    const failed = renderHistory();
-    expect(failed).toContain(TASK_HISTORY_FILTER_LABEL);
-    expect(failed).toContain('aria-pressed="false"');
-    expect(failed).not.toContain('disabled=""');
+    const rejected = renderHistory(
+      taskHistory(
+        [job("e1", "executor", 0), job("v1", "verifier", 2)],
+        history([record({ id: "v1", round: 1, passed: false, reason: "缺少测试" })]),
+        "ready",
+      ),
+    );
+    expect(rejected).toContain(TASK_HISTORY_FILTER_LABEL);
+    expect(rejected).toContain('aria-pressed="false"');
+    expect(rejected).not.toContain('disabled=""');
+    expect(rejected).toContain("失败 1 轮");
 
     const passed = renderHistory(
       taskHistory(
@@ -343,7 +386,7 @@ describe("TaskHistoryBlock 按执行轮渲染", () => {
 
 describe("TaskDrawer 执行与验收历史", () => {
   it("执行历史位于验收摘要之后，按执行轮渲染", () => {
-    const current = task({ stage: "completed" });
+    const current = task({ stage: "completed", rejections: 0 });
     const markup = renderToStaticMarkup(
       <TaskDrawer
         task={current}

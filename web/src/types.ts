@@ -374,6 +374,8 @@ export interface JobSummary {
   agent_name: string | null;
   status: string;
   attempt: number;
+  /** 任务轮次，由服务端按验收退回次数投影：第 N 轮表示已退回 N-1 次；非任务作业为 0。 */
+  round: number;
   error: string | null;
   exit_code: number | null;
   failure_kind: string | null;

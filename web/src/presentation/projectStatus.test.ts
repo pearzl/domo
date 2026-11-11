@@ -96,6 +96,7 @@ function job(overrides: Partial<JobSummary> = {}): JobSummary {
     agent_name: null,
     status: "succeeded",
     attempt: 1,
+    round: 1,
     error: null,
     exit_code: 0,
     failure_kind: null,

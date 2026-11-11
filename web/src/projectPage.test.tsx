@@ -33,6 +33,7 @@ function job(index: number): JobSummary & { result?: string | null } {
     agent_id: null,
     agent_name: `Agent ${index}`,
     attempt: 1,
+    round: 0,
     status: "finished",
     exit_code: 0,
     error: null,

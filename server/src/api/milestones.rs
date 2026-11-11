@@ -330,8 +330,11 @@ pub(super) async fn reject_milestone(
         .await
         .map_err(ApiError::internal)?;
     let guidance = guidance.unwrap_or_else(|| task.guidance.clone());
+    // 人工拒绝同样是“退回执行”，计入验收退回次数：轮次与退回次数是同一个计量，
+    // 退回后重新执行就是下一轮。
     sqlx::query(
         "UPDATE tasks SET stage = ?, status = ?, human_gate = NULL, agent_id = NULL, \
+         rejections = rejections + 1, \
          last_error = NULL, verifier_issues = ?, guidance = ?, forced_agent_id = NULL, \
          forced_agent_role = NULL, updated_at = ? WHERE id = ?",
     )

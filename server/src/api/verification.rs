@@ -25,7 +25,8 @@ pub(super) struct VerificationSummary {
     pub(super) execution_job_id: Option<String>,
     pub(super) evidence: Option<Value>,
     pub(super) id: String,
-    /// 所属执行轮，从 1 开始，0 表示没有可关联的执行作业。
+    /// 所属轮次，从 1 开始；0 表示没有可关联的执行作业。轮次与验收退回次数
+    /// 是同一个计量：第 N 轮表示已经退回 N-1 次，见 `crate::rounds`。
     pub(super) round: i64,
     pub(super) attempt: i64,
     pub(super) status: String,
@@ -88,13 +89,28 @@ pub(super) async fn task_verifications(
     .bind(offset)
     .fetch_all(&state.db)
     .await?;
-    let executions: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE task_id = ? AND role = ? ORDER BY created_at ASC, id ASC",
+    let round_jobs = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, String)>(
+        "SELECT id, role, status, execution_job_id, result, created_at FROM jobs WHERE task_id = ? \
+         ORDER BY created_at ASC, id ASC",
     )
     .bind(&task.id)
-    .bind(JOB_ROLE_EXECUTOR)
     .fetch_all(&state.db)
     .await?;
+    let round_positions = crate::rounds::project(
+        &round_jobs
+            .iter()
+            .map(|(id, role, status, execution_job_id, result, created_at)| {
+                crate::rounds::RoundJob {
+                    id,
+                    role,
+                    status,
+                    execution_job_id: execution_job_id.as_deref(),
+                    result: result.as_deref(),
+                    created_at,
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
     let agents = sqlx::query_as::<_, AgentRow>("SELECT * FROM agents")
         .fetch_all(&state.db)
         .await?;
@@ -112,11 +128,9 @@ pub(super) async fn task_verifications(
                     .as_deref()
                     .and_then(domain::extract_json)
                     .and_then(|value| value.get("evidence").cloned()),
-                round: job
-                    .execution_job_id
-                    .as_ref()
-                    .and_then(|id| executions.iter().position(|execution| execution == id))
-                    .map_or(0, |index| index as i64 + 1),
+                round: round_positions
+                    .get(&job.id)
+                    .map_or(0, |position| position.round),
                 execution_job_id: job.execution_job_id,
                 id: job.id,
                 attempt: job.attempt,

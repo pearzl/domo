@@ -89,10 +89,12 @@ export function TaskDrawer({
     snapshotVersion,
   );
   // 执行与验收历史只按轮次对齐作业元信息，结果与原因长文本在作业视图中查看。
+  // 当前轮次 = 验收退回次数 + 1；退回后尚未重新派发时，历史补一个空的当前轮。
   const history = taskHistory(
     jobs,
     verificationHistory.history,
     verificationHistory.state,
+    task.rejections + 1,
   );
   // 跳转到作业详情：记录目标作业与跳转序号，作业记录列表据此展示并展开该作业。
   const [focusJob, setFocusJob] = useState<{ jobId: string; nonce: number }>({
@@ -751,8 +753,8 @@ export function TaskDrawer({
         <div className="drawer-body">
           <div className="badge-row">
             <TaskStateBadge stage={task.stage} status={task.status} />
-            {task.attempts ? <Badge tone="warn" title="本轮内的执行派发轮次，用于作业序号与审计；执行上限按验收退回次数判定">派发轮次 {task.attempts}</Badge> : null}
-            {task.rejections ? <Badge tone="warn" title="按验收退回累计，是任务执行上限的判据；逐轮记录见验收摘要与历史">验收退回 {task.rejections}</Badge> : null}
+            {task.attempts ? <Badge tone="warn" title="本任务最近的连续执行失败次数，达到 3 次阻塞；不是轮次，也不计入验收退回次数">连续失败 {task.attempts}</Badge> : null}
+            {task.rejections ? <Badge tone="warn" title="轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次；执行尝试上限与升级判断都读这个值">第 {task.rejections + 1} 轮 · 已退回 {task.rejections} 次</Badge> : null}
             {!resultFirst && task.last_failure_kind ? (
               <Badge tone="danger">
                 失败分类 ·{" "}

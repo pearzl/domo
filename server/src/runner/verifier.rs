@@ -112,13 +112,8 @@ pub(super) async fn handle_verdict(
                     Some(crate::git::GitError::MergeTargetMoved { .. })
                 ) =>
             {
-                retry_verification_after_target_moved(
-                    state,
-                    project,
-                    task,
-                    &format!("{error:#}"),
-                )
-                .await?;
+                retry_verification_after_target_moved(state, project, task, &format!("{error:#}"))
+                    .await?;
             }
             Err(error) => {
                 let reason = format!("验收通过但合入失败：{error:#}");

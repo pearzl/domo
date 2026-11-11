@@ -241,6 +241,13 @@ pub(super) async fn build_prompt_data(
     } else {
         (None, None, None)
     };
+    // 轮次只对执行作业有意义：轮次与验收退回次数同一个计量，作业失败不推进轮次。
+    let (round, round_dispatch) = match (job.role.as_str(), job.task_id.as_deref()) {
+        (JOB_ROLE_EXECUTOR, Some(task_id)) => task_round_position(state, task_id, &job.id)
+            .await
+            .unwrap_or((1, job.attempt.max(1))),
+        _ => (0, 0),
+    };
     Ok(PromptData {
         role: job.role.clone(),
         project_id: project.id.clone(),
@@ -280,7 +287,8 @@ pub(super) async fn build_prompt_data(
                 .to_string()
         }),
         result_path: job_dir.join("result.json").to_string_lossy().to_string(),
-        attempt: job.attempt,
+        round,
+        round_dispatch,
         report_feedback: project.report_feedback.clone(),
         previous_report,
         replan_reason: project.replan_reason.clone(),
@@ -291,6 +299,34 @@ pub(super) async fn build_prompt_data(
         project_assumptions,
         confirm_mode: project.confirm_mode.clone(),
     })
+}
+
+/// 按任务轮次投影读取当前作业的轮次与轮内派发序号；查询失败时由调用方回退。
+async fn task_round_position(state: &AppState, task_id: &str, job_id: &str) -> Option<(i64, i64)> {
+    let rows = sqlx::query_as::<_, (String, String, String, Option<String>, Option<String>, String)>(
+        "SELECT id, role, status, execution_job_id, result, created_at FROM jobs WHERE task_id = ? \
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(task_id)
+    .fetch_all(&state.db)
+    .await
+    .ok()?;
+    let jobs: Vec<crate::rounds::RoundJob<'_>> = rows
+        .iter()
+        .map(
+            |(id, role, status, execution_job_id, result, created_at)| crate::rounds::RoundJob {
+                id,
+                role,
+                status,
+                execution_job_id: execution_job_id.as_deref(),
+                result: result.as_deref(),
+                created_at,
+            },
+        )
+        .collect();
+    crate::rounds::project(&jobs)
+        .get(job_id)
+        .map(|position| (position.round, position.dispatch))
 }
 
 /// Verifier diffs must start from the branch the task was cut from, not the

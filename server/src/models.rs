@@ -716,6 +716,8 @@ pub struct JobSummary {
     pub agent_name: Option<String>,
     pub status: String,
     pub attempt: i64,
+    /// 任务轮次：与验收退回次数同一个计量，第 N 轮表示已退回 N-1 次；非任务作业为 0。
+    pub round: i64,
     pub error: Option<String>,
     pub exit_code: Option<i64>,
     pub failure_kind: Option<String>,
