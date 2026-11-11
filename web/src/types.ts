@@ -173,10 +173,10 @@ export interface VerificationRecord {
   evidence?: {
     contract_id: number;
     artifact_version: string | null;
-    artifacts: string[];
     risks: string[];
     human_checks: string[];
-    criteria: { criterion: string; passed: boolean; checks: { method: string; result: string }[] }[];
+    /** Markdown 验收执行记录，供人审阅与审计回溯。 */
+    record: string;
   } | null;
   id: string;
   /** 所属执行轮，从 1 开始，0 表示没有可关联的执行作业。 */

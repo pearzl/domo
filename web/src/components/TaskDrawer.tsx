@@ -248,11 +248,9 @@ export function TaskDrawer({
       <details key={record.id}><summary>第 {record.round} 轮验收证据 · 契约 #{record.evidence!.contract_id}</summary>
         <p>产物版本：{record.evidence!.artifact_version ?? "普通工作区当前产物，不提供历史内容恢复"}</p>
         <p>检查时间：{record.finished_at ?? "—"}</p>
-        {record.evidence!.criteria.map((criterion, index) => <div key={index}>
-          <strong>{criterion.passed ? "通过" : "尚未满足或验证"} · {criterion.criterion}</strong>
-          <ul>{criterion.checks.map((check, i) => <li key={i}>{check.method} → {check.result}</li>)}</ul>
-        </div>)}
-        <p>已检查产物：{record.evidence!.artifacts.join("、") || "无文件产物"}</p>
+        {record.evidence!.record
+          ? <RichContent content={record.evidence!.record} format="markdown" />
+          : <p>本轮未提供验收执行记录</p>}
         <p>未覆盖风险：{record.evidence!.risks.join("；") || "无声明"}</p>
         <p>人工检查项：{record.evidence!.human_checks.join("；") || "无声明"}</p>
       </details>

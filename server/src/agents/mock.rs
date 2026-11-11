@@ -122,18 +122,30 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
     }
     if spec.role == JOB_ROLE_VERIFIER && result.get("result").is_some() {
         let pass = result["result"] == "pass";
-        let criteria = context["task"]["acceptance"]
+        let acceptance = context["task"]["acceptance"]
             .as_array()
             .cloned()
             .unwrap_or_default();
         let key = context["task"]["key"].as_str().unwrap_or_default();
         let path = format!("domo_mock/{key}.txt");
         let exists = spec.cwd.join(&path).is_file();
+        let verdict = if pass {
+            "通过"
+        } else {
+            "尚未满足或验证"
+        };
+        let mut record = String::from("# 验收执行记录\n");
+        for (index, criterion) in acceptance.iter().enumerate() {
+            record.push_str(&format!(
+                "\n## {}. {}\n\n- 结论：{verdict}\n- 检查方法：检查 {path} 是否存在\n- 实际结果：文件存在：{exists}；mock 验收结论：{}\n",
+                index + 1,
+                criterion.as_str().unwrap_or_default(),
+                result["reason"]
+            ));
+        }
         result["evidence"] = serde_json::json!({"contract_id": context["contract"]["id"],
-            "artifact_version": context["artifact_version"], "artifacts": [path], "risks": [], "human_checks": [],
-            "criteria": criteria.iter().map(|criterion| serde_json::json!({"criterion": criterion,
-                "passed": pass, "checks": [{"method": format!("检查 {path} 是否存在"),
-                    "result": format!("文件存在：{exists}；mock 验收结论：{}", result["reason"])}]})).collect::<Vec<_>>()});
+            "artifact_version": context["artifact_version"], "risks": [], "human_checks": [],
+            "record": record});
     }
     let path = spec.job_dir.join("result.json");
     tokio::fs::write(&path, serde_json::to_vec_pretty(&result)?).await?;

@@ -640,7 +640,7 @@ fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
             "{\"kind\":\"done\",\"summary\":\"交付内容、验证结果与未验证项\"}\n",
             "{\"kind\":\"replan\",\"reason\":\"需上级处理的输入、环境、授权或方案问题，已调查事实、影响与建议\"}"
         ),
-        JOB_ROLE_VERIFIER => "{\"result\":\"pass\",\"issues\":[],\"merge\":{\"commit\":\"候选提交 SHA\",\"conflict\":false,\"files\":[]},\"evidence\":{\"contract_id\":0,\"artifact_version\":null,\"artifacts\":[\"已检查路径\"],\"risks\":[],\"human_checks\":[],\"criteria\":[{\"criterion\":\"验收标准原文\",\"passed\":true,\"checks\":[{\"method\":\"实际检查方法或命令\",\"result\":\"实际结果及退出码\"}]}]}}",
+        JOB_ROLE_VERIFIER => "{\"result\":\"pass\",\"issues\":[],\"merge\":{\"commit\":\"候选提交 SHA\",\"conflict\":false,\"files\":[]},\"evidence\":{\"contract_id\":0,\"artifact_version\":null,\"risks\":[],\"human_checks\":[],\"record\":\"# 验收执行记录\\n\\n## 1. 标准简述\\n\\n- 结论：通过\\n- 检查对象与方法：实际检查方法或命令\\n- 实际结果：结果及退出码\\n- 证据位置：文件路径、外部基线哈希或版本\\n\"}}",
         JOB_ROLE_ACCEPTANCE => concat!(
             "{\"result\":\"deliver\",\"issues\":[],\"report\":\"Markdown 项目报告\"}\n",
             "{\"result\":\"execute\",\"issues\":[{\"title\":\"不超过 30 字的问题或缺失项\",\"detail\":\"可选，不超过 400 字\"}],\"plan\":{\"message\":\"为什么这样调整\",\"goal\":\"当前项目目标\",\"constraints\":[],\"assumptions\":[],\"acceptance\":[],\"tasks\":[{\"key\":\"T1\",\"title\":\"标题\",\"description\":\"目标与边界\",\"acceptance\":[\"验收标准\"],\"deps\":[]}]}}"
@@ -705,9 +705,11 @@ fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
         } else {
             text.push_str("contract_id 和 artifact_version 取作业目录 context.json 的 contract.id 与 artifact_version，不能照填示例的 0/null。");
         }
-        text.push_str(
-            "criteria 按本轮验收标准原文与顺序逐项填写；无产物、风险或人工检查时相应数组填 []。",
-        );
+        if data.role == JOB_ROLE_VERIFIER {
+            text.push_str(
+                "evidence.record 是一段 Markdown 验收执行记录，供人审阅与审计回溯；按本轮验收标准逐条写明检查对象、检查方法、实际结果、通过情况与证据位置，不必复制验收标准原文。检查对象与证据位置以这段记录为唯一表达，不另列产物清单；成果入口来自执行者登记的 artifacts 表，检查版本由 artifact_version 锚定。无风险或人工检查项时相应数组填 []。",
+            );
+        }
     }
     text
 }
@@ -1149,7 +1151,7 @@ fn verifier_prompt(data: &PromptData) -> String {
          \n## 验收要求\n\
          - 以任务描述和验收标准为唯一判据，由你决定核验方式，不扩大范围；\n\
          - 按当前产物完整核验全部验收标准，并复核上一轮问题。检查实际交付路径及行为；测试替身只能证明隔离部分的行为，不能代替标准要求的生产集成或实机证据；\n\
-         - 本任务的验收结论与主要缺口写入 issues（pass 时写入 evidence），逐项方法和结果放 evidence，不重复整份日志；每条标准在 evidence.criteria 写 passed 和非空 checks，method/result 记录实际方法与结果。未执行时写明已检查到的阻塞及缺失证据，不能将静态检查描述为运行通过；\n\
+         - 本任务的验收结论与主要缺口写入 issues；evidence.record 写一段 Markdown 验收执行记录，供人审阅与审计回溯，按验收标准逐条写明检查对象、检查方法、实际结果、通过情况与证据位置，不必复制标准原文，不重复整份日志。未执行的检查写明已检查到的阻塞及缺失证据，不能将静态检查描述为运行通过；\n\
          - 全部标准有充分证据时 result=pass、issues=[]；否则 result=execute（可修复缺陷）或 request（缺外部条件、授权或需要上级决策），issues 列出本轮确认仍未解决的完整缺口，包括具体位置、实际行为或环境缺项、违反的标准与所需修复或补齐条件。已解决项仅在证据中记录，不继续列入 issues；由你结合当前上下文选择 execute 或 request，不按关键词分类；同时存在可修复缺陷和环境缺项时可先退回执行处理缺陷；\n\
          - 对合并冲突反馈核对文件与标记是否已处理，再验证任务行为；冲突处理本身不增加项目验收标准。\n\
          - {workspace_note}\n\
@@ -1711,16 +1713,12 @@ mod tests {
             };
             let data = sample_data(JOB_ROLE_VERIFIER);
             let schema = result_schema(&data, Some(&inputs));
-            let mut result: serde_json::Value =
+            let result: serde_json::Value =
                 serde_json::from_str(schema.lines().next().unwrap()).unwrap();
-            result["evidence"]["criteria"][0]["criterion"] = serde_json::json!(ACCEPTANCE);
-            crate::delivery::validate_evidence(
-                &result.to_string(),
-                &contract,
-                &[ACCEPTANCE.into()],
-                &version,
-            )
-            .unwrap();
+            assert!(result["evidence"]["record"]
+                .as_str()
+                .is_some_and(|record| record.contains("验收执行记录")));
+            crate::delivery::validate_evidence(&result.to_string(), &contract, &version).unwrap();
 
             let data = sample_data(JOB_ROLE_ACCEPTANCE);
             let schema = result_schema(&data, Some(&inputs));

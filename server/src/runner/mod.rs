@@ -716,17 +716,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 Ok(_) if review => crate::replan_review::validate_result(&state.db, &job, raw)
                     .await
                     .err(),
-                Ok(_) if job.role == JOB_ROLE_VERIFIER => crate::delivery::validate_evidence(
-                    raw,
-                    &contract,
-                    &prompt_data
-                        .task
-                        .as_ref()
-                        .map(|task| task.acceptance.clone())
-                        .unwrap_or_default(),
-                    &artifact_version,
-                )
-                .err(),
+                Ok(_) if job.role == JOB_ROLE_VERIFIER => {
+                    crate::delivery::validate_evidence(raw, &contract, &artifact_version).err()
+                }
                 Ok(_) => None,
             },
         };
@@ -1064,16 +1056,9 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     }
     if status == JOB_STATUS_SUCCEEDED && job.role == JOB_ROLE_VERIFIER {
         if let Some(raw) = result_text.as_deref() {
-            if let Err(reason) = crate::delivery::validate_evidence(
-                raw,
-                &contract,
-                &prompt_data
-                    .task
-                    .as_ref()
-                    .map(|task| task.acceptance.clone())
-                    .unwrap_or_default(),
-                &artifact_version,
-            ) {
+            if let Err(reason) =
+                crate::delivery::validate_evidence(raw, &contract, &artifact_version)
+            {
                 status = JOB_STATUS_FAILED;
                 parsed = None;
                 error = Some(format!("结果协议不合法，协议继续次数用尽：{reason}"));

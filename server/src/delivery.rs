@@ -340,15 +340,19 @@ pub async fn job_contract(pool: &SqlitePool, job_id: &str) -> Result<Value> {
 }
 
 /// Verdict parsing extracts the role result; delivery authorization separately
-/// checks its evidence against the job's contract and artifact version.
+/// checks the machine-checkable references in `evidence`: the contract and, for
+/// Git workspaces, the inspected artifact version. Check targets and evidence
+/// locations have no separate field; they are prose in `record`, a Markdown
+/// verification log for human review whose coverage and honesty are the
+/// verifier's judgement rather than protocol facts, so they are not checked
+/// here. `risks` and `human_checks` are declarations shown in the UI, so only
+/// their shape is checked.
 pub fn validate_evidence(
     raw: &str,
     contract: &Value,
-    criteria: &[String],
     artifact_version: &Value,
 ) -> Result<(), String> {
     let result = crate::domain::extract_json(raw).ok_or("验收结果不是 JSON")?;
-    let passed = result.get("result").and_then(Value::as_str) == Some("pass");
     let evidence = result.get("evidence").ok_or("验收缺少 evidence 证据对象")?;
     if evidence.get("contract_id") != contract.get("id") {
         return Err("验收证据引用了错误的交付契约版本".into());
@@ -356,42 +360,9 @@ pub fn validate_evidence(
     if artifact_version.is_string() && evidence.get("artifact_version") != Some(artifact_version) {
         return Err("验收证据没有引用本轮所检查的 Git 提交版本".into());
     }
-    for field in ["artifacts", "risks", "human_checks"] {
+    for field in ["risks", "human_checks"] {
         if !evidence.get(field).is_some_and(Value::is_array) {
             return Err(format!("验收证据缺少 {field} 数组；无对应项时填写空数组"));
-        }
-    }
-    let checked = evidence
-        .get("criteria")
-        .and_then(Value::as_array)
-        .ok_or("验收证据缺少逐项 criteria")?;
-    if criteria.is_empty() || checked.len() != criteria.len() {
-        return Err("验收证据条目数必须与当前验收标准一致".into());
-    }
-    for (criterion, item) in criteria.iter().zip(checked) {
-        if item.get("criterion").and_then(Value::as_str) != Some(criterion.as_str())
-            || !item.get("passed").is_some_and(Value::is_boolean)
-        {
-            return Err(format!("验收证据未逐项对照标准：{criterion}"));
-        }
-        let checks = item
-            .get("checks")
-            .and_then(Value::as_array)
-            .ok_or("验收条目缺少实际检查")?;
-        if checks.is_empty()
-            || checks.iter().any(|check| {
-                ["method", "result"].iter().any(|field| {
-                    check
-                        .get(field)
-                        .and_then(Value::as_str)
-                        .is_none_or(|value| value.trim().is_empty())
-                })
-            })
-        {
-            return Err(format!("验收条目必须说明实际检查方法及结果：{criterion}"));
-        }
-        if passed && item["passed"] != true {
-            return Err("验收结论通过，但存在未通过的验收条目".into());
         }
     }
     Ok(())
@@ -402,33 +373,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn live_verdicts_require_versioned_evidence_and_actual_checks() {
+    fn live_verdicts_require_versioned_evidence_but_not_a_structured_log() {
         let contract = json!({"id": 7});
-        let criteria = vec!["报告可读".to_string()];
+        assert!(validate_evidence(r#"{"result":"pass"}"#, &contract, &Value::Null).is_err());
+        // 检查对象与证据位置只写在 record 里；evidence 没有产物清单字段。
+        let result = json!({"result": "pass", "evidence": {"contract_id": 7,
+            "artifact_version": "abc", "risks": [], "human_checks": [],
+            "record": "# 验收执行记录\n\n## 1. 报告可读\n\n- 结论：通过\n- 检查方法：读取 report.md\n- 实际结果：包含结论与引用\n- 证据位置：report.md\n"}});
+        assert!(validate_evidence(&result.to_string(), &contract, &json!("abc")).is_ok());
+
+        let mut missing_risks = result.clone();
+        missing_risks["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("risks");
+        assert!(validate_evidence(&missing_risks.to_string(), &contract, &json!("abc")).is_err());
+
+        let mut missing_log = result.clone();
+        missing_log["evidence"]
+            .as_object_mut()
+            .unwrap()
+            .remove("record");
+        assert!(validate_evidence(&missing_log.to_string(), &contract, &json!("abc")).is_ok());
+
+        let mut contradictory_log = result.clone();
+        contradictory_log["evidence"]["record"] = json!("## 1. 报告可读\n\n- 结论：尚未满足或验证");
         assert!(
-            validate_evidence(r#"{"result":"pass"}"#, &contract, &criteria, &Value::Null).is_err()
+            validate_evidence(&contradictory_log.to_string(), &contract, &json!("abc")).is_ok()
         );
-        let mut result = json!({"result": "pass", "evidence": {"contract_id": 7,
-            "artifact_version": "abc", "artifacts": ["report.md"], "risks": [], "human_checks": [],
-            "criteria": [{"criterion": "报告可读", "passed": true,
-                "checks": [{"method": "读取 report.md", "result": "包含结论与引用"}]}]}});
-        assert!(
-            validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")).is_ok()
-        );
-        result["evidence"]["criteria"][0]["passed"] = json!(false);
-        assert_eq!(
-            validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")),
-            Err("验收结论通过，但存在未通过的验收条目".into())
-        );
-        result["evidence"]["criteria"][0]["passed"] = json!(true);
-        result["evidence"]["criteria"][0]["checks"] = json!([]);
-        assert!(
-            validate_evidence(&result.to_string(), &contract, &criteria, &json!("abc")).is_err()
-        );
-        result["evidence"]["contract_id"] = json!(8);
-        assert!(
-            validate_evidence(&result.to_string(), &contract, &criteria, &Value::Null).is_err()
-        );
+
+        let mut wrong_contract = result.clone();
+        wrong_contract["evidence"]["contract_id"] = json!(8);
+        assert!(validate_evidence(&wrong_contract.to_string(), &contract, &Value::Null).is_err());
     }
 
     #[tokio::test]
