@@ -144,6 +144,14 @@ function leadMarkup(markup: string) {
   return markup.slice(start, end);
 }
 
+/// 单个视图面板的内容：从面板起点取到下一个面板之前。
+function panelMarkup(markup: string, tab: string): string {
+  const start = markup.indexOf(`id="task-drawer-panel-${tab}"`);
+  expect(start).toBeGreaterThan(0);
+  const next = markup.indexOf('role="tabpanel"', start + 1);
+  return markup.slice(start, next < 0 ? markup.length : next);
+}
+
 describe("TaskDrawer 首屏区块", () => {
   it("blocked 首区块为裁决面板", () => {
     const markup = renderDrawer(task({ status: "blocked", last_error: RAW }));
@@ -323,11 +331,13 @@ describe("TaskDrawer 信息去重", () => {
     expect(folded).toContain("恢复命令");
   });
 
-  it("终态任务：验收摘要紧跟验收标准，无验收作业时显示未验收而非空区块", () => {
+  it("终态任务：验收摘要与裁决同页，无验收作业时显示未验收而非空区块", () => {
     const markup = renderDrawer(task({ stage: "completed" }));
-    const acceptanceIndex = markup.indexOf('data-drawer-block="acceptance"');
     const verificationIndex = markup.indexOf('data-drawer-block="verification"');
-    expect(verificationIndex).toBeGreaterThan(acceptanceIndex);
+    expect(verificationIndex).toBeGreaterThan(0);
+    // 验收标准独立成页，验收摘要留在当前状态页，与结果/裁决一起读。
+    expect(panelMarkup(markup, "content")).toContain('data-drawer-block="acceptance"');
+    expect(panelMarkup(markup, "status")).toContain('data-drawer-block="verification"');
     const section = verificationMarkup(markup);
     expect(section).toContain("<h3>验收摘要</h3>");
     expect(section).toContain(">未验收<");
@@ -410,9 +420,7 @@ describe("TaskDrawer 信息去重", () => {
   });
 
   it("Agent 池由布局尾部最后一项渲染", () => {
-    expect(projectPageSource).toContain(
-      "{layout.tail.map((key) =>",
-    );
+    expect(projectPageSource).toContain("tabSections[tab].map((key) =>");
     const jobsCase = projectPageSource.indexOf('case "jobs":');
     const poolCase = projectPageSource.indexOf('case "agentPool":');
     expect(jobsCase).toBeGreaterThan(0);
@@ -420,6 +428,60 @@ describe("TaskDrawer 信息去重", () => {
     expect(projectPageSource.slice(poolCase)).toContain(
       'className="drawer-config"',
     );
+  });
+});
+
+describe("TaskDrawer 分页视图", () => {
+  it("五个选项卡对应五个独立面板，默认只显示当前状态", () => {
+    const markup = renderDrawer(task({ verifier_issues: ["FEEDBACK_MARKER"] }));
+    expect(markup).toContain('role="tablist"');
+    expect((markup.match(/role="tab"/g) ?? []).length).toBe(5);
+    for (const label of ["当前状态", "任务内容", "执行历史", "作业记录", "依赖与位置"]) {
+      expect(markup).toContain(label);
+    }
+    expect((markup.match(/aria-selected="true"/g) ?? []).length).toBe(1);
+    const panels = markup.match(/id="task-drawer-panel-[a-z]+"[^>]*/g) ?? [];
+    expect(panels).toHaveLength(5);
+    expect(panels.filter((panel) => panel.includes("hidden"))).toHaveLength(4);
+    expect(panels[0]).not.toContain("hidden");
+    // 选项卡与面板成对关联，键盘与读屏都能定位目标页。
+    expect(markup).toContain('id="task-drawer-tab-status"');
+    expect(markup).toContain('aria-controls="task-drawer-panel-status"');
+    expect(markup).toContain('aria-labelledby="task-drawer-tab-status"');
+  });
+
+  it("区块按视图分开：状态、内容、历史、作业与位置各占一页", () => {
+    const markup = renderDrawer(task({ deps: ["T0"] }), [job(1)]);
+    const status = panelMarkup(markup, "status");
+    expect(status).toContain('class="drawer-lead"');
+    expect(status).not.toContain('data-drawer-block="description"');
+    expect(status).not.toContain('data-drawer-block="acceptance"');
+    expect(status).not.toContain('data-drawer-block="history"');
+    expect(status).not.toContain('class="task-deps');
+
+    const content = panelMarkup(markup, "content");
+    expect(content).toContain('data-drawer-block="description"');
+    expect(content).toContain('data-drawer-block="acceptance"');
+    expect(content).not.toContain('class="job"');
+
+    const history = panelMarkup(markup, "history");
+    expect(history).toContain('data-drawer-block="history"');
+    expect(history).toContain("事件（");
+    expect(history).not.toContain('class="job"');
+
+    const jobsPanel = panelMarkup(markup, "jobs");
+    expect(jobsPanel).toContain("作业（1）");
+    expect(jobsPanel).not.toContain('class="task-deps');
+
+    const deps = panelMarkup(markup, "deps");
+    expect(deps).toContain('class="task-deps');
+    expect(deps).toContain('<h3>配置</h3>');
+  });
+
+  it("不再使用页内跳转入口", () => {
+    const markup = renderDrawer(task());
+    expect(markup).not.toContain("drawer-jumps");
+    expect(markup).not.toContain('aria-label="任务内容定位"');
   });
 });
 

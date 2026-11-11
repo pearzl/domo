@@ -30,15 +30,19 @@ import {
   DRAWER_DESCRIPTION_TITLE,
   DRAWER_FEEDBACK_TITLE,
   DRAWER_LEAD_TITLES,
+  DRAWER_TAB_LABELS,
+  DRAWER_TAB_ORDER,
   DEPS_FIELD_LABELS,
   DEPS_PRIMARY_FIELDS,
   acceptanceMarkdown,
   depsFoldedFields,
   drawerLayout,
+  drawerTabSections,
   hasVerifierFeedback,
   rawErrorEntry,
   verifierFeedback,
   type DepsField,
+  type DrawerTabKey,
   type DrawerTailSection,
 } from "../presentation/taskDrawer";
 import {
@@ -101,8 +105,13 @@ export function TaskDrawer({
     jobId: "",
     nonce: 0,
   });
-  const jumpToJob = (jobId: string) =>
+  // 五个视图各自成页：当前视图决定哪一块内容可见，切页不改变页面其余状态。
+  const [activeTab, setActiveTab] = useState<DrawerTabKey>("status");
+  // 从执行历史跳作业：先切到作业记录视图，再让目标作业展开并聚焦。
+  const jumpToJob = (jobId: string) => {
     setFocusJob((current) => ({ jobId, nonce: current.nonce + 1 }));
+    setActiveTab("jobs");
+  };
 
   const artifactsReleasing = task.artifacts_released_at === ARTIFACTS_RELEASING;
   const artifactsReleased = Boolean(task.artifacts_released_at);
@@ -132,6 +141,8 @@ export function TaskDrawer({
   const taskPaused = task.status === "paused" || task.status === "pausing";
   // 首区块按状态决定：blocked 与里程碑人工验收先裁决，已完成/已取消先给结果，其余进行中先给控制条。
   const layout = drawerLayout({ ...task, archived });
+  // 视图分组：每个 tail 区块只归属一个视图，切换视图即换页。
+  const tabSections = drawerTabSections(layout);
   // 裁决面板与原始错误入口已经呈现失败原因，验收摘要不再重复同一条原文。
   const verificationRecapValue = verificationRecap(
     {
@@ -178,6 +189,33 @@ export function TaskDrawer({
       returnFocusRef.current = null;
     };
   }, []);
+  // 切页后回到页首：每个视图从自己的开头读起，不继承上一个视图的滚动位置。
+  useEffect(() => {
+    const body = drawerRef.current?.querySelector<HTMLElement>(".drawer-body");
+    body?.scrollTo({ top: 0 });
+  }, [activeTab]);
+  // 选项卡键盘操作：左右方向键在视图之间移动并把焦点落到目标选项卡，Home/End 直达首尾。
+  function handleTabsKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
+    const index = DRAWER_TAB_ORDER.indexOf(activeTab);
+    const target =
+      event.key === "Home"
+        ? DRAWER_TAB_ORDER[0]
+        : event.key === "End"
+          ? DRAWER_TAB_ORDER[DRAWER_TAB_ORDER.length - 1]
+          : event.key === "ArrowRight"
+            ? DRAWER_TAB_ORDER[(index + 1) % DRAWER_TAB_ORDER.length]
+            : event.key === "ArrowLeft"
+              ? DRAWER_TAB_ORDER[
+                  (index - 1 + DRAWER_TAB_ORDER.length) % DRAWER_TAB_ORDER.length
+                ]
+              : null;
+    if (!target) return;
+    event.preventDefault();
+    setActiveTab(target);
+    drawerRef.current
+      ?.querySelector<HTMLButtonElement>(`#${drawerTabId(target)}`)
+      ?.focus();
+  }
   // 抽屉内 Tab 循环，Esc 关闭；焦点不会被背后的页面接走。
   function handleDrawerKeyDown(event: React.KeyboardEvent<HTMLElement>) {
     if (event.key === "Escape") {
@@ -684,36 +722,87 @@ export function TaskDrawer({
             关闭
           </button>
         </div>
-        <nav className="drawer-jumps" aria-label="任务内容定位">
-          <button className="ghost" onClick={() => drawerRef.current?.querySelector(".drawer-body")?.scrollTo({ top: 0 })}>当前状态</button>
-          {(["history", "jobs", "deps"] as const).map(key => <button className="ghost" key={key} onClick={() => drawerRef.current?.querySelector(`#task-section-${key}`)?.scrollIntoView({ block: "start" })}>{key === "history" ? "执行历史" : key === "jobs" ? "作业记录" : "依赖位置"}</button>)}
-        </nav>
+        <div className="badge-row drawer-badges">
+          <TaskStateBadge stage={task.stage} status={task.status} />
+          {task.attempts ? <Badge tone="warn" title="本任务最近的连续执行失败次数，达到 3 次阻塞；不是轮次，也不计入验收退回次数">连续失败 {task.attempts}</Badge> : null}
+          {task.rejections ? <Badge tone="warn" title="轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次；执行尝试上限与升级判断都读这个值">第 {task.rejections + 1} 轮 · 已退回 {task.rejections} 次</Badge> : null}
+          {!resultFirst && task.last_failure_kind ? (
+            <Badge tone="danger">
+              失败分类 ·{" "}
+              {FAILURE_KIND_LABELS[task.last_failure_kind] ?? task.last_failure_kind}
+            </Badge>
+          ) : null}
+          {!resultFirst && task.milestone ? (
+            <Badge tone="warn">里程碑 · 需人工验收</Badge>
+          ) : null}
+          {!resultFirst && layout.gateCarriesError ? (
+            <Badge tone="danger">等待人工验收</Badge>
+          ) : null}
+        </div>
+        {/* 五个视图：每个选项卡是一页内容，不再把全部区块排成一条长页。 */}
+        <div
+          className="drawer-tabs"
+          role="tablist"
+          aria-label="任务视图"
+          onKeyDown={handleTabsKeyDown}
+        >
+          {DRAWER_TAB_ORDER.map((tab) => {
+            const selected = tab === activeTab;
+            return (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={drawerTabId(tab)}
+                aria-selected={selected}
+                aria-controls={drawerPanelId(tab)}
+                tabIndex={selected ? 0 : -1}
+                className={`drawer-tab${selected ? " active" : ""}`}
+                onClick={() => setActiveTab(tab)}
+              >
+                {DRAWER_TAB_LABELS[tab]}
+                {tab === "jobs" && jobs.length ? (
+                  <span className="drawer-tab-count">{jobs.length}</span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
         <div className="drawer-body">
-          <div className="badge-row">
-            <TaskStateBadge stage={task.stage} status={task.status} />
-            {task.attempts ? <Badge tone="warn" title="本任务最近的连续执行失败次数，达到 3 次阻塞；不是轮次，也不计入验收退回次数">连续失败 {task.attempts}</Badge> : null}
-            {task.rejections ? <Badge tone="warn" title="轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次；执行尝试上限与升级判断都读这个值">第 {task.rejections + 1} 轮 · 已退回 {task.rejections} 次</Badge> : null}
-            {!resultFirst && task.last_failure_kind ? (
-              <Badge tone="danger">
-                失败分类 ·{" "}
-                {FAILURE_KIND_LABELS[task.last_failure_kind] ?? task.last_failure_kind}
-              </Badge>
-            ) : null}
-            {!resultFirst && task.milestone ? (
-              <Badge tone="warn">里程碑 · 需人工验收</Badge>
-            ) : null}
-            {!resultFirst && layout.gateCarriesError ? (
-              <Badge tone="danger">等待人工验收</Badge>
-            ) : null}
-          </div>
-          <div className="drawer-lead" data-lead={layout.lead}>
-            {layout.lead === "gate" ? gateSection : null}
-            {layout.lead === "result" ? resultSection : null}
-            {layout.lead === "control" ? controlBlock : null}
-          </div>
-          {layout.tail.map((key) => <div className="drawer-section-anchor" id={`task-section-${key}`} key={key}>{tailBlock(key)}</div>)}
+          {DRAWER_TAB_ORDER.map((tab) => (
+            <div
+              className="drawer-panel"
+              key={tab}
+              role="tabpanel"
+              id={drawerPanelId(tab)}
+              aria-labelledby={drawerTabId(tab)}
+              hidden={tab !== activeTab}
+            >
+              {tab === "status" ? (
+                <div className="drawer-lead" data-lead={layout.lead}>
+                  {layout.lead === "gate" ? gateSection : null}
+                  {layout.lead === "result" ? resultSection : null}
+                  {layout.lead === "control" ? controlBlock : null}
+                </div>
+              ) : null}
+              {tabSections[tab].map((key) => (
+                <div className="drawer-section-anchor" id={`task-section-${key}`} key={key}>
+                  {tailBlock(key)}
+                </div>
+              ))}
+            </div>
+          ))}
         </div>
       </aside>
     </div>
   );
+}
+
+/// 选项卡与面板的 id 成对出现：ARIA 的 tab/tabpanel 关联依赖它们。
+export function drawerTabId(tab: DrawerTabKey): string {
+  return `task-drawer-tab-${tab}`;
+}
+
+export function drawerPanelId(tab: DrawerTabKey): string {
+  return `task-drawer-panel-${tab}`;
 }

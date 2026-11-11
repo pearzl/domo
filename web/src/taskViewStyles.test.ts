@@ -83,6 +83,25 @@ describe("任务抽屉区块容器", () => {
   });
 });
 
+describe("Agent 池行布局", () => {
+  it("名称与状态徽标分行：徽标再多也不挤压名称列", () => {
+    const row = block(".agent-pool-row");
+    expect(row).toContain("grid-template-columns: 22px minmax(0, 1fr) auto;");
+    // 名称独占第一行，徽标从名称列起到行尾，单独占一行。
+    expect(block(".agent-pool-name")).toContain("grid-column: 2;");
+    const badges = block(".agent-pool-row > .badge-row");
+    expect(badges).toContain("grid-column: 2 / -1;");
+    expect(badges).toContain("grid-row: 2;");
+    expect(block(".agent-pool-actions")).toContain("grid-column: 3;");
+  });
+
+  it("窄屏下名称、徽标、操作与原因依次占整行", () => {
+    const narrow = media(560, ".agent-pool-row > .badge-row");
+    expect(narrow).toContain("grid-template-columns: 20px minmax(0, 1fr);");
+    expect(narrow).toContain("grid-column: 1 / -1;");
+  });
+});
+
 describe("作业视图显示区", () => {
   it("活动列表限高按视口比例放大且明显高于 420px", () => {
     const value = maxHeight(block(".activity-list"));

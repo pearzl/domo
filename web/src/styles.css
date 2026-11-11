@@ -3159,9 +3159,11 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
   gap: 6px;
 }
 
+/* 池内一行三段：序号｜名称与状态｜操作。
+   名称独占首行，状态徽标另起一行铺满，长名称不会被一串徽标挤成竖排单字。 */
 .agent-pool-row {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) auto auto;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
   gap: 6px 10px;
   align-items: center;
   padding: 6px 10px;
@@ -3194,12 +3196,16 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
 }
 
 .agent-pool-rank {
+  grid-column: 1;
+  grid-row: 1 / span 3;
   font-family: "JetBrains Mono", monospace;
   font-weight: 700;
   color: var(--accent);
 }
 
 .agent-pool-name {
+  grid-column: 2;
+  grid-row: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -3215,6 +3221,8 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
 }
 
 .agent-pool-actions {
+  grid-column: 3;
+  grid-row: 1;
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
@@ -3228,12 +3236,16 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
   padding: 4px 8px;
 }
 
+/* 徽标与原因各占一行，从名称列起铺到末尾：徽标再多也不挤压名称。 */
 .agent-pool-row > .badge-row {
+  grid-column: 2 / -1;
+  grid-row: 2;
   min-width: 0;
 }
 
 .agent-pool-reason {
   grid-column: 2 / -1;
+  grid-row: 3;
   font-size: 0.78rem;
 }
 
@@ -4277,6 +4289,11 @@ button.event-job-title:hover:not(:disabled) {
   margin-top: 12px;
 }
 
+/* 视图内部的首区块贴在页首，页与页之间的间隔由选项卡承担。 */
+.drawer-panel > .drawer-lead {
+  margin-top: 0;
+}
+
 .drawer-lead .task-control {
   display: flex;
   flex-direction: column;
@@ -4338,6 +4355,7 @@ button.event-job-title:hover:not(:disabled) {
 .drawer-body > div > section,
 .drawer-section-anchor > div > section,
 .drawer-body > .drawer-lead > section,
+.drawer-panel > .drawer-lead > section,
 .drawer-body > details.drawer-fold,
 .drawer-body > div > details.drawer-fold {
   margin: 0 0 12px;
@@ -4350,7 +4368,8 @@ button.event-job-title:hover:not(:disabled) {
 .drawer-body > section > h3,
 .drawer-body > div > section > h3,
 .drawer-section-anchor > div > section > h3,
-.drawer-body > .drawer-lead > section > h3 {
+.drawer-body > .drawer-lead > section > h3,
+.drawer-panel > .drawer-lead > section > h3 {
   margin: 0 0 8px;
 }
 
@@ -5293,17 +5312,24 @@ summary {
     gap: 8px;
   }
 
-  .agent-pool-row > .badge-row,
-  .agent-pool-actions {
+  .agent-pool-rank {
+    grid-row: 1;
+  }
+
+  .agent-pool-row > .badge-row {
     grid-column: 1 / -1;
+    grid-row: 2;
   }
 
   .agent-pool-actions {
+    grid-column: 1 / -1;
+    grid-row: 3;
     justify-content: flex-start;
   }
 
   .agent-pool-reason {
     grid-column: 1 / -1;
+    grid-row: 4;
     overflow-wrap: anywhere;
   }
 
@@ -6203,22 +6229,73 @@ summary {
   width: auto;
 }
 
-.drawer-jumps {
+/* 任务抽屉的四个视图：选项卡切换整页内容，不再是页内跳转锚点。 */
+.drawer-tabs {
   display: flex;
   flex: none;
-  flex-wrap: wrap;
   gap: 4px;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 6px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
-.drawer-jumps .ghost {
-  font-size: 0.8rem;
-  padding: 5px 8px;
+.drawer-tab {
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-width: max-content;
+  min-height: 34px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 7px;
+  padding: 7px 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.drawer-section-anchor {
-  scroll-margin-top: 8px;
+.drawer-tab:hover {
+  background: #eef2f7;
+  color: var(--text);
+}
+
+.drawer-tab.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.drawer-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.drawer-tab-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e6ebf2;
+  color: #475467;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.drawer-tab.active .drawer-tab-count {
+  background: #ffffff;
+  color: var(--accent);
+}
+
+/* 视图面板：非当前视图整体不占位，DOM 保留以便切回时沿用展开状态。 */
+.drawer-panel[hidden] {
+  display: none;
 }
 
 .drawer-section-anchor:empty {

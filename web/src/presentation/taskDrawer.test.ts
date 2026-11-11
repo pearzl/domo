@@ -5,6 +5,9 @@ import {
   DRAWER_DESCRIPTION_TITLE,
   DRAWER_FEEDBACK_TITLE,
   DRAWER_LEAD_TITLES,
+  DRAWER_SECTION_TAB,
+  DRAWER_TAB_LABELS,
+  DRAWER_TAB_ORDER,
   DEPS_FOLDED_FIELDS,
   DEPS_PRIMARY_FIELDS,
   acceptanceMarkdown,
@@ -12,6 +15,7 @@ import {
   depsFoldedFields,
   drawerLayout,
   drawerLead,
+  drawerTabSections,
   hasVerifierFeedback,
   isTaskTerminal,
   rawErrorEntry,
@@ -130,6 +134,63 @@ describe("依赖与位置分层", () => {
   it("归档 ref 与恢复命令只在可用时进入折叠区", () => {
     const folded = depsFoldedFields({ archiveReference: true, archiveRecovery: true });
     expect(folded).toEqual([...DEPS_FOLDED_FIELDS, "archiveRef", "archiveRecovery"]);
+  });
+});
+
+describe("抽屉的分页视图", () => {
+  it("五个视图顺序与标题固定", () => {
+    expect(DRAWER_TAB_ORDER).toEqual([
+      "status",
+      "content",
+      "history",
+      "jobs",
+      "deps",
+    ]);
+    expect(DRAWER_TAB_LABELS).toEqual({
+      status: "当前状态",
+      content: "任务内容",
+      history: "执行历史",
+      jobs: "作业记录",
+      deps: "依赖与位置",
+    });
+  });
+
+  it("每个区块只归属一个视图，分组不重复也不丢失", () => {
+    for (const item of cases) {
+      const layout = drawerLayout({ ...item.input, verifier_issues: ["需补充边界"] });
+      const sections = drawerTabSections(layout);
+      const flat = DRAWER_TAB_ORDER.flatMap((tab) => sections[tab]);
+      // 视图会改变区块的相对顺序，但区块总数与归属必须与布局一致。
+      expect(flat.slice().sort()).toEqual(layout.tail.slice().sort());
+      for (const tab of DRAWER_TAB_ORDER) {
+        // 组内顺序沿用布局顺序：同一页内不重排。
+        const positions = sections[tab].map((key) => layout.tail.indexOf(key));
+        expect(positions).toEqual(positions.slice().sort((a, b) => a - b));
+        for (const key of sections[tab]) {
+          expect(DRAWER_SECTION_TAB[key]).toBe(tab);
+        }
+      }
+    }
+  });
+
+  it("内容、历史、作业与位置各自成页，配置随依赖与位置", () => {
+    const layout = drawerLayout(base);
+    expect(DRAWER_SECTION_TAB.description).toBe("content");
+    expect(DRAWER_SECTION_TAB.acceptance).toBe("content");
+    expect(DRAWER_SECTION_TAB.history).toBe("history");
+    expect(DRAWER_SECTION_TAB.events).toBe("history");
+    expect(DRAWER_SECTION_TAB.jobs).toBe("jobs");
+    expect(DRAWER_SECTION_TAB.deps).toBe("deps");
+    expect(DRAWER_SECTION_TAB.agentPool).toBe("deps");
+    const sections = drawerTabSections(layout);
+    expect(sections.content).toEqual(["description", "acceptance"]);
+    expect(sections.jobs).toEqual(["jobs"]);
+    expect(sections.deps).toEqual(["deps", "agentPool"]);
+    expect(sections.history).toEqual(["history", "events"]);
+    // 状态页只留下裁决、结果、验收与人工指导，长篇的任务说明与验收标准已独立成页。
+    for (const key of ["milestone", "feedback", "guidance", "rawError"] as const) {
+      expect(DRAWER_SECTION_TAB[key]).toBe("status");
+    }
   });
 });
 

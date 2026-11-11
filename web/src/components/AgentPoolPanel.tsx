@@ -299,9 +299,6 @@ export function AgentPoolPanel({
                           {scope === "task" ? "任务池已停用" : "已停用"}
                         </Badge>
                       ) : null}
-                      {entry.enabled ? (
-                        <Badge tone="success">已启用</Badge>
-                      ) : null}
                       {entry.allow_priority_fallback ? (
                         <Badge
                           tone="info"

@@ -98,6 +98,59 @@ export function drawerLayout(task: DrawerTaskInput): DrawerLayout {
   return { lead, tail, gateCarriesError };
 }
 
+/// 任务抽屉的五个视图：同一任务不再排成一条长页，而是五个独立视图。
+export type DrawerTabKey = "status" | "content" | "history" | "jobs" | "deps";
+
+/// 视图顺序固定：先回答“现在怎么样”，再看“要求是什么”“每一轮发生了什么”“每次执行干了什么”，最后是任务的位置与配置。
+export const DRAWER_TAB_ORDER: DrawerTabKey[] = [
+  "status",
+  "content",
+  "history",
+  "jobs",
+  "deps",
+];
+
+export const DRAWER_TAB_LABELS: Record<DrawerTabKey, string> = {
+  status: "当前状态",
+  content: "任务内容",
+  history: "执行历史",
+  jobs: "作业记录",
+  deps: "依赖与位置",
+};
+
+/// 每个 tail 区块只归属一个视图；首区块固定随“当前状态”呈现。
+export const DRAWER_SECTION_TAB: Record<DrawerTailSection, DrawerTabKey> = {
+  control: "status",
+  result: "status",
+  verification: "status",
+  milestone: "status",
+  feedback: "status",
+  rawError: "status",
+  guidance: "status",
+  description: "content",
+  acceptance: "content",
+  history: "history",
+  events: "history",
+  jobs: "jobs",
+  deps: "deps",
+  agentPool: "deps",
+};
+
+/// 按视图分组 tail 区块，组内保持布局顺序。
+export function drawerTabSections(
+  layout: DrawerLayout,
+): Record<DrawerTabKey, DrawerTailSection[]> {
+  const grouped: Record<DrawerTabKey, DrawerTailSection[]> = {
+    status: [],
+    content: [],
+    history: [],
+    jobs: [],
+    deps: [],
+  };
+  for (const key of layout.tail) grouped[DRAWER_SECTION_TAB[key]].push(key);
+  return grouped;
+}
+
 /// 验收反馈是否存在：空白反馈不算反馈。
 export function hasVerifierFeedback(task: DrawerTaskInput): boolean {
   return (task.verifier_issues ?? []).some((issue) => issue.trim() !== "");
