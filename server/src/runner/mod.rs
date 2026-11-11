@@ -251,10 +251,7 @@ use self::common::{
     load_job, load_project, load_task, parsed_error, result_is_failure, role_label,
 };
 pub(crate) use self::executor::cleanup_task_artifacts;
-use self::executor::{
-    handle_executor_derive, handle_executor_failure, handle_executor_success,
-    validate_derive_request,
-};
+use self::executor::{handle_executor_failure, handle_executor_success};
 use self::lifecycle::{fail_runtime, finish_job, mark_archived_job, mark_canceled_job};
 use self::project::{
     handle_acceptance_failure, handle_project_acceptance, handle_report, handle_report_plan,
@@ -710,9 +707,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             }
             Some(raw) => match parse_result(&job.role, raw) {
                 Err(error) => Some(error),
-                Ok(ParsedResult::ExecutorDerive { tasks, .. }) => {
-                    validate_derive_request(state, &project, task.as_ref(), &tasks).await?
-                }
                 Ok(_) if review => crate::replan_review::validate_result(&state.db, &job, raw)
                     .await
                     .err(),
@@ -726,7 +720,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             if let Some(raw) = current_result.as_deref() {
                 if matches!(
                     parse_result(&job.role, raw),
-                    Ok(ParsedResult::ExecutorDone { .. } | ParsedResult::ExecutorDerive { .. })
+                    Ok(ParsedResult::ExecutorDone { .. })
                 ) {
                     protocol_error =
                         crate::resources::validate_delivery_artifacts(raw, &cwd, project.is_git())
@@ -1014,10 +1008,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     } else {
         None
     };
-    if matches!(
-        parsed,
-        Some(ParsedResult::ExecutorDone { .. } | ParsedResult::ExecutorDerive { .. })
-    ) {
+    if matches!(parsed, Some(ParsedResult::ExecutorDone { .. })) {
         let validation = crate::resources::validate_delivery_artifacts(
             result_text.as_deref().unwrap_or_default(),
             &cwd,
@@ -1206,18 +1197,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             return Ok(());
         }
     }
-    if status == JOB_STATUS_SUCCEEDED {
-        if let Some(ParsedResult::ExecutorDerive { tasks, .. }) = parsed.as_ref() {
-            if let Some(reason) =
-                validate_derive_request(state, &project, task.as_ref(), tasks).await?
-            {
-                status = JOB_STATUS_FAILED;
-                error = Some(reason);
-                parsed = None;
-            }
-        }
-    }
-
     if job.role == JOB_ROLE_EXECUTOR && status == JOB_STATUS_SUCCEEDED {
         match parsed.clone() {
             Some(ParsedResult::ExecutorReplan { reason }) => {
@@ -1234,88 +1213,6 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                     None,
                 )
                 .await?;
-                return Ok(());
-            }
-            Some(ParsedResult::ExecutorDerive { summary, tasks }) => {
-                let Some(task) = task.as_ref() else {
-                    return Err(anyhow!("派生命中缺少任务"));
-                };
-                let check = if project.is_git() {
-                    let _guard = state.git_lock.lock().await;
-                    validate_worktree_branch(&cwd, Some(task)).await?;
-                    validate_job_snapshot(&cwd, &job_dir).await
-                } else {
-                    Ok(())
-                };
-                if let Err(commit_error) = check {
-                    let error_text = format!("交付检查失败: {commit_error:#}");
-                    let transition = handle_executor_failure(
-                        state,
-                        &project,
-                        task,
-                        &error_text,
-                        &agent,
-                        domain::FailureKind::Task,
-                    )
-                    .await;
-                    let finished = finish_job(
-                        state,
-                        &job,
-                        JOB_STATUS_FAILED,
-                        result_text,
-                        &run,
-                        Some(&error_text),
-                        None,
-                    )
-                    .await?;
-                    if finished {
-                        transition?;
-                    }
-                    return Ok(());
-                }
-                if let Err(error) = crate::resources::settle_artifacts(
-                    state,
-                    &project,
-                    &job,
-                    &cwd,
-                    result_text.as_deref().unwrap_or_default(),
-                )
-                .await
-                {
-                    finish_job(
-                        state,
-                        &job,
-                        JOB_STATUS_FAILED,
-                        result_text,
-                        &run,
-                        Some(&format!("工作区交付检查未通过：{error:#}")),
-                        None,
-                    )
-                    .await?;
-                    crate::resources::block_workspace(
-                        state,
-                        &project,
-                        &job,
-                        &format!("工作区交付检查未通过：{error:#}"),
-                    )
-                    .await?;
-                    return Ok(());
-                }
-                let transition =
-                    handle_executor_derive(state, &project, task, &summary, &tasks, &agent).await;
-                let finished = finish_job(
-                    state,
-                    &job,
-                    JOB_STATUS_SUCCEEDED,
-                    result_text,
-                    &run,
-                    None,
-                    None,
-                )
-                .await?;
-                if finished {
-                    transition?;
-                }
                 return Ok(());
             }
             Some(ParsedResult::ExecutorDone { summary }) => {

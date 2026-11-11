@@ -72,7 +72,6 @@ function task(overrides: Partial<Task> = {}): Task {
     description: "任务描述",
     acceptance: ["验收项一"],
     deps: [],
-    parent_id: null,
     milestone: false,
     human_gate: null,
     forced_agent_id: null,

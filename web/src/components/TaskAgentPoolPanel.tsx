@@ -3,7 +3,7 @@ import type { Role, Task, TaskAgentPool } from "../types";
 import { api, errorMessage } from "../api";
 import { AgentPoolPanel } from "./AgentPoolPanel";
 
-/// 任务 Agent 池：从项目池对应角色派生，复用项目池的 AgentPoolPanel 交互。
+/// 任务 Agent 池：由项目池对应角色生成，复用项目池的 AgentPoolPanel 交互。
 export function TaskAgentPoolPanel({
   task,
   onRefresh,

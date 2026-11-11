@@ -58,39 +58,19 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
             JOB_ROLE_ACCEPTANCE => mock_project_acceptance(&context, &spec.cwd)?,
             JOB_ROLE_SUMMARY => mock_summary(&context),
             JOB_ROLE_REPLAN_REVIEW => {
-                let reviewer = context["replan_review"]["reviewer"]
-                    .as_str()
-                    .unwrap_or("planner");
-                let decision = std::env::var(if reviewer == "parent" {
-                    "DOMO_MOCK_PARENT_REPLAN_DECISION"
-                } else {
-                    "DOMO_MOCK_PLANNER_REPLAN_DECISION"
-                })
-                .unwrap_or_else(|_| "plan".into());
+                let decision = std::env::var("DOMO_MOCK_PLANNER_REPLAN_DECISION")
+                    .unwrap_or_else(|_| "plan".into());
                 if decision == "plan" {
-                    if reviewer == "parent" {
-                        let mut tasks = vec![
-                            serde_json::json!({"key": "T1.3", "title": "替代子任务", "description": "完成父任务范围内的剩余交付", "acceptance": ["产物存在"], "deps": []}),
-                        ];
-                        if std::env::var("DOMO_MOCK_PARENT_REPLAN_DEPENDENCIES").as_deref()
-                            == Ok("1")
-                        {
-                            tasks.push(serde_json::json!({"key": "T1.4", "title": "后继子任务", "description": "读取前置子任务成果并完成交付", "acceptance": ["产物存在"], "deps": ["T1.3"]}));
-                        }
-                        serde_json::json!({"kind": "plan", "goal": context["project"]["goal"], "summary": "mock 父任务局部替代方案",
-                            "tasks": tasks})
-                    } else {
-                        mock_replan_plan(
-                            &context,
-                            context["replan_review"]["request"]["reason"]
-                                .as_str()
-                                .unwrap_or("任务申请"),
-                        )
-                    }
+                    mock_replan_plan(
+                        &context,
+                        context["replan_review"]["request"]["reason"]
+                            .as_str()
+                            .unwrap_or("任务申请"),
+                    )
                 } else {
                     serde_json::json!({"kind": "replan_review", "decision": decision,
                         "resume_stage": std::env::var("DOMO_MOCK_REVIEW_RESUME_STAGE").ok(),
-                        "reason": format!("mock {reviewer} 审批决策"), "guidance": "核对固定输入与权限；缺少资源时等待补齐，不降低验收标准"})
+                        "reason": "mock 规划者审批决策", "guidance": "核对固定输入与权限；缺少资源时等待补齐，不降低验收标准"})
                 }
             }
             other => return Err(anyhow!("mock 不支持角色 {other}")),
@@ -104,15 +84,11 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
         crate::git::commit_all(&spec.cwd, &format!("mock: {}", spec.job_id)).await?;
     }
     let mut result = attach_mock_usage(result, &context);
-    if matches!(result["kind"].as_str(), Some("done" | "derive")) {
-        let files = if result["kind"] == "derive" {
-            Vec::new()
-        } else {
-            vec![format!(
-                "domo_mock/{}.txt",
-                context["task"]["key"].as_str().unwrap_or("T1")
-            )]
-        };
+    if result["kind"].as_str() == Some("done") {
+        let files = vec![format!(
+            "domo_mock/{}.txt",
+            context["task"]["key"].as_str().unwrap_or("T1")
+        )];
         result["artifacts"] = serde_json::json!(files
             .iter()
             .map(|path| serde_json::json!({
@@ -672,47 +648,6 @@ fn mock_execute(context: &serde_json::Value, cwd: &Path) -> Result<serde_json::V
                 }));
             }
         }
-    }
-    if mock_switch_matches(context, "DOMO_MOCK_DERIVE_ONCE", key)
-        && take_once_marker(context, cwd, ".mock-derive-once")?
-    {
-        return Ok(serde_json::json!({
-            "kind": "derive",
-            "summary": "mock 执行者拆分任务，依赖关系由测试场景指定",
-            "tasks": [
-                {
-                    "key": "T1.1",
-                    "title": "并行子任务一",
-                    "description": "在 domo_mock/T1.1.txt 写入派生任务一的内容。",
-                    "acceptance": ["domo_mock/T1.1.txt 存在且包含 T1.1"],
-                    "deps": []
-                },
-                {
-                    "key": "T1.2",
-                    "title": "并行子任务二",
-                    "description": "在 domo_mock/T1.2.txt 写入派生任务二的内容。",
-                    "acceptance": ["domo_mock/T1.2.txt 存在且包含 T1.2"],
-                    "deps": if std::env::var("DOMO_MOCK_DERIVE_DEPENDENCIES").as_deref() == Ok("1") { vec!["T1.1"] } else { vec![] }
-                }
-            ]
-        }));
-    }
-    if mock_switch_matches(context, "DOMO_MOCK_INVALID_DERIVE_ONCE", key)
-        && take_once_marker(context, cwd, ".mock-invalid-derive-once")?
-    {
-        return Ok(serde_json::json!({
-            "kind": "derive",
-            "summary": "mock 非法派生请求",
-            "tasks": [
-                {
-                    "key": "T1.9",
-                    "title": "非法子任务",
-                    "description": "派生任务不允许依赖父任务。",
-                    "acceptance": ["非法请求应被拒绝"],
-                    "deps": ["T1"]
-                }
-            ]
-        }));
     }
     let deps: Vec<String> = task
         .get("deps")

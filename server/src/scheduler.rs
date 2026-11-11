@@ -876,7 +876,7 @@ async fn recompute_blocked(state: &AppState, project_id: &str) -> Result<()> {
     }
     // 阻塞原因优先指向需要人工处理的任务：阻塞中的任务（验收 gate、配置阻塞、
     // 尝试上限等）取等待原因或失败信息，其余任务只等依赖；否则项目原因会被
-    // “T2：等待前置任务：T1”这类派生等待覆盖，人看不出该做什么。
+    // “T2：等待前置任务：T1”这类等待覆盖，人看不出该做什么。
     let reason = pending_tasks
         .iter()
         .filter(|task| task.status.as_deref() == Some(STATUS_BLOCKED))
@@ -948,7 +948,7 @@ async fn choose_agent(
 }
 
 /// Pool ownership and queue ownership differ for control jobs: a child owns
-/// the request, but its parent owns the executor pool used for the decision.
+/// the request; the project planner owns the pool used for the decision.
 async fn choose_agent_for(
     state: &AppState,
     project: &ProjectRow,
@@ -1345,39 +1345,22 @@ async fn spawn_replan_review(
     {
         return Ok(None);
     }
-    let parent = if let Some(parent_id) = &request.reviewer_task_id {
-        let parent = sqlx::query_as::<_, TaskRow>("SELECT * FROM tasks WHERE id = ?")
-            .bind(parent_id)
-            .fetch_one(&state.db)
-            .await?;
-        if matches!(
-            parent.status.as_deref(),
-            Some(STATUS_PAUSED | STATUS_PAUSING | STATUS_CANCELED)
-        ) || task_has_running_job(&state.db, parent_id).await?
-        {
-            return Ok(None);
-        }
-        Some(parent)
-    } else {
-        None
-    };
-    // Serialize decisions by the same parent/planner, but do not wait for child
+    // Serialize decisions by the same planner, but do not wait for task
     // dependencies to complete: that would deadlock the request being reviewed.
-    let busy: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replan_requests WHERE project_id = ? AND reviewer_task_id IS ? AND state = 'running'")
-        .bind(&project.id).bind(&request.reviewer_task_id).fetch_one(&state.db).await?;
+    let busy: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM replan_requests WHERE project_id = ? AND state = 'running'",
+    )
+    .bind(&project.id)
+    .fetch_one(&state.db)
+    .await?;
     if busy > 0 {
         return Ok(None);
     }
-    let pool_role = if parent.is_some() {
-        ROLE_EXECUTOR
-    } else {
-        ROLE_PLANNER
-    };
     let choice = choose_agent_for(
         state,
         project,
-        pool_role,
-        parent.as_ref(),
+        ROLE_PLANNER,
+        None,
         JOB_ROLE_REPLAN_REVIEW,
         Some(&task),
     )
@@ -1438,13 +1421,8 @@ async fn spawn_replan_review(
         Some(&job_id),
         "job_queued",
         format!(
-            "任务 {} 的重规划审批已派发给{} {}{}",
+            "任务 {} 的重规划审批已派发给项目规划者 {}{}",
             task.key,
-            if parent.is_some() {
-                "父任务执行者"
-            } else {
-                "项目规划者"
-            },
             agent.name,
             yield_note(&choice.yielded)
         ),

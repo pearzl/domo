@@ -1,5 +1,4 @@
-use anyhow::{anyhow, Context, Result};
-use std::collections::HashSet;
+use anyhow::{Context, Result};
 
 use crate::domain::{self, now, FailureKind};
 use crate::events::emit;
@@ -7,7 +6,6 @@ use crate::models::*;
 use crate::state::AppState;
 use crate::transitions::Transitions;
 
-use super::common::{load_task, models_list_json, parse_json_list};
 use super::failure::{
     apply_agent_failure, failure_kind_label, has_usable_agent, task_pause_intent,
 };
@@ -57,136 +55,8 @@ pub(super) async fn handle_executor_success(
     Ok(())
 }
 
-pub(super) async fn validate_derive_request(
-    state: &AppState,
-    project: &ProjectRow,
-    task: Option<&TaskRow>,
-    tasks: &[domain::NormalizedTask],
-) -> Result<Option<String>> {
-    let Some(task) = task else {
-        return Ok(Some("执行作业缺少任务，无法派生".into()));
-    };
-    let active_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT key FROM tasks WHERE project_id = ? AND COALESCE(status, '') != ?",
-    )
-    .bind(&project.id)
-    .bind(STATUS_CANCELED)
-    .fetch_all(&state.db)
-    .await?;
-    let active_keys: HashSet<String> = active_keys.into_iter().collect();
-    Ok(
-        domain::validate_derive_scope(task.parent_id.is_some(), &active_keys, tasks)
-            .err()
-            .map(|reason| format!("派生请求不合法: {reason}")),
-    )
-}
-
-pub(super) async fn handle_executor_derive(
-    state: &AppState,
-    project: &ProjectRow,
-    task: &TaskRow,
-    summary: &str,
-    tasks: &[domain::NormalizedTask],
-    agent: &AgentRow,
-) -> Result<()> {
-    let transition = Transitions::lock(state).await;
-    let Some(parent) = transition.task_result(project, task).await? else {
-        return Ok(());
-    };
-    if parent.parent_id.is_some() {
-        return Err(anyhow!("派生任务不能再次派生"));
-    }
-    let pause = task_pause_intent(state, &parent.id).await?;
-
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let active_keys: Vec<String> = sqlx::query_scalar(
-        "SELECT key FROM tasks WHERE project_id = ? AND COALESCE(status, '') != ?",
-    )
-    .bind(&project.id)
-    .bind(STATUS_CANCELED)
-    .fetch_all(&mut *tx)
-    .await?;
-    let active_keys: HashSet<String> = active_keys.into_iter().collect();
-    domain::validate_derive_scope(false, &active_keys, tasks)
-        .map_err(|reason| anyhow!("{reason}"))?;
-    let max_seq: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM tasks WHERE project_id = ?")
-            .bind(&project.id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let max_queue: i64 =
-        sqlx::query_scalar("SELECT COALESCE(MAX(queue_order), 0) FROM tasks WHERE project_id = ?")
-            .bind(&project.id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let timestamp = now();
-    let mut child_keys = Vec::new();
-    for (index, child) in tasks.iter().enumerate() {
-        let task_id = domain::new_id("tsk");
-        sqlx::query(
-            "INSERT INTO tasks (id, project_id, seq, queue_order, key, title, description, \
-             acceptance, deps, parent_id, stage, status, attempts, rejections, verifier_issues, \
-             created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '[]', ?, ?)",
-        )
-        .bind(&task_id)
-        .bind(&project.id)
-        .bind(max_seq + (index + 1) as i64)
-        .bind(max_queue + (index + 1) as i64)
-        .bind(&child.key)
-        .bind(&child.title)
-        .bind(&child.description)
-        .bind(models_list_json(&child.acceptance))
-        .bind(models_list_json(&child.deps))
-        .bind(&parent.id)
-        .bind(TASK_STAGE_PENDING)
-        .bind(STATUS_QUEUED)
-        .bind(&timestamp)
-        .bind(&timestamp)
-        .execute(&mut *tx)
-        .await?;
-        crate::db::initialize_task_agents_tx(&mut tx, &task_id).await?;
-        child_keys.push(child.key.clone());
-    }
-    let mut deps = parse_json_list(&parent.deps);
-    for key in &child_keys {
-        if !deps.contains(key) {
-            deps.push(key.clone());
-        }
-    }
-    sqlx::query(
-        "UPDATE tasks SET deps = ?, stage = ?, status = ?, agent_id = ?, last_agent_id = NULL, \
-         last_error = NULL, attempts = 0, result_summary = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(models_list_json(&deps))
-    .bind(TASK_STAGE_PENDING)
-    .bind(pause.unwrap_or(STATUS_QUEUED))
-    .bind(&agent.id)
-    .bind(summary)
-    .bind(&timestamp)
-    .bind(&parent.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project.id),
-        Some(&parent.id),
-        "task_derived",
-        format!(
-            "任务 {} 派生 {} 个子任务：{}",
-            parent.key,
-            child_keys.len(),
-            child_keys.join(", ")
-        ),
-    )
-    .await;
-    Ok(())
-}
-
 pub(crate) async fn cleanup_task_artifacts(state: &AppState, project: &ProjectRow, task: &TaskRow) {
-    if let Err(error) = crate::artifacts::cleanup_task(state, project, task, false)
+    if let Err(error) = crate::artifacts::cleanup_task(state, project, task)
         .await
         .context("清理任务工作区失败")
     {
@@ -194,26 +64,6 @@ pub(crate) async fn cleanup_task_artifacts(state: &AppState, project: &ProjectRo
             task = %task.id,
             error = %format!("{error:#}"),
             "清理任务工作区失败"
-        );
-    }
-    let Some(parent_id) = task.parent_id.as_deref() else {
-        return;
-    };
-    let parent = match load_task(&state.db, parent_id).await {
-        Ok(Some(parent)) => parent,
-        _ => return,
-    };
-    if parent.stage != TASK_STAGE_COMPLETED {
-        return;
-    }
-    if let Err(error) = crate::artifacts::cleanup_task(state, project, &parent, false)
-        .await
-        .context("清理父任务工作区失败")
-    {
-        tracing::warn!(
-            task = %parent.id,
-            error = %format!("{error:#}"),
-            "清理父任务工作区失败"
         );
     }
 }

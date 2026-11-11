@@ -138,36 +138,6 @@ def main():
                 event["kind"] == "project_archived" for event in archived["events"]
             )
 
-            # 派生任务沿用普通任务规则：子任务顺序完成并独立验收。
-            server.restart(
-                {
-                    "DOMO_MOCK_DERIVE_ONCE": "1",
-                    "DOMO_MOCK_DERIVE_GOAL": "[derive-parent]",
-                    "DOMO_MOCK_DERIVE_KEY": "T1",
-                }
-            )
-            derive_id, _ = new_plain_project(
-                "plain-derive", "[derive-parent] 普通工作区派生子任务"
-            )
-            detail = wait_project(
-                derive_id,
-                lambda item: item["project"]["stage"] == "summarizing"
-                and bool(item["project"]["report"]),
-                "普通工作区派生链完成",
-            )
-            parent = next(task for task in detail["tasks"] if task["key"] == "T1")
-            children = [
-                task for task in detail["tasks"] if task["parent_id"] == parent["id"]
-            ]
-            assert children and all(child["stage"] == "completed" for child in children), children
-            for child in children:
-                assert any(job["task_id"] == child["id"] and job["role"] == "verifier"
-                           and job["status"] == "succeeded" for job in detail["jobs"]), child
-            assert parent["stage"] == "completed", parent
-            for child in children:
-                path = delivery / "plain-derive" / "domo_mock" / f"{child['key']}.txt"
-                assert path.is_file(), path
-
             print("普通工作区分析、串行执行、验收、交付与归档测试通过")
 
 

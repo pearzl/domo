@@ -179,7 +179,7 @@ pub(super) async fn archive_project(
         }
     }
     drop(transition);
-    if let Err(error) = crate::artifacts::cleanup_project(&state, &project, true).await {
+    if let Err(error) = crate::artifacts::cleanup_project(&state, &project).await {
         tracing::warn!(
             project = %id,
             error = %format!("{error:#}"),

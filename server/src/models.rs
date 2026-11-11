@@ -241,7 +241,7 @@ pub struct ProjectAgentPool {
     pub roles: Vec<ProjectRolePool>,
 }
 
-/// 任务专用 Agent 池：由项目 Agent 池对应角色快照派生，按任务独立维护。
+/// 任务专用 Agent 池：由项目 Agent 池对应角色快照生成，按任务独立维护。
 /// 任务只使用执行者与验收者两个角色；规划者始终使用项目池。
 #[derive(Debug, Clone, sqlx::FromRow)]
 #[allow(dead_code)]
@@ -431,7 +431,6 @@ pub struct TaskRow {
     pub description: String,
     pub acceptance: String,
     pub deps: String,
-    pub parent_id: Option<String>,
     pub milestone: i64,
     pub human_gate: Option<String>,
     pub forced_agent_id: Option<String>,
@@ -636,7 +635,6 @@ pub struct TaskView {
     pub description: String,
     pub acceptance: Vec<String>,
     pub deps: Vec<String>,
-    pub parent_id: Option<String>,
     pub milestone: bool,
     pub human_gate: Option<String>,
     pub forced_agent_id: Option<String>,
@@ -675,7 +673,6 @@ impl TaskView {
             description: row.description,
             acceptance: parse_string_list(&row.acceptance),
             deps: parse_string_list(&row.deps),
-            parent_id: row.parent_id,
             milestone: row.milestone != 0,
             human_gate: row.human_gate,
             forced_agent_id: row.forced_agent_id,

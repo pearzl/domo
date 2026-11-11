@@ -40,7 +40,10 @@ def domo_merge_candidate(context, cwd="."):
     branch = (context.get("task") or {}).get("branch")
     if not target or not branch:
         return None
-    head = context["merge_target"].get("candidate_branch") or ("domo-merge/" + context["task"]["key"])
+    scope = target.rsplit("/", 1)[-1]
+    head = context["merge_target"].get("candidate_branch") or (
+        "domo-merge/" + scope + "/" + context["task"]["key"]
+    )
     ident = ["-c", "user.name=test", "-c", "user.email=test@example.com"]
     def git(*args, check=True):
         return subprocess.run(["git", *ident, *args], cwd=cwd, check=check,

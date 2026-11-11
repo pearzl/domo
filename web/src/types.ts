@@ -296,7 +296,6 @@ export interface Task {
   description: string;
   acceptance: string[];
   deps: string[];
-  parent_id: string | null;
   milestone: boolean;
   human_gate: string | null;
   forced_agent_id: string | null;
@@ -544,7 +543,7 @@ export interface ArbitrationTask {
 export interface ArbitrationContext {
   decision_reason?: string | null;
   agent_guidance?: string | null;
-  replan_request?: { state: string; reviewer_task_id: string | null; reason: string } | null;
+  replan_request?: { state: string; reason: string } | null;
   project: {
     id: string;
     name: string;

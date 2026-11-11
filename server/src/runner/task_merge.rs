@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use super::worktree::TaskMergeTarget;
-use crate::domain::now;
+use crate::domain::{now, short_id};
 use crate::events::emit;
 use crate::git;
 use crate::models::*;
@@ -31,15 +31,21 @@ const PHASE_ROLLED_BACK: &str = "rolled_back";
 const PHASE_RECOVERY_REQUIRED: &str = "recovery_required";
 
 /// 验收者构建候选提交时使用的临时分支名；每轮重来都从目标分支重新创建。
-pub(crate) fn candidate_branch(task: &TaskRow) -> String {
-    format!("domo-merge/{}", task.key)
+///
+/// 分支属于仓库而不是项目：同一个仓库上可以同时有多个项目，任务 key 只在项目内
+/// 唯一。只按 key 命名会让两个项目的同名任务抢同一条候选分支，后到的验收者
+/// `switch -C` 会因“分支已被另一个工作树占用”而失败，交付因此卡在验收阶段。
+/// 命名方式与任务分支 `domo-task/<项目短标识>/...` 保持一致。
+pub(crate) fn candidate_branch(project_id: &str, task_key: &str) -> String {
+    format!("domo-merge/{}/{}", short_id(project_id), task_key)
 }
 
 /// 候选分支只在本次合入期间有意义，收口后删除，避免同名分支逐轮累积。
 async fn drop_candidate_branch(state: &AppState, project: &ProjectRow, task: &TaskRow) {
     let checkouts = paths::project_checkouts(&state.cfg.worktree_root, &project.id);
     let repo = paths::project_repo(&checkouts);
-    if let Err(error) = git::delete_branch(&repo, &candidate_branch(task)).await {
+    let candidate = candidate_branch(&project.id, &task.key);
+    if let Err(error) = git::delete_branch(&repo, &candidate).await {
         tracing::debug!(
             task = %task.key,
             error = %format!("{error:#}"),
@@ -512,4 +518,21 @@ fn new_operation_id() -> String {
 
 fn short(commit: &str) -> String {
     commit.chars().take(7).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::candidate_branch;
+
+    /// 同一个仓库上可以同时有多个项目，任务 key 只在项目内唯一。候选分支必须
+    /// 带项目作用域，否则两个项目的同名任务会抢同一条分支，后到的验收者
+    /// `switch -C` 失败，交付卡在验收阶段。
+    #[test]
+    fn candidate_branch_is_scoped_by_project() {
+        let first = candidate_branch("prj_aaaaaaaa1111", "T1");
+        let second = candidate_branch("prj_bbbbbbbb2222", "T1");
+        assert_eq!(first, "domo-merge/aaaaaaaa/T1");
+        assert_ne!(first, second);
+        assert_eq!(candidate_branch("prj_aaaaaaaa1111", "T1"), first);
+    }
 }

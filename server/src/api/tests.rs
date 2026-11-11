@@ -387,7 +387,7 @@ async fn result_scope_allows_draining_but_rejects_replaced_contracts() {
 }
 
 #[tokio::test]
-async fn terminal_state_guards_preserve_audit_and_family_cancellation() {
+async fn terminal_state_guards_preserve_audit() {
     let (state, root) = verification_test_state().await;
     sqlx::query("UPDATE tasks SET stage = 'completed', status = NULL WHERE id = 'tsk_a'")
         .execute(&state.db)
@@ -399,13 +399,12 @@ async fn terminal_state_guards_preserve_audit_and_family_cancellation() {
     .execute(&state.db)
     .await
     .is_err());
-    // Completed children may leave the effective plan with their whole family.
-    sqlx::query("UPDATE tasks SET status = 'canceled' WHERE id = 'tsk_a'")
+    sqlx::query("UPDATE tasks SET status = 'canceled' WHERE id = 'tsk_empty'")
         .execute(&state.db)
         .await
         .unwrap();
     assert!(
-        sqlx::query("UPDATE tasks SET status = NULL WHERE id = 'tsk_a'")
+        sqlx::query("UPDATE tasks SET status = NULL WHERE id = 'tsk_empty'")
             .execute(&state.db)
             .await
             .is_err()

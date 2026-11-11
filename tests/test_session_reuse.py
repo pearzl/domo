@@ -222,7 +222,7 @@ def main():
         assert entries[1]["resume"], entries[1]
         assert "thread-1" in entries[1]["args"], entries[1]
         assert "继续" in entries[1]["prompt"], entries[1]
-        assert "派生子任务" in entries[1]["prompt"], entries[1]
+        assert "## 执行要求" in entries[1]["prompt"], entries[1]
         assert "未能读取结果文件" in entries[1]["prompt"], entries[1]
         assert "当前有效的任务与输出契约" in entries[1]["prompt"], entries[1]
 
@@ -246,7 +246,7 @@ def main():
         assert entries[1]["resume"], entries[1]
         assert entries[1]["session"] == "session-1", entries[1]
         assert "继续" in entries[1]["prompt"], entries[1]
-        assert "派生子任务" in entries[1]["prompt"], entries[1]
+        assert "## 执行要求" in entries[1]["prompt"], entries[1]
         assert "未能读取结果文件" in entries[1]["prompt"], entries[1]
         assert "当前有效的任务与输出契约" in entries[1]["prompt"], entries[1]
 

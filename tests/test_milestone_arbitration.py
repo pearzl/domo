@@ -238,7 +238,7 @@ def main():
             t1 = task_by_key(rejected, "T1")
             assert t1["status"] == "queued", t1
             assert t1["human_gate"] is None, t1
-            assert t1["rejections"] == 0, "里程碑人工拒绝不计入验收退回次数"
+            assert t1["rejections"] == 1, "里程碑人工拒绝计入验收退回次数"
             assert "人工验收意见" in (t1["verifier_issues"] or [""])[-1], t1
             assert any(
                 event["kind"] == "milestone_rejected" for event in rejected["events"]

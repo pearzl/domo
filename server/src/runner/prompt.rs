@@ -6,12 +6,10 @@ use serde_json::json;
 use crate::git;
 use crate::models::*;
 use crate::paths;
-use crate::prompts::{
-    DependencyInfo, DerivedTaskInfo, PromptData, SummaryTaskInfo, TaskInfo, TaskStateInfo,
-};
+use crate::prompts::{DependencyInfo, PromptData, SummaryTaskInfo, TaskInfo, TaskStateInfo};
 use crate::state::AppState;
 
-use super::common::{load_task, parse_json_list};
+use super::common::parse_json_list;
 
 pub(super) async fn build_prompt_data(
     state: &AppState,
@@ -23,8 +21,6 @@ pub(super) async fn build_prompt_data(
     let mut dependencies = Vec::new();
     let mut task_info = None;
     let mut verifier_issues = Vec::new();
-    let mut derived_from = None;
-    let mut derived_tasks = Vec::new();
     if let Some(task) = task {
         let deps = parse_json_list(&task.deps);
         verifier_issues = parse_json_list(&task.verifier_issues);
@@ -45,31 +41,6 @@ pub(super) async fn build_prompt_data(
                     summary: row.result_summary.unwrap_or_default(),
                 });
             }
-        }
-        if let Some(parent_id) = &task.parent_id {
-            if let Some(row) = load_task(&state.db, parent_id).await? {
-                derived_from = Some(DependencyInfo {
-                    key: row.key.clone(),
-                    title: row.title.clone(),
-                    summary: row.result_summary.unwrap_or_default(),
-                });
-            }
-        }
-        let children = sqlx::query_as::<_, TaskRow>(
-            "SELECT * FROM tasks WHERE project_id = ? AND parent_id = ? ORDER BY seq ASC",
-        )
-        .bind(&project.id)
-        .bind(&task.id)
-        .fetch_all(&state.db)
-        .await?;
-        for row in children {
-            derived_tasks.push(DerivedTaskInfo {
-                key: row.key,
-                title: row.title,
-                stage: row.stage,
-                status: row.status,
-                summary: row.result_summary.unwrap_or_default(),
-            });
         }
         let verification_result: Option<String> = sqlx::query_scalar(
             "SELECT result FROM jobs WHERE task_id = ? AND role = 'verifier' AND status = 'succeeded' ORDER BY rowid DESC LIMIT 1")
@@ -159,10 +130,15 @@ pub(super) async fn build_prompt_data(
             JOB_ROLE_VERIFIER => {
                 let branch = task.and_then(|task| task.branch.clone());
                 if let Some(branch) = branch {
-                    let from = verifier_base_branch(state, project, task).await;
-                    git::diff_summary_between(&paths::project_repo(&checkouts), &from, &branch, 20)
-                        .await
-                        .unwrap_or_default()
+                    // 验收差异从任务分支的起点（项目交付分支）算起，不携带历史提交。
+                    git::diff_summary_between(
+                        &paths::project_repo(&checkouts),
+                        &project.branch,
+                        &branch,
+                        20,
+                    )
+                    .await
+                    .unwrap_or_default()
                 } else {
                     String::new()
                 }
@@ -223,19 +199,19 @@ pub(super) async fn build_prompt_data(
         None
     };
     // 验收者负责合入、执行者可能在冲突返工时合入目标分支，两者都要知道目标分支；
-    // 候选分支只在验收者构建候选提交时使用。父任务分支由任务结构决定。
+    // 候选分支只在验收者构建候选提交时使用。目标分支固定为项目交付分支。
     let merge_roles = job.role == JOB_ROLE_VERIFIER || job.role == JOB_ROLE_EXECUTOR;
     let (merge_target, merge_target_label, merge_branch) = if merge_roles && project.is_git() {
         match task {
-            Some(task) => match super::worktree::task_merge_target(state, project, task).await {
-                Ok(target) => (
-                    Some(target.branch.clone()),
+            Some(task) => {
+                let target = super::worktree::task_merge_target(state, project);
+                (
+                    Some(target.branch),
                     Some(target.label.to_string()),
                     (job.role == JOB_ROLE_VERIFIER)
-                        .then(|| super::task_merge::candidate_branch(task)),
-                ),
-                Err(_) => (None, None, None),
-            },
+                        .then(|| super::task_merge::candidate_branch(&project.id, &task.key)),
+                )
+            }
             None => (None, None, None),
         }
     } else {
@@ -260,8 +236,6 @@ pub(super) async fn build_prompt_data(
         project_branch: project.branch.clone(),
         task: task_info,
         dependencies,
-        derived_from,
-        derived_tasks,
         messages,
         verifier_issues,
         execution_error: job
@@ -329,29 +303,6 @@ async fn task_round_position(state: &AppState, task_id: &str, job_id: &str) -> O
         .map(|position| (position.round, position.dispatch))
 }
 
-/// Verifier diffs must start from the branch the task was cut from, not the
-/// project base. Otherwise the prompt carries every earlier project commit.
-async fn verifier_base_branch(
-    state: &AppState,
-    project: &ProjectRow,
-    task: Option<&TaskRow>,
-) -> String {
-    if let Some(parent_id) = task.and_then(|task| task.parent_id.as_deref()) {
-        let parent_branch: Option<String> =
-            sqlx::query_scalar("SELECT branch FROM tasks WHERE id = ? AND project_id = ?")
-                .bind(parent_id)
-                .bind(&project.id)
-                .fetch_one(&state.db)
-                .await
-                .ok()
-                .flatten();
-        if let Some(branch) = parent_branch {
-            return branch;
-        }
-    }
-    project.branch.clone()
-}
-
 pub(super) fn build_context(
     project: &ProjectRow,
     task: Option<&TaskRow>,
@@ -404,19 +355,11 @@ pub(super) fn build_context(
             "description": task.description,
             "acceptance": parse_json_list(&task.acceptance),
             "deps": parse_json_list(&task.deps),
-            "parent_id": task.parent_id,
             "stage": task.stage,
             "attempts": task.attempts,
             "rejections": task.rejections,
             "guidance": data.task.as_ref().map(|info| info.guidance.as_str()).unwrap_or(&task.guidance),
         })),
-        "parent_task": data.derived_from.as_ref().map(|parent| json!({
-            "key": parent.key, "title": parent.title, "summary": parent.summary,
-        })),
-        "derived_tasks": data.derived_tasks.iter().map(|task| json!({
-            "key": task.key, "title": task.title, "stage": task.stage,
-            "status": task.status, "summary": task.summary,
-        })).collect::<Vec<_>>(),
         "dependencies": data.dependencies.iter().map(|dep| json!({
             "key": dep.key, "title": dep.title, "summary": dep.summary,
         })).collect::<Vec<_>>(),

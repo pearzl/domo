@@ -11,7 +11,6 @@ export type DrawerTailSection =
   | "description"
   | "acceptance"
   | "feedback"
-  | "derive"
   | "deps"
   | "rawError"
   | "guidance"
@@ -90,7 +89,7 @@ export function drawerLayout(task: DrawerTaskInput): DrawerLayout {
   if (hasVerifierFeedback(task)) tail.push("feedback");
   // 执行与验收历史汇总逐轮执行与验收作业，回答“每一轮发生了什么”。
   tail.push("history");
-  tail.push("derive", "deps");
+  tail.push("deps");
 
   // 原始错误只保留一个默认收起的入口；有 gate 时由 gate 面板承载。
   if (!gateCarriesError && task.last_error) tail.push("rawError");

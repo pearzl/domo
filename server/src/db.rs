@@ -31,7 +31,7 @@ pub enum DbError {
 
 pub type DbResult<T> = std::result::Result<T, DbError>;
 
-/// 项目池覆盖全部三种角色；任务池只派生执行者与验收者，规划者始终用项目池。
+/// 项目池覆盖全部三种角色；任务池只展开执行者与验收者，规划者始终用项目池。
 pub const PROJECT_POOL_ROLES: &[&str] = &[ROLE_PLANNER, ROLE_EXECUTOR, ROLE_VERIFIER];
 pub const TASK_POOL_ROLES: &[&str] = &[ROLE_EXECUTOR, ROLE_VERIFIER];
 
@@ -157,7 +157,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     description TEXT NOT NULL,
     acceptance TEXT NOT NULL,
     deps TEXT NOT NULL,
-    parent_id TEXT,
     milestone INTEGER NOT NULL DEFAULT 0,
     human_gate TEXT,
     forced_agent_id TEXT,
@@ -186,7 +185,6 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, seq);
-CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(project_id, queue_order, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_tasks_key ON tasks(project_id, key);
 
@@ -288,7 +286,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     )
     .fetch_one(&pool)
     .await?;
-    if tables > 0 && version != 7 {
+    if tables > 0 && version != 8 {
         return Err(DbError::UnsupportedSchema);
     }
     sqlx::raw_sql(SCHEMA).execute(&pool).await?;
@@ -297,7 +295,7 @@ pub async fn connect(path: &Path) -> DbResult<SqlitePool> {
     crate::queue::initialize(&pool).await?;
     crate::replan_review::initialize(&pool).await?;
     seed_defaults(&pool).await?;
-    sqlx::raw_sql("PRAGMA user_version = 7")
+    sqlx::raw_sql("PRAGMA user_version = 8")
         .execute(&pool)
         .await?;
     Ok(pool)

@@ -33,7 +33,7 @@ function zoomAt(current: Viewport, zoom: number, x: number, y: number): Viewport
   return { x: x - (x - current.x) * ratio, y: y - (y - current.y) * ratio, zoom: next };
 }
 
-/// 任务 DAG 只读取任务的 deps、parent_id 与展示字段；选中任务通过回调整理，
+/// 任务 DAG 只读取任务的 deps 与展示字段；选中任务通过回调整理，
 /// 图本身不触发任何任务状态变更。
 /// 列间通道折线由 dagLayout 生成；视口平移与缩放独立于任务布局坐标。
 export function TaskDag({
@@ -278,29 +278,13 @@ export function TaskDag({
                 >
                   <path d="M 0 0 L 8 4 L 0 8 z" fill="#9aa7b8" />
                 </marker>
-                <marker
-                  id={`${markerId}-derived`}
-                  viewBox="0 0 8 8"
-                  markerWidth="8"
-                  markerHeight="8"
-                  refX="7"
-                  refY="4"
-                  orient="auto"
-                >
-                  <path d="M 0 0 L 8 4 L 0 8 z" fill="#b07a2a" />
-                </marker>
               </defs>
               {layout.edges.map((edge) => {
                 const related = relatedEdgeIds.has(edge.id);
                 const source = taskById.get(edge.from);
                 const target = taskById.get(edge.to);
-                const running = edge.kind === "dependency" && source?.stage === "completed" && target && isTaskRunning(target);
-                const classes = ["dag-edge"];
-                classes.push(
-                  edge.kind === "dependency"
-                    ? "dag-edge-dependency"
-                    : "dag-edge-derived",
-                );
+                const running = source?.stage === "completed" && target && isTaskRunning(target);
+                const classes = ["dag-edge", "dag-edge-dependency"];
                 if (highlightActive) {
                   classes.push(related ? "dag-edge-highlight" : "dag-edge-dimmed");
                 }
@@ -310,7 +294,7 @@ export function TaskDag({
                   <path
                     d={edge.path}
                     className={classes.join(" ")}
-                    markerEnd={`url(#${markerId}-${edge.kind})`}
+                    markerEnd={`url(#${markerId}-dependency)`}
                   />
                   {running ? <path d={edge.path} className={`dag-edge-flow${highlightActive && !related ? " dag-edge-dimmed" : ""}`} pathLength={100} style={taskMotionStyle(edge.to)} /> : null}
                   </Fragment>
@@ -318,16 +302,8 @@ export function TaskDag({
               })}
             </svg>
             {layout.nodes.map(({ task, x, y }) => {
-              const parent = task.parent_id
-                ? taskById.get(task.parent_id) ?? null
-                : null;
               const deps = task.deps.join(", ");
-              const meta = [
-                deps ? `依赖 ${deps}` : "无依赖",
-                parent ? `派生自 ${parent.key}` : "",
-              ]
-                .filter(Boolean)
-                .join(" · ");
+              const meta = deps ? `依赖 ${deps}` : "无依赖";
               const selected = task.id === selectedTaskId;
               const related = highlightActive && relatedNodeIds.has(task.id);
               const classes = ["dag-node"];
@@ -364,7 +340,6 @@ export function TaskDag({
                   <div className="dag-node-head">
                     <span className="dag-node-key">{task.key}</span>
                     <span className="dag-node-flags">
-                      {parent ? <Badge tone="info">派生</Badge> : null}
                       {task.milestone ? <Badge tone="warn">◆ 里程碑</Badge> : null}
                     </span>
                   </div>
@@ -389,10 +364,6 @@ export function TaskDag({
         <span className="dag-legend-item">
           <span className="dag-legend-line dag-legend-dependency" />
           依赖（前置 → 后继）
-        </span>
-        <span className="dag-legend-item">
-          <span className="dag-legend-line dag-legend-derived" />
-          派生（父 → 子）
         </span>
         <span className="dag-legend-item"><span className="dag-legend-line dag-legend-running" />运行路径</span>
         <span>任务按依赖层级排列，连线沿直角通道避让任务卡片；已取消任务不参与依赖图。</span>

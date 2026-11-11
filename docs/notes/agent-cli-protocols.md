@@ -181,7 +181,7 @@ DOMO 的活动字段是 `kind`、`text`、`tool`、`target`、`status`、`error`
 - 真实运行里，模型通过 `exec_command` 写入 `{"kind":"done","summary":"probe"}`，证明“提示词要求 + 可写作业目录”可以产出协议文件。
 - `result.json` 可携带 `usage` 对象；DOMO 既从 `AgentRun.usage` 取用量，也从结果 JSON 的 `usage` 取用量。字段名与 `UsageRecord` 一致：`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`reasoning_tokens`、`cost`、`duration_ms`。
 - DOMO 的结果解析允许 JSON 前后有说明文字或 `json` 代码围栏，但内容必须是合法 JSON 对象。
-- 退出码为 0 但没有 `result.json` 时，DOMO 在同一作业内最多追加 2 轮结果缺失续写提示，并提示执行者可以派生子任务；OpenCode 复用同一会话，其他支持会话的 Agent 优先复用会话。2 轮后仍缺少结果按协议失败结算并阻塞，不切换 Agent。
+- 退出码为 0 但没有 `result.json` 时，DOMO 在同一作业内最多追加 2 轮结果缺失续写提示，OpenCode 复用同一会话，其他支持会话的 Agent 优先复用会话。2 轮后仍缺少结果按协议失败结算并阻塞，不切换 Agent。
 - Codex 从首次运行的 `thread.started.thread_id` 取会话标识，继续轮次使用 `codex exec resume <thread_id>`。
 
 执行者角色的最小结果：
@@ -361,7 +361,7 @@ DOMO 的 CLI Agent 模板：
 - 若作业目录不在 `{cwd}` 内，命令模板必须带 `--add-dir "{job_dir}"`，否则 `Write` 可能被权限拒绝。
 - 结果协议与 Codex 共用同一套 DOMO 解析：执行者读 `kind`/`summary`/`reason`，验收者读 `pass`/`reason`/`issues`。
 - `result.json` 可带 `usage` 对象，字段与 `UsageRecord` 一致。CLI runner 不解析事件流；缺少该对象时用量记为未知，解析层读取事件流后可把汇总值填入 `AgentRun.usage`。
-- 退出码为 0 但没有 `result.json` 时，DOMO 在同一作业内最多追加 2 轮结果缺失续写提示，并提示执行者可以派生子任务；2 轮后仍缺少结果按协议失败结算并阻塞，不切换 Agent。
+- 退出码为 0 但没有 `result.json` 时，DOMO 在同一作业内最多追加 2 轮结果缺失续写提示，2 轮后仍缺少结果按协议失败结算并阻塞，不切换 Agent。
 - CodeBuddy 从首次运行的 `system/init.session_id` 取会话标识，继续轮次使用 `--resume <session_id>`。
 
 ### 2.9 失败判定规则

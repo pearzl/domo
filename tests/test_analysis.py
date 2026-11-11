@@ -259,7 +259,7 @@ def main():
                 assert "direct" not in roles, roles
                 for job in succeeded:
                     prompt = call("GET", f"/api/jobs/{job['id']}")["prompt"]
-                    expects_policy = job["role"] in ("analysis", "executor")
+                    expects_policy = job["role"] == "analysis"
                     assert prompt.count("## 任务粒度与分工") == int(expects_policy)
                     if expects_policy:
                         policy = prompt.split("## 任务粒度与分工\n", 1)[1].split(

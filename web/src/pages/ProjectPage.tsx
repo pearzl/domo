@@ -452,12 +452,12 @@ export function ProjectPage({
             </>
           ) : null}
           {archiveRefs.tasks.length > 0 ? (
-            <div className="derive-list">
+            <div className="archive-list">
               {archiveRefs.tasks.map((item) => (
-                <div className="derive-child" key={item.task_id}>
-                  <div className="derive-child-head">
+                <div className="archive-item" key={item.task_id}>
+                  <div className="archive-item-head">
                     <span className="task-key">{item.key}</span>
-                    <span className="derive-child-title">{item.title}</span>
+                    <span className="archive-item-title">{item.title}</span>
                     <Badge tone="muted">{item.tip.slice(0, 7)}</Badge>
                   </div>
                   <div className="muted mono">{item.reference}</div>

@@ -42,7 +42,6 @@ function task(index: number, completed: boolean): Task {
     description: "",
     acceptance: [],
     deps: [],
-    parent_id: null,
     milestone: false,
     human_gate: null,
     forced_agent_id: null,

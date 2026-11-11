@@ -17,7 +17,6 @@ function task(key: string, deps: string[] = []): Task {
     description: "",
     acceptance: [],
     deps,
-    parent_id: null,
     milestone: false,
     human_gate: null,
     forced_agent_id: null,

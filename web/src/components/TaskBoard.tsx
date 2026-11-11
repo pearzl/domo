@@ -75,7 +75,7 @@ export function TaskListShell({ children }: { children: ReactNode }) {
   return <div className="task-list">{children}</div>;
 }
 
-/// 依赖摘要：只列出依赖 key；派生、子任务与等待原因由 TaskRow 追加在第二行。
+/// 依赖摘要：只列出依赖 key；等待原因由 TaskRow 追加在第二行。
 export function depsText(task: Task): string {
   return task.deps.length ? `依赖 ${task.deps.join(", ")}` : "无依赖";
 }
@@ -107,7 +107,7 @@ export function TaskRow({
 }) {
   return (
     <div
-      className={`task-row ${selected ? "selected" : ""}${task.parent_id ? " task-row-derived" : ""}`}
+      className={`task-row ${selected ? "selected" : ""}`}
       data-running={isTaskRunning(task)}
       data-completed={justCompleted}
       style={taskMotionStyle(task.id)}
@@ -223,17 +223,7 @@ export function TaskList({
   const completed = useTaskCompletion(activeTasks);
   return (
     <TaskListShell>
-      {tasks.flatMap((task) => task.parent_id && tasks.some(parent => parent.id === task.parent_id) ? [] : [task, ...tasks.filter(child => child.parent_id === task.id)]).map((task) => {
-        const children = activeTasks.filter(
-          (item) => item.parent_id === task.id,
-        );
-        const childCompleted = children.filter(
-          (item) => item.stage === "completed",
-        ).length;
-        const waitingChildren =
-          children.length > 0 &&
-          task.stage === "pending" &&
-          childCompleted < children.length;
+      {tasks.map((task) => {
         const taskJobs = jobs.filter(job => job.task_id === task.id);
         const counts = [
           taskJobs.length
@@ -245,9 +235,6 @@ export function TaskList({
           .join(" · ");
         const deps = [
           depsText(task),
-          children.length ? `子任务 ${childCompleted}/${children.length}` : "",
-          waitingChildren ? "等待子任务" : "",
-          task.parent_id ? `派生自 ${activeTasks.find(parent => parent.id === task.parent_id)?.key ?? "父任务"}` : "",
           task.waiting_reason ?? "",
         ]
           .filter(Boolean)

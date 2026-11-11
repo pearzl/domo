@@ -139,13 +139,7 @@ pub(super) async fn accept_milestone(
                 .await?;
             return Err(ApiError::bad("任务缺少执行分支，无法完成人工验收"));
         }
-        let target = match crate::runner::task_merge_target(&state, &project, &task).await {
-            Ok(target) => target,
-            Err(error) => {
-                restore_milestone_gate_unlocked(&state, &task.id, &error.to_string()).await?;
-                return Err(ApiError::internal(error));
-            }
-        };
+        let target = crate::runner::task_merge_target(&state, &project);
         if let Some(delay) = std::env::var("DOMO_MOCK_MILESTONE_MERGE_DELAY_MS")
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
@@ -237,11 +231,7 @@ pub(super) async fn accept_milestone(
                     format!("：{note}")
                 },
                 if project.is_git() {
-                    if task.parent_id.is_some() {
-                        "，已合并到父任务分支"
-                    } else {
-                        "，已合并到项目交付分支"
-                    }
+                    "，已合并到项目交付分支"
                 } else {
                     "，普通工作区交付完成"
                 }
@@ -255,15 +245,7 @@ pub(super) async fn accept_milestone(
             Some(&task.id),
             "task_completed",
             if project.is_git() {
-                format!(
-                    "任务 {} 人工验收通过并合并到{}",
-                    task.key,
-                    if task.parent_id.is_some() {
-                        "父任务分支"
-                    } else {
-                        "项目交付分支"
-                    }
-                )
+                format!("任务 {} 人工验收通过并合并到项目交付分支", task.key)
             } else {
                 format!("任务 {} 人工验收通过，交付完成", task.key)
             },

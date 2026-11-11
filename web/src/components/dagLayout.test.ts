@@ -12,7 +12,7 @@ import {
 /// 但其余所有线段与折线点都要与任何节点矩形保持这段距离。
 const ENDPOINT_BUFFER = 6;
 
-function task(key: string, deps: string[] = [], parentId: string | null = null): Task {
+function task(key: string, deps: string[] = []): Task {
   return {
     id: `id-${key}`,
     project_id: "p1",
@@ -24,7 +24,6 @@ function task(key: string, deps: string[] = [], parentId: string | null = null):
     description: "",
     acceptance: [],
     deps,
-    parent_id: parentId,
     milestone: false,
     human_gate: null,
     forced_agent_id: null,
@@ -263,21 +262,6 @@ describe("layoutTaskDag 连线避让", () => {
         corridor > (middle?.y ?? 0) + DAG_NODE_HEIGHT + 4;
       expect(clearOfNode).toBe(true);
     }
-    expect(findIntersections(layout)).toEqual([]);
-  });
-
-  it("派生边（含跨回左侧）也不穿过节点矩形", () => {
-    const tasks = [
-      task("P"),
-      task("A", ["P"]),
-      task("C", ["A"]),
-      task("K", [], "id-C"),
-      task("L", [], "id-A"),
-    ];
-    const layout = layoutTaskDag(tasks);
-    const backward = layout.edges.filter((edge) => edge.kind === "derived");
-    expect(backward.length).toBe(2);
-    expect(backward.some((edge) => edge.routing === "channel")).toBe(true);
     expect(findIntersections(layout)).toEqual([]);
   });
 

@@ -24,7 +24,7 @@ async function renderDecision(state: string, actions: string[]) {
       attempts: 0, rejections: 0, last_error: null, failure_summary: null, milestone: false,
       human_gate: null, forced_agent_id: null, forced_agent_role: null },
     agents: [], jobs: [], actions,
-    replan_request: { state, reviewer_task_id: "parent", reason: "输入不一致" },
+    replan_request: { state, reason: "输入不一致" },
   } satisfies ArbitrationContext);
   await act(async () => {
     rendered = create(<ArbitrationPanel projectId="project"
@@ -42,7 +42,7 @@ describe("重规划决策呈现", () => {
         attempts: 0, rejections: 0, last_error: "长篇完整技术记录", failure_summary: null, milestone: false,
         human_gate: null, forced_agent_id: null, forced_agent_role: null },
       agents: [], jobs: [], actions: ["retry", "guide"], agent_guidance: "重跑完整矩阵", decision_reason: "真实设备不可达",
-      replan_request: { state: "waiting", reviewer_task_id: "parent", reason: "原始请求" },
+      replan_request: { state: "waiting", reason: "原始请求" },
     });
     await act(async () => {
       rendered = create(<ArbitrationPanel projectId="project" task={{ id: "task", status: "blocked", stage: "executing" } as Task}

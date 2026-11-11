@@ -25,7 +25,6 @@ function task(overrides: Partial<Task> = {}): Task {
     description: "",
     acceptance: [],
     deps: [],
-    parent_id: null,
     milestone: false,
     human_gate: null,
     forced_agent_id: null,
@@ -378,16 +377,6 @@ describe("replanSummary", () => {
     expect(summary.cancelKeys).toEqual(["T2", "T3"]);
     expect(summary.keepCount).toBe(1);
     expect(summary.keepKeys).toEqual(["T1"]);
-  });
-
-  it("未完成父任务的已完成派生子任务随整链取消", () => {
-    const summary = replanSummary([
-      task({ id: "parent", key: "T1", stage: "pending" }),
-      task({ id: "child", key: "T1.1", parent_id: "parent", stage: "completed" }),
-      task({ id: "done", key: "T2", stage: "completed" }),
-    ]);
-    expect(summary.cancelKeys).toEqual(["T1", "T1.1"]);
-    expect(summary.keepKeys).toEqual(["T2"]);
   });
 
   it("空任务列表两份清单为空", () => {

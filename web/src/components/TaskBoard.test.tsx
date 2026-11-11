@@ -23,8 +23,7 @@ function task(key: string, deps: string[] = []): Task {
     description: "",
     acceptance: [],
     deps,
-    parent_id: null,
-    milestone: false,
+      milestone: false,
     human_gate: null,
     forced_agent_id: null,
     forced_agent_role: null,
@@ -93,16 +92,6 @@ describe("任务面板表单与列表是平级容器", () => {
     expect(markup).not.toContain("onKeyDown");
   });
 
-  it("派生任务就近放在父任务后，保留原任务内容与顺序", () => {
-    const parent = task("T1");
-    const other = task("T2");
-    const child = { ...task("T1.1"), parent_id: parent.id };
-    const tasks = [parent, other, child];
-    const markup = renderToStaticMarkup(<TaskList tasks={tasks} activeTasks={tasks} selectedTaskId={null} onSelect={() => {}} agentName={() => "—"} queueIds={[]} archived={false} busy={false} onReorder={() => {}} />);
-    expect(markup.indexOf("打开 T1.1")).toBeLessThan(markup.indexOf("打开 T2 "));
-    expect(markup).toContain("派生自 T1");
-    expect(tasks.map(task => task.key)).toEqual(["T1", "T2", "T1.1"]);
-  });
   function renderPanel(addTaskOpen: boolean) {
     return renderToStaticMarkup(
       <TaskPanel

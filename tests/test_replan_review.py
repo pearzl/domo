@@ -109,51 +109,6 @@ def test_project_plan(root, repo):
         assert request_rows(root)[0]["state"] == "applied"
 
 
-def test_parent_plan(root, repo):
-    with Server(root, env={
-        "DOMO_MOCK_DERIVE_ONCE": "1", "DOMO_MOCK_DERIVE_KEY": "T1",
-        "DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1.1",
-        "DOMO_MOCK_REPLAN_REVIEW_DELAY_MS": "1500",
-        "DOMO_MOCK_PARENT_REPLAN_DEPENDENCIES": "1",
-    }) as server:
-        _, executor = configure(server)
-        project_id = create(server, repo, "[parallel] parent replaces children")
-        current = detail(server, project_id, lambda d: any(
-            e["kind"] == "task_replan_applied" for e in d["events"]
-        ), "parent family replanned without dependency deadlock")
-        assert generation(root, project_id) == 0
-        review = next(j for j in current["jobs"] if j["role"] == "replan_review")
-        assert review["agent_id"] == executor["id"]
-        context = json.loads((Path(current["project"]["workspace"]) / "jobs" / review["id"] / "context.json").read_text())
-        assert context["replan_review"]["reviewer"] == "parent"
-        # 控制作业的 cwd 在检出根内，不与作业目录重叠，管理面不在其祖先链上。
-        assert context["cwd"] != context["job_dir"]
-        assert "jobs" not in Path(context["cwd"]).parts
-        assert not any(t["status"] == "canceled" and not t["parent_id"] for t in current["tasks"])
-        current = detail(server, project_id, lambda d: d["project"]["report"] is not None, "local replacement completes")
-        parent = next(t for t in current["tasks"] if t["key"] == "T1")
-        old = next(t for t in current["tasks"] if t["key"] == "T1.1")
-        # 报告先落库、任务状态再收口，等到兄弟任务的状态清理完成再断言。
-        current = detail(server, project_id, lambda d: any(
-            t["key"] == "T1.2" and t["stage"] == "completed" and t["status"] is None
-            for t in d["tasks"]
-        ), "sibling keeps completed without a pending status")
-        sibling = next(t for t in current["tasks"] if t["key"] == "T1.2")
-        replacement = next(t for t in current["tasks"] if t["key"] == "T1.3")
-        assert old["status"] == "canceled"
-        assert sibling["stage"] == "completed" and sibling["status"] is None
-        assert replacement["parent_id"] == parent["id"]
-        successor = next(t for t in current["tasks"] if t["key"] == "T1.4")
-        assert successor["parent_id"] == parent["id"]
-        assert successor["deps"] == ["T1.3"]
-        assert "dep T1.3 was merged" in git(["show", f"{current['project']['branch']}:domo_mock/T1.4.txt"], repo)
-        for task in (replacement, successor):
-            assert any(j["task_id"] == task["id"] and j["role"] == "verifier" and j["status"] == "succeeded" for j in current["jobs"])
-        assert "T1.1" not in parent["deps"] and "T1.3" in parent["deps"]
-        assert len([j for j in current["jobs"] if j["role"] == "replan_review"]) == 1
-        assert len([j for j in current["jobs"] if j["role"] == "analysis"]) == 1
-
-
 def test_wait_and_retry(root, repo):
     env = {"DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1",
            "DOMO_MOCK_PLANNER_REPLAN_DECISION": "wait"}
@@ -230,22 +185,6 @@ def test_apply_crash(root, repo):
         assert all(t["artifacts_released_at"] for t in current["tasks"] if t["status"] == "canceled")
 
 
-def test_parent_reject(root, repo):
-    with Server(root, env={
-        "DOMO_MOCK_DERIVE_ONCE": "1", "DOMO_MOCK_DERIVE_KEY": "T1",
-        "DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1.1",
-        "DOMO_MOCK_PARENT_REPLAN_DECISION": "reject",
-    }) as server:
-        _, executor = configure(server)
-        project_id = create(server, repo, "[single] parent rejects")
-        current = detail(server, project_id, lambda d: d["project"]["report"] is not None, "parent guides child")
-        assert generation(root, project_id) == 0
-        assert not any(t["status"] == "canceled" for t in current["tasks"])
-        child = next(t for t in current["tasks"] if t["key"] == "T1.1")
-        assert "父任务决策" in child["guidance"]
-        assert next(j for j in current["jobs"] if j["role"] == "replan_review")["agent_id"] == executor["id"]
-
-
 def test_abandon_draft(root, repo):
     with Server(root, env={"DOMO_MOCK_REPLAN_ONCE": "1", "DOMO_MOCK_REPLAN_KEY": "T1"}) as server:
         configure(server)
@@ -270,10 +209,10 @@ def main():
         init_repo(repo)
         for name, test in [
             ("reject", test_planner_reject), ("project", test_project_plan),
-            ("parent", test_parent_plan), ("wait", test_wait_and_retry),
+            ("wait", test_wait_and_retry),
             ("manual", test_manual_plan), ("restart", test_review_restart),
             ("apply-crash", test_apply_crash),
-            ("parent-reject", test_parent_reject), ("abandon", test_abandon_draft),
+            ("abandon", test_abandon_draft),
         ]:
             root = temp / name
             root.mkdir()

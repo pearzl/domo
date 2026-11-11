@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""重规划等待旧作业静默、Git 交接与派生任务链测试。"""
+"""重规划等待旧作业静默与 Git 交接测试。"""
 
 import json
 from harness import Server, ensure_server_built, git, init_repo, run, temp_root, wait_for
@@ -10,12 +10,7 @@ def main():
         repo = temp / "repo"
         init_repo(repo)
         ensure_server_built()
-        env = {
-            "DOMO_MOCK_DELAY_MS": "450",
-            "DOMO_MOCK_DERIVE_ONCE": "1",
-            "DOMO_MOCK_DERIVE_GOAL": "[derive-parent]",
-            "DOMO_MOCK_DERIVE_KEY": "T1",
-        }
+        env = {"DOMO_MOCK_DELAY_MS": "450"}
         with Server(temp, env=env) as server:
             call = server.call
             for agent in call("GET", "/api/agents"):
@@ -116,58 +111,7 @@ def main():
                 event["kind"] == "plan_superseded" for event in detail["events"]
             )
 
-            # 任一未完成父任务会使整个派生链退出，已完成子任务不会伪称已交付。
-            derive_id = new_project(
-                "DerivedFamily", "[derive-parent] 派生父子链整体交接"
-            )
-            detail = wait_project(
-                derive_id,
-                lambda item: any(
-                    task["parent_id"] and task["stage"] == "completed"
-                    for task in item["tasks"]
-                ),
-                "派生子任务完成",
-            )
-            call("POST", f"/api/projects/{derive_id}/pause", {})
-            detail = wait_project(
-                derive_id,
-                lambda item: item["project"]["status"] == "paused",
-                "派生链暂停",
-            )
-            parent = next(task for task in detail["tasks"] if task["key"] == "T1")
-            children = [
-                task for task in detail["tasks"] if task["parent_id"] == parent["id"]
-            ]
-            assert any(child["stage"] == "completed" for child in children), children
-            request_replan(derive_id, "未完成父任务需要重规划")
-            call("POST", f"/api/projects/{derive_id}/resume", {})
-            detail = wait_applied(derive_id, "派生链重规划自动应用")
-            family = [
-                task
-                for task in detail["tasks"]
-                if task["id"] == parent["id"] or task["parent_id"] == parent["id"]
-            ]
-            assert all(task["status"] == "canceled" for task in family), family
-            analysis_job = sorted(
-                (job for job in detail["jobs"] if job["role"] == "analysis"),
-                key=lambda job: job["created_at"],
-            )[-1]
-            prompt = call("GET", f"/api/jobs/{analysis_job['id']}")["prompt"]
-            # 已完成子任务在重规划输入里作为当前状态出现，但不会随项目交付分支交付。
-            state = prompt.split("## 当前状态", 1)[1].split("\n## ", 1)[0]
-            assert all(child["key"] in state for child in children), state
-            for child in children:
-                if child["stage"] == "completed":
-                    result = run(
-                        ["git", "show", f"{detail['project']['branch']}:domo_mock/{child['key']}.txt"],
-                        cwd=repo,
-                        check=False,
-                    )
-                    assert result.returncode != 0, child
-                    archived = run(["git", "show", f"refs/domo-archive/heads/{child['branch']}:domo_mock/{child['key']}.txt"], cwd=repo, check=False)
-                    assert archived.returncode == 0, child
-
-            print("旧作业静默、Git 交接与派生任务链测试通过")
+            print("旧作业静默与 Git 交接测试通过")
 
 
 if __name__ == "__main__":

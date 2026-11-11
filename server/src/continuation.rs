@@ -52,9 +52,7 @@ pub async fn save(dir: &Path, record: &Checkpoint) -> Result<()> {
 
 pub fn valid_outcome(role: &str, raw: Option<&str>) -> bool {
     raw.is_some_and(|raw| match domain::parse_result(role, raw) {
-        Ok(
-            domain::ParsedResult::ExecutorDone { .. } | domain::ParsedResult::ExecutorDerive { .. },
-        ) => true,
+        Ok(domain::ParsedResult::ExecutorDone { .. }) => true,
         Ok(domain::ParsedResult::Verdict { .. }) => {
             domain::extract_json(raw).is_some_and(|v| v["evidence"].is_object())
         }

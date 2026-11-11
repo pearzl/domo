@@ -69,7 +69,6 @@ pub struct NormalizedTask {
 }
 
 pub const MAX_PLAN_TASKS: usize = 50;
-pub const MAX_DERIVED_TASKS: usize = 25;
 /// Consecutive project-acceptance failures that may trigger automatic
 /// replanning before the project waits for a human decision.
 pub const MAX_AUTO_ACCEPTANCE_REPLANS: i64 = 10;
@@ -98,10 +97,6 @@ pub enum ParsedResult {
         reason: String,
         guidance: String,
         resume_stage: Option<String>,
-    },
-    ExecutorDerive {
-        summary: String,
-        tasks: Vec<NormalizedTask>,
     },
     Verdict {
         pass: bool,
@@ -360,46 +355,21 @@ fn parse_executor_result(value: &Value) -> Result<ParsedResult, String> {
             },
         });
     }
-    if kind == Some("derive") {
-        let tasks_value = value
-            .get("tasks")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "派生结果缺少 tasks 数组".to_string())?;
-        let mut raw_tasks = Vec::new();
-        for item in tasks_value {
-            raw_tasks.push(PlanTask {
-                key: string_field(item, "key").unwrap_or_default(),
-                title: string_field(item, "title").unwrap_or_default(),
-                description: string_field(item, "description").unwrap_or_default(),
-                acceptance: string_array(item.get("acceptance")),
-                deps: string_array(item.get("deps").or_else(|| item.get("depends_on"))),
-            });
-        }
-        let tasks = validate_derive(raw_tasks)?;
-        return Ok(ParsedResult::ExecutorDerive {
-            summary: if reason.is_empty() {
-                "执行者请求派生子任务".into()
-            } else {
-                reason
-            },
-            tasks,
-        });
-    }
     let summary = string_field(value, "summary")
         .or_else(|| string_field(value, "result"))
         .unwrap_or_else(|| "执行完成".into());
     match kind {
         Some("done") => Ok(ParsedResult::ExecutorDone { summary }),
-        // 只接受 done、derive、replan；无法完成时由 replan 交上级判断，
+        // 执行结果只接受 done 和 replan；无法完成时由 replan 交上级判断，
         // 其他取值按任务执行失败重新派发，不能静默当作完成。
         other => Err(match (other, reason.trim().is_empty()) {
             (kind, false) => format!(
-                "执行结果 kind 必须是 done、derive 或 replan，实际为 {}：{}",
+                "执行结果 kind 必须是 done 或 replan，实际为 {}：{}",
                 kind.unwrap_or("缺失"),
                 reason.chars().take(200).collect::<String>()
             ),
             (kind, true) => format!(
-                "执行结果 kind 必须是 done、derive 或 replan，实际为 {}",
+                "执行结果 kind 必须是 done 或 replan，实际为 {}",
                 kind.unwrap_or("缺失")
             ),
         }),
@@ -817,108 +787,6 @@ fn next_task_number(used: &HashSet<String>) -> u128 {
         .unwrap_or(1)
 }
 
-pub fn validate_derive(raw_tasks: Vec<PlanTask>) -> Result<Vec<NormalizedTask>, String> {
-    if raw_tasks.is_empty() {
-        return Err("派生请求至少需要 1 个子任务".into());
-    }
-    if raw_tasks.len() > MAX_DERIVED_TASKS {
-        return Err(format!("单次派生最多支持 {MAX_DERIVED_TASKS} 个子任务"));
-    }
-    let mut tasks = Vec::new();
-    let mut used_keys = HashSet::new();
-    for raw in raw_tasks {
-        let key = raw.key.trim().to_string();
-        if key.is_empty() {
-            return Err("派生任务缺少 key".into());
-        }
-        if key.len() > 32 {
-            return Err(format!("派生任务 key 过长: {key}"));
-        }
-        if !used_keys.insert(key.clone()) {
-            return Err(format!("派生任务 key 重复: {key}"));
-        }
-        let title = raw.title.trim().to_string();
-        if title.is_empty() {
-            return Err(format!("派生任务 {key} 缺少标题"));
-        }
-        let description = raw.description.trim().to_string();
-        if description.is_empty() {
-            return Err(format!("派生任务 {key} 缺少描述"));
-        }
-        let acceptance: Vec<String> = raw
-            .acceptance
-            .into_iter()
-            .map(|item| item.trim().to_string())
-            .filter(|item| !item.is_empty())
-            .collect();
-        if acceptance.is_empty() {
-            return Err(format!("派生任务 {key} 缺少验收标准"));
-        }
-        let deps = normalize_deps(raw.deps);
-        tasks.push(NormalizedTask {
-            key,
-            title,
-            description,
-            acceptance,
-            deps,
-        });
-    }
-    validate_derived_dependencies(&tasks)?;
-    Ok(tasks)
-}
-
-/// A derivation is a closed DAG: references outside this batch (including the
-/// parent) would bypass its scope or create a parent/child dependency cycle.
-fn validate_derived_dependencies(tasks: &[NormalizedTask]) -> Result<(), String> {
-    let keys: HashSet<&str> = tasks.iter().map(|task| task.key.as_str()).collect();
-    for task in tasks {
-        for dep in &task.deps {
-            if dep == &task.key {
-                return Err(format!("派生任务 {} 不能依赖自身", task.key));
-            }
-            if !keys.contains(dep.as_str()) {
-                return Err(format!(
-                    "派生任务 {} 的 deps 引用了本批次以外的任务 {dep}",
-                    task.key
-                ));
-            }
-        }
-    }
-    detect_cycle(tasks)
-}
-
-pub fn validate_derive_scope(
-    parent_is_derived: bool,
-    active_keys: &HashSet<String>,
-    tasks: &[NormalizedTask],
-) -> Result<(), String> {
-    if parent_is_derived {
-        return Err("派生任务不能再次派生".into());
-    }
-    if tasks.is_empty() {
-        return Err("派生请求至少需要 1 个子任务".into());
-    }
-    if tasks.len() > MAX_DERIVED_TASKS {
-        return Err(format!("单次派生最多支持 {MAX_DERIVED_TASKS} 个子任务"));
-    }
-    let mut seen = HashSet::new();
-    for task in tasks {
-        if task.description.trim().is_empty() {
-            return Err(format!("派生任务 {} 缺少描述", task.key));
-        }
-        if task.acceptance.is_empty() {
-            return Err(format!("派生任务 {} 缺少验收标准", task.key));
-        }
-        if active_keys.contains(&task.key) {
-            return Err(format!("派生任务 key 已存在: {}", task.key));
-        }
-        if !seen.insert(task.key.clone()) {
-            return Err(format!("派生任务 key 重复: {}", task.key));
-        }
-    }
-    validate_derived_dependencies(tasks)
-}
-
 fn detect_cycle(tasks: &[NormalizedTask]) -> Result<(), String> {
     let map: HashMap<&str, &NormalizedTask> =
         tasks.iter().map(|task| (task.key.as_str(), task)).collect();
@@ -1003,14 +871,13 @@ pub fn classify_failure(reason: &str, process_failure: bool) -> FailureKind {
     // A successful process reports task content, not transport evidence. Source
     // references and business terminology must not affect provider backoff.
     if !process_failure {
-        // 执行结果只有 done、derive、replan；其他取值说明执行者没有完成交付，
+        // 执行结果只有 done 和 replan；其他取值说明执行者没有完成交付，
         // 按任务执行失败重新派发，而不是当作协议故障停住。
         if unknown_result_kind_error(reason) {
             return FailureKind::Task;
         }
         return if reason.starts_with("Agent 没有写 result.json")
             || reason.starts_with("结果协议不合法")
-            || reason.starts_with("派生请求不合法:")
         {
             FailureKind::Protocol
         } else {
@@ -1102,7 +969,7 @@ pub fn classify_job_failure(
     }
 }
 
-/// 执行结果只有 done、derive、replan；其他取值属于任务执行失败，不在同一
+/// 执行结果只有 done 和 replan；其他取值属于任务执行失败，不在同一
 /// 作业内继续追加纠错提示，直接按新作业重新派发。
 pub fn unknown_result_kind_error(error: &str) -> bool {
     error.contains("执行结果 kind 必须是")
@@ -1425,138 +1292,14 @@ mod tests {
         }
     }
 
-    fn derive_task(key: &str, deps: &[&str]) -> PlanTask {
-        PlanTask {
-            key: key.into(),
-            title: format!("派生 {key}"),
-            description: "完成派生子任务".into(),
-            acceptance: vec!["产物存在".into()],
-            deps: deps.iter().map(|v| v.to_string()).collect(),
-        }
-    }
-
     fn normalized(key: &str, deps: &[&str]) -> NormalizedTask {
         NormalizedTask {
             key: key.into(),
-            title: format!("派生 {key}"),
-            description: "完成派生子任务".into(),
+            title: format!("任务 {key}"),
+            description: "完成测试任务".into(),
             acceptance: vec!["产物存在".into()],
             deps: deps.iter().map(|v| v.to_string()).collect(),
         }
-    }
-
-    #[test]
-    fn parses_executor_derive_request() {
-        let raw = r#"{"kind":"derive","summary":"拆分","tasks":[
-            {"key":"T1.1","title":"a","description":"b","acceptance":["c"],"deps":[]},
-            {"key":"T1.2","title":"d","description":"e","acceptance":["f"],"deps":[" T1.1 ","T1.1",""]}
-        ]}"#;
-        match parse_result(ROLE_EXECUTOR, raw).unwrap() {
-            ParsedResult::ExecutorDerive { summary, tasks } => {
-                assert_eq!(summary, "拆分");
-                assert_eq!(tasks.len(), 2);
-                assert!(tasks[0].deps.is_empty());
-                assert_eq!(tasks[1].deps, vec!["T1.1"]);
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_derive_with_external_dependencies() {
-        let raw = r#"{"kind":"derive","summary":"拆分","tasks":[
-            {"key":"T1.1","title":"a","description":"b","acceptance":["c"],"deps":["T1"]}
-        ]}"#;
-        assert!(parse_result(ROLE_EXECUTOR, raw).is_err());
-    }
-
-    #[test]
-    fn derivation_rejects_self_dependency_cycles_and_external_references() {
-        let active = HashSet::from(["T1".to_string(), "T2".to_string()]);
-        for tasks in [
-            vec![derive_task("T1.1", &["T1.1"])],
-            vec![
-                derive_task("T1.1", &["T1.2"]),
-                derive_task("T1.2", &["T1.1"]),
-            ],
-            vec![derive_task("T1.1", &["T2"])],
-            vec![derive_task("T1.1", &["T1"])],
-            vec![derive_task("T1.1", &["missing"])],
-        ] {
-            let normalized: Vec<_> = tasks
-                .iter()
-                .map(|task| NormalizedTask {
-                    key: task.key.clone(),
-                    title: task.title.clone(),
-                    description: task.description.clone(),
-                    acceptance: task.acceptance.clone(),
-                    deps: task.deps.clone(),
-                })
-                .collect();
-            assert!(validate_derive_scope(false, &active, &normalized).is_err());
-            assert!(validate_derive(tasks).is_err());
-        }
-        let tasks = validate_derive(vec![
-            derive_task("T1.3", &["T1.1", "T1.2"]),
-            derive_task("T1.2", &["T1.1"]),
-            derive_task("T1.1", &[]),
-        ])
-        .unwrap();
-        assert!(validate_derive_scope(false, &active, &tasks).is_ok());
-    }
-
-    #[test]
-    fn rejects_derive_over_limit() {
-        let tasks: Vec<PlanTask> = (1..=MAX_DERIVED_TASKS + 1)
-            .map(|index| derive_task(&format!("T1.{index}"), &[]))
-            .collect();
-        assert!(validate_derive(tasks).is_err());
-    }
-
-    #[test]
-    fn rejects_derive_duplicate_keys() {
-        let tasks = vec![derive_task("T1.1", &[]), derive_task("T1.1", &[])];
-        assert!(validate_derive(tasks).is_err());
-    }
-
-    #[test]
-    fn rejects_derive_missing_fields() {
-        let mut missing_description = derive_task("T1.1", &[]);
-        missing_description.description.clear();
-        assert!(validate_derive(vec![missing_description]).is_err());
-
-        let mut missing_acceptance = derive_task("T1.2", &[]);
-        missing_acceptance.acceptance.clear();
-        assert!(validate_derive(vec![missing_acceptance]).is_err());
-
-        let mut missing_key = derive_task("", &[]);
-        missing_key.key.clear();
-        assert!(validate_derive(vec![missing_key]).is_err());
-    }
-
-    #[test]
-    fn rejects_derive_from_derived_task() {
-        let active: HashSet<String> = HashSet::new();
-        let error = validate_derive_scope(true, &active, &[normalized("T1.1", &[])]);
-        assert!(error.is_err());
-    }
-
-    #[test]
-    fn rejects_derive_key_collision_with_active_task() {
-        let active: HashSet<String> = ["T2".to_string()].into_iter().collect();
-        let error = validate_derive_scope(false, &active, &[normalized("T2", &[])]);
-        assert!(error.is_err());
-    }
-
-    #[test]
-    fn accepts_parallel_sibling_derivation() {
-        let active: HashSet<String> = ["T1".to_string()].into_iter().collect();
-        let result = validate_derive_scope(
-            false,
-            &active,
-            &[normalized("T1.1", &[]), normalized("T1.2", &[])],
-        );
-        assert!(result.is_ok());
     }
 
     #[test]

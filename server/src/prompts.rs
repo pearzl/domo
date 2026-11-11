@@ -1,7 +1,7 @@
 //! Prompt contracts for jobs. Every job receives an absolute result path and must
 //! write JSON there; stdout is captured for audit but is not the protocol channel.
 
-use crate::domain::{MAX_DERIVED_TASKS, MAX_PLAN_TASKS};
+use crate::domain::MAX_PLAN_TASKS;
 use crate::models::{
     MessageRow, JOB_ROLE_ACCEPTANCE, JOB_ROLE_ANALYSIS, JOB_ROLE_EXECUTOR, JOB_ROLE_REPLAN_REVIEW,
     JOB_ROLE_SUMMARY, JOB_ROLE_VERIFIER, REPLAN_SOURCE_ACCEPTANCE, REPLAN_SOURCE_EXECUTOR,
@@ -43,15 +43,6 @@ pub struct TaskStateInfo {
 }
 
 #[derive(Debug, Clone)]
-pub struct DerivedTaskInfo {
-    pub key: String,
-    pub title: String,
-    pub stage: String,
-    pub status: Option<String>,
-    pub summary: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct PromptData {
     pub role: String,
     pub project_id: String,
@@ -64,8 +55,6 @@ pub struct PromptData {
     pub project_branch: String,
     pub task: Option<TaskInfo>,
     pub dependencies: Vec<DependencyInfo>,
-    pub derived_from: Option<DependencyInfo>,
-    pub derived_tasks: Vec<DerivedTaskInfo>,
     pub messages: Vec<MessageRow>,
     pub verifier_issues: Vec<String>,
     pub execution_error: Option<String>,
@@ -224,7 +213,7 @@ fn contract_context(data: &PromptData, contract: &serde_json::Value) -> String {
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]));
             snapshot["note"] = serde_json::json!(
-                "任务描述与验收以任务章节为准；属于本契约的任务使用契约冻结版，派生任务使用任务记录。其他任务与重规划影响不注入。"
+                "任务描述与验收以任务章节为准；属于本契约的任务使用契约冻结版，其余任务使用任务记录。其他任务与重规划影响不注入。"
             );
         }
         JOB_ROLE_ACCEPTANCE => {
@@ -370,14 +359,13 @@ fn select_fields(value: &serde_json::Value, fields: &[&str]) -> serde_json::Valu
 
 fn replan_review_prompt(data: &PromptData) -> String {
     format!("## 决策要求\n\
-        审批固定上下文 reviewer=parent 时，你代表父任务执行者，只能重新安排该父任务的未完成子任务；reviewer=planner 时，你代表项目规划者，可以替换项目的未完成任务计划。\n\
+        你代表项目规划者，可以替换项目的未完成任务计划。\n\
         - 同意重规划时必须直接返回完整 kind=plan 方案：包含 summary、当前项目 goal、tasks（key/title/description/acceptance/deps）；不能只返回 approve。\n\
-        - 父任务方案仅包含需要接续的子任务，最多 {MAX_DERIVED_TASKS} 个，deps 只能引用本批次子任务且必须无环；保留已完成子任务，不修改父任务目标或影响其他任务。父任务的分工方案由 DOMO 直接应用。\n\
-         - 规划者方案最多 {MAX_PLAN_TASKS} 个任务，保留已完成交付和当前目标、项目验收口径，确认方式见项目方案确认。\n\
+        - 规划者方案最多 {MAX_PLAN_TASKS} 个任务，保留已完成交付和当前目标、项目验收口径，确认方式见项目方案确认。\n\
         - reject：不需要重规划，必须提供可执行 guidance；resume_stage 可选 executing（修复实现）或 verifying（补充核验），省略时沿用请求的 resume_stage；不能仅要求重复尝试。\n\
           - 先依据当前现场与相关共享信息核实可复用条件；reject 可提供原计划内的准备或核验指导，不必更换计划。wait 用于确需外部补齐的输入、授权或环境，在 reason 中说明缺项、影响、处理方、具体操作与恢复入口；guidance 保留给后续 Agent 的执行要求；等待期间不自动重试。\n\
         - 不因单个局部问题推翻全项目；不能自行授予权限、宣称资源已补齐或降低验收口径。\n\
-        - 规划者方案保留项目 assumptions 和 acceptance，子任务验收标准分别写入 tasks[].acceptance。\n\
+        - 规划者方案保留项目 assumptions 和 acceptance，任务验收标准分别写入 tasks[].acceptance。\n\
         - 以审批固定上下文中的请求、当前任务状态和保留成果为决策输入，不修改或执行现有计划。\n{}{}", task_decomposition_rules(), confirmation_rules(data))
 }
 
@@ -683,14 +671,6 @@ fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
             );
         }
     }
-    if data.role == JOB_ROLE_EXECUTOR && data.derived_from.is_none() {
-        text.push_str("\n{\"kind\":\"derive\",\"summary\":\"分工依据及父任务已完成的工作\",\"tasks\":[{\"key\":\"T1.1\",\"title\":\"标题\",\"description\":\"目标和边界\",\"acceptance\":[\"验收标准\"],\"deps\":[]}]}");
-        if !plain_workspace(data) {
-            text.push_str(
-                "\n派生结果也按成功交付处理：先提交父任务分支上的已完成工作，再返回分工；DOMO 不会代为提交。",
-            );
-        }
-    }
     if data.role == JOB_ROLE_EXECUTOR {
         text.push_str("\n需要供用户查看、使用或后续任务直接引用的重要成果入口，可在结果中添加 artifacts 数组，最多 4 条，例如 [{\"path\":\"outputs/report.md\",\"format\":\"text/markdown\",\"verification\":\"核对报告结论与证据\"}]。path 为当前目录内已存在的文件或目录；不区分类型，format 与 verification 可省略。Git 成果必须在任务分支 HEAD 可达。按成果用途选择入口，不复制提交清单或枚举全部源码与测试；目录优先，重要单文件仍可独立登记。verification 说明检查方式；引用已执行结果时标明范围与证据，不当作当前文件持续有效的验收结论。无需登记时省略或填写 []。登记不表示验收通过。");
     }
@@ -793,17 +773,17 @@ fn planner_message_digest(content: &str) -> String {
     digest
 }
 
-/// One policy for initial plans, replacement plans and executor-owned delegation.
-/// These are planning criteria, not extra protocol fields or acceptance gates.
+/// One policy for initial plans and replacement plans. These are planning
+/// criteria, not extra protocol fields or acceptance gates.
 fn task_decomposition_rules() -> &'static str {
     "\n## 任务粒度与分工\n\
-         生成任务方案或派生分工时采用以下判据，不据此自行改写已确认任务。\n\
+         生成任务方案时采用以下判据，不据此自行改写已确认任务。\n\
          - 任务是独立执行并提交验收的工作单元，不是实现步骤。默认由一个执行者连续完成共享大量上下文、需要共同调整的工作，内部步骤写入 description；不只按文件、技术层或实现/测试/文档工序切分。\n\
          - 独立拆分应有具体收益：可实际并行、能隔离大块上下文、需要专门能力或权限边界，或能先形成有用的独立交付与风险判断。复杂、工作量大或涉及多个模块本身不足以分工；也不为减少任务数把不相关工作塞进一个巨型任务。\n\
          - 每项交接明确输入、输出、消费方与验证边界。优先形成可验证的完整能力；稳定接口、独立资料成果或技术验证结论也可独立交付，不要求所有任务端到端；局部替身通过不能代替完整集成。\n\
-         - 任务边界主要按上下文耦合、交接、验证与整合判断，不以工作区类型决定粒度。并行主要缩短实际经过时间，不自动提高质量或节省 Token；每个独立任务都有执行和独立验收成本，派生分工还需父任务整合并接受验收。\n\
+         - 任务边界主要按上下文耦合、交接、验证与整合判断，不以工作区类型决定粒度。并行主要缩短实际经过时间，不自动提高质量或节省 Token；每个独立任务都有执行和独立验收成本。\n\
          - 提交前检查能否合并：若相邻任务反复理解相同上下文，或结果要等后续接线才可验证，且无上述独立收益，合为同一任务的内部步骤；保留必要的授权边界、技术验证和全部验收要求，不自行扩大范围。\n\
-         - 方案或派生分工的 summary 简述主要分工收益与关键交接，不编造节省时长；description 写清各任务目标、内部步骤和交接边界，acceptance 检验交付结果，不仅确认步骤做过。\n"
+         - 方案的 summary 简述主要分工收益与关键交接，不编造节省时长；description 写清各任务目标、内部步骤和交接边界，acceptance 检验交付结果，不仅确认步骤做过。\n"
 }
 
 fn analysis_prompt(data: &PromptData) -> String {
@@ -983,53 +963,6 @@ fn executor_prompt(data: &PromptData) -> String {
     } else {
         clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
     };
-    let derivation = match &data.derived_from {
-        Some(parent) => format!(
-            "\n## 派生任务约束\n\
-             本任务是从父任务 {} {} 派生的子任务。完成工作后接受独立验收，{}。\n\
-             禁止再次派生新的子任务；如果任务仍然过于复杂，请在结果中说明失败原因或请求重新规划。\n",
-            parent.key,
-            parent.title,
-            if plain_workspace(data) {
-                "产物直接保留在普通工作区"
-            } else {
-                "从父任务分支检出，验收通过后由 DOMO 合回父任务分支；父任务整合并通过验收后才合入项目交付分支"
-            }
-        ),
-        None => String::new(),
-    };
-    let derived_children = if data.derived_tasks.is_empty() {
-        String::new()
-    } else {
-        let items = data
-            .derived_tasks
-            .iter()
-            .map(|child| {
-                let state = child.state_label();
-                format!(
-                    "- {} {}（{}）：{}",
-                    child.key,
-                    child.title,
-                    state,
-                    if child.summary.is_empty() {
-                        "尚无结果".to_string()
-                    } else {
-                        clip(&child.summary, MAX_TASK_SUMMARY_CHARS)
-                    }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!("\n## 派生子任务\n{items}\n")
-    };
-    let derive_rule = if data.derived_from.is_some() {
-        "禁止派生子任务；派生任务只能完成自身工作或请求重新规划。".to_string()
-    } else {
-        format!(
-            "先在当前任务内组织实现步骤；调查确认有独立边界且分工收益足以抵消交接、验收与整合成本时，可派生子任务。单次 1 到 {MAX_DERIVED_TASKS} 个，key 在活动任务中唯一，每个子任务写清描述与验收标准；summary 说明为何不由当前执行者直接继续、交接成果及父任务剩余整合责任，并保留已完成工作的说明。deps 只能引用本批次内子任务，允许兄弟子任务之间存在依赖，但禁止自依赖、缺失依赖和依赖环。不在 description 或 acceptance 中暗藏未声明的先后依赖。前置子任务经独立验收并交付到父任务工作区后再启动后继；跨子任务整合与最终核验由父任务在全部子任务完成后负责，父任务仍需接受验收。{}",
-            task_decomposition_rules()
-        )
-    };
     let merge_rules = if plain_workspace(data) {
         ""
     } else {
@@ -1037,25 +970,21 @@ fn executor_prompt(data: &PromptData) -> String {
     };
     format!(
         "## 执行轮次\n第 {} 轮，本轮第 {} 次执行。\n\
-         {}\
          \n## 任务\n{} - {}\n\n{}{}\n\
          \n## 当前执行指导\n{}\n\
          \n## 验收标准\n{}\n\
          \n## 前置任务（成果已在当前分支）\n{}\n\
           \n## 当前待处理反馈（必须逐条处理）\n{}\n\
-         {}\
          \n## 执行要求\n\
-         - 由你决定实现与核验方式，满足任务与验收标准；\n\
+         - 由你决定实现与核验方式，满足任务与验收标准；先在当前任务内组织实现步骤；\n\
          - 对当前反馈逐项修复并给出对应验证证据；发现字段、接口或文档不一致时检查任务范围内的全部同类定义，不只修补被点名的位置；\n\
-         - done：任务标准已满足，summary 面向用户和父任务，先说明交付了什么及查看入口，再说明实际自检、仍未覆盖的范围及后续工作；不把模块完成外推为整个项目完成。技术接口按需交给共享记录，逐项检查放证据或作业报告，以引用关联而不重复长日志；\n\
+         - done：任务标准已满足，summary 面向用户与后续任务，先说明交付了什么及查看入口，再说明实际自检、仍未覆盖的范围及后续工作；不把模块完成外推为整个项目完成。技术接口按需交给共享记录，逐项检查放证据或作业报告，以引用关联而不重复长日志；\n\
          - 能在当前职责和权限内完成的调查、资源准备、修复与核验，继续在本作业内处理；本轮无法完成时如实说明已做工作、剩余缺口及依据。\n\
-         - 经调查确认缺少自身无法补齐的输入、环境或授权，或事实前提、范围、约束需上级判断时，使用 replan 请求决策，不以重复请求替代上级判断。请求说明已完成工作、已核实的可复用条件、具体缺项、影响与处理建议。子任务交父任务执行者，普通任务交项目规划者；该入口不等于必须重规划，上级可指导继续、补充核验、等待条件或调整方案；\n\
+         - 经调查确认缺少自身无法补齐的输入、环境或授权，或事实前提、范围、约束需上级判断时，使用 replan 请求决策，不以重复请求替代上级判断。请求说明已完成工作、已核实的可复用条件、具体缺项、影响与处理建议；该入口不等于必须重规划，规划者可指导继续、补充核验、等待条件或调整方案；\n\
          {merge_rules}\
-         - 本作业只判断当前任务的完成情况，不承担其他任务或整个项目的进度判断。\n\
-         - {}\n",
+         - 本作业只判断当前任务的完成情况，不承担其他任务或整个项目的进度判断。\n",
         data.round,
         data.round_dispatch,
-        derivation,
         task.key,
         task.title,
         description,
@@ -1064,25 +993,7 @@ fn executor_prompt(data: &PromptData) -> String {
         acceptance,
         deps,
         issues,
-        derived_children,
-        derive_rule,
     )
-}
-
-impl DerivedTaskInfo {
-    fn state_label(&self) -> &str {
-        if self.status.as_deref() == Some(crate::models::STATUS_CANCELED) {
-            "已取消"
-        } else if self.stage == crate::models::TASK_STAGE_COMPLETED {
-            "已完成"
-        } else if self.status.as_deref() == Some(crate::models::STATUS_BLOCKED) {
-            "已阻塞"
-        } else if self.stage == crate::models::TASK_STAGE_EXECUTING {
-            "执行中"
-        } else {
-            "待执行"
-        }
-    }
 }
 
 fn verifier_prompt(data: &PromptData) -> String {
@@ -1143,7 +1054,7 @@ fn verifier_prompt(data: &PromptData) -> String {
              - DOMO 只做快进，不重建候选提交；候选提交不满足线性或不在目标分支之上时合入失败，任务不完成。\n",
             data.merge_target.as_deref().unwrap_or("（未知）"),
             data.merge_target_label.as_deref().unwrap_or("目标分支"),
-            data.merge_branch.as_deref().unwrap_or("domo-merge/<任务 key>"),
+            data.merge_branch.as_deref().unwrap_or("domo-merge/<项目短标识>/<任务 key>"),
         )
     };
     format!(
@@ -1475,8 +1386,6 @@ mod tests {
                 title: "前置任务".into(),
                 summary: "已完成".into(),
             }],
-            derived_from: None,
-            derived_tasks: Vec::new(),
             messages: vec![MessageRow {
                 id: "msg-1".into(),
                 project_id: "proj-1".into(),
@@ -1557,12 +1466,11 @@ mod tests {
     }
 
     #[test]
-    fn continuation_refreshes_current_contract_and_offers_derivation() {
+    fn continuation_refreshes_current_contract_and_task_state() {
         let mut data = sample_data(JOB_ROLE_EXECUTOR);
         data.verifier_issues = vec!["当前验收发现的缺陷".into()];
         let prompt = continuation(&data);
         assert!(prompt.contains("继续"));
-        assert!(prompt.contains("派生子任务"));
         assert!(prompt.contains(GUIDANCE));
         assert!(prompt.contains("当前验收发现的缺陷"));
         assert!(prompt.contains(RESULT_PATH));
@@ -1570,7 +1478,7 @@ mod tests {
 
         let verifier = continuation(&sample_data(JOB_ROLE_VERIFIER));
         assert!(verifier.contains("继续"));
-        assert!(!verifier.contains("派生子任务"));
+        assert!(!verifier.contains("任务粒度与分工"));
     }
 
     #[test]
@@ -1593,7 +1501,7 @@ mod tests {
     #[test]
     fn protocol_correction_and_manual_resume_keep_precise_diagnostics() {
         let mut data = sample_data(JOB_ROLE_EXECUTOR);
-        let reason = "派生任务 T1.5 的 deps 引用了本批次以外的任务 missing";
+        let reason = "结果协议不合法: 缺少 summary";
         data.execution_error = Some(reason.into());
         data.verifier_issues = vec!["仍需处理的验收反馈".into()];
         for prompt in [
@@ -1604,7 +1512,7 @@ mod tests {
             assert!(prompt.contains(RESULT_PATH));
             assert!(prompt.contains(GUIDANCE));
             assert!(prompt.contains("仍需处理的验收反馈"));
-            assert!(prompt.contains("允许兄弟子任务之间存在依赖"));
+            assert!(prompt.contains("先说明交付了什么及查看入口"));
             assert!(!prompt.contains("deps 为空"));
         }
     }
@@ -1697,9 +1605,6 @@ mod tests {
                 assert!(retry.ends_with(&prompt));
                 assert_eq!(retry.matches("## 交付契约").count(), 1);
                 assert_eq!(retry.matches("不得对外发布研究资料").count(), 1);
-                if role != JOB_ROLE_EXECUTOR {
-                    assert!(!retry.contains("派生子任务的 deps"));
-                }
             }
         }
     }
@@ -1766,18 +1671,6 @@ mod tests {
     }
 
     #[test]
-    fn canceled_child_is_not_presented_as_an_integration_success() {
-        let child = DerivedTaskInfo {
-            key: "T1.1".into(),
-            title: "child".into(),
-            stage: TASK_STAGE_COMPLETED.into(),
-            status: Some(crate::models::STATUS_CANCELED.into()),
-            summary: "历史执行结果".into(),
-        };
-        assert_eq!(child.state_label(), "已取消");
-    }
-
-    #[test]
     fn merge_assistance_has_scoped_git_authority_and_its_own_result_types() {
         let prompt = merge_prompt(
             "project",
@@ -1794,12 +1687,7 @@ mod tests {
         assert!(prompt.contains("不另行派发验收或确认"));
         assert!(prompt.contains(RESULT_PATH));
         assert!(prompt.contains("长命令进度"));
-        for unrelated in [
-            "skip_confirmation",
-            "commit_files",
-            "shared_updates",
-            "派生子任务",
-        ] {
+        for unrelated in ["skip_confirmation", "commit_files", "shared_updates"] {
             assert!(!prompt.contains(unrelated));
         }
     }
@@ -1920,7 +1808,7 @@ mod tests {
         }
         let data = sample_data(JOB_ROLE_EXECUTOR);
         let prompt = render(&data);
-        assert!(prompt.contains("summary 面向用户和父任务"));
+        assert!(prompt.contains("summary 面向用户与后续任务"));
         assert!(prompt.contains("不把模块完成外推为整个项目完成"));
         assert!(!prompt.contains("## 面向用户的报告"));
         let schema = result_schema(&data, None);
@@ -1979,12 +1867,7 @@ mod tests {
 
     #[test]
     fn executor_distinguishes_retry_from_owner_decision_for_missing_conditions() {
-        let mut data = sample_data(JOB_ROLE_EXECUTOR);
-        data.derived_from = Some(DependencyInfo {
-            key: "P".into(),
-            title: "父任务".into(),
-            summary: String::new(),
-        });
+        let data = sample_data(JOB_ROLE_EXECUTOR);
         let prompt = render(&data);
         assert!(prompt.contains("本轮无法完成时如实说明"));
         assert!(prompt.contains("使用 replan 请求决策"));
@@ -1995,18 +1878,6 @@ mod tests {
             crate::domain::parse_result(JOB_ROLE_EXECUTOR, raw),
             Ok(crate::domain::ParsedResult::ExecutorReplan { .. })
         ));
-    }
-
-    #[test]
-    fn derived_jobs_keep_workspace_and_protocol_responsibilities() {
-        let mut data = sample_data(JOB_ROLE_EXECUTOR);
-        data.workspace_type = crate::models::WORKSPACE_GIT.into();
-        let prompt = render(&data);
-        assert!(prompt.contains("由你在当前任务分支自行提交"));
-        assert!(prompt.contains("deps 只能引用本批次内子任务"));
-        assert!(prompt.contains("允许兄弟子任务之间存在依赖"));
-        assert!(prompt.contains("不在 description 或 acceptance 中暗藏未声明的先后依赖"));
-        assert!(prompt.contains("跨子任务整合与最终核验由父任务"));
     }
 
     #[test]
@@ -2079,7 +1950,7 @@ mod tests {
     }
 
     #[test]
-    fn decomposition_policy_covers_initial_replacement_and_parent_plans_once() {
+    fn decomposition_policy_covers_initial_and_replacement_plans_once() {
         for workspace in [crate::models::WORKSPACE_GIT, crate::models::WORKSPACE_PLAIN] {
             for mode in [CONFIRM_MANUAL, CONFIRM_AUTO] {
                 let mut data = sample_data(JOB_ROLE_ANALYSIS);
@@ -2090,15 +1961,6 @@ mod tests {
                 data.replan_source = Some(REPLAN_SOURCE_HUMAN.into());
                 variants.push(data.clone());
                 data.role = JOB_ROLE_REPLAN_REVIEW.into();
-                variants.push(data.clone());
-                data.role = JOB_ROLE_EXECUTOR.into();
-                data.derived_tasks.push(DerivedTaskInfo {
-                    key: "T1.1".into(),
-                    title: "可复用的前置成果".into(),
-                    stage: TASK_STAGE_COMPLETED.into(),
-                    status: None,
-                    summary: "保留现有成果".into(),
-                });
                 variants.push(data);
                 for data in variants {
                     let prompt = render(&data);
@@ -2134,7 +1996,7 @@ mod tests {
 
     #[test]
     fn decomposition_policy_is_workspace_independent_and_separates_time_from_quality_and_tokens() {
-        for role in [JOB_ROLE_ANALYSIS, JOB_ROLE_REPLAN_REVIEW, JOB_ROLE_EXECUTOR] {
+        for role in [JOB_ROLE_ANALYSIS, JOB_ROLE_REPLAN_REVIEW] {
             let mut data = sample_data(role);
             let git = render(&data);
             data.workspace_type = crate::models::WORKSPACE_PLAIN.into();
@@ -2152,37 +2014,17 @@ mod tests {
             for prompt in [git, plain] {
                 if role == JOB_ROLE_ANALYSIS {
                     assert!(prompt.contains("不因平台串行派发人为串联任务"));
-                } else if role == JOB_ROLE_EXECUTOR {
-                    assert!(prompt.contains("不在 description 或 acceptance 中暗藏"));
                 } else {
-                    assert!(prompt.contains("deps 只能引用本批次子任务且必须无环"));
-                    assert!(prompt.contains("不修改父任务目标或影响其他任务"));
+                    assert!(prompt.contains("保留已完成交付和当前目标"));
+                    assert!(prompt.contains("不因单个局部问题推翻全项目"));
                 }
             }
         }
     }
 
     #[test]
-    fn delegation_requires_a_boundary_and_keeps_parent_integration_responsibility() {
-        let prompt = render_role(JOB_ROLE_EXECUTOR);
-        assert!(prompt.contains("先在当前任务内组织实现步骤"));
-        assert!(prompt.contains("分工收益足以抵消交接、验收与整合成本"));
-        assert!(prompt.contains("为何不由当前执行者直接继续"));
-        assert!(prompt.contains("父任务剩余整合责任"));
-        assert!(prompt.contains("父任务仍需接受验收"));
-        assert!(!prompt.contains("任务仍复杂时可派生子任务"));
-
-        let mut child = sample_data(JOB_ROLE_EXECUTOR);
-        child.derived_from = Some(DependencyInfo {
-            key: "P".into(),
-            title: "父任务".into(),
-            summary: String::new(),
-        });
-        let child_prompt = render(&child);
-        assert!(!child_prompt.contains("## 任务粒度与分工"));
-        assert!(!child_prompt.contains("\"kind\":\"derive\""));
-        assert!(child_prompt.contains("禁止再次派生新的子任务"));
-        assert!(child_prompt.contains("接受独立验收"));
+    fn only_planning_roles_carry_decomposition_policy() {
+        assert!(!render_role(JOB_ROLE_EXECUTOR).contains("## 任务粒度与分工"));
         for role in [JOB_ROLE_VERIFIER, JOB_ROLE_ACCEPTANCE, JOB_ROLE_SUMMARY] {
             assert!(!render_role(role).contains("## 任务粒度与分工"), "{role}");
         }
@@ -2215,7 +2057,7 @@ mod tests {
     }
 
     #[test]
-    fn replan_and_derivation_headings_are_stable() {
+    fn replan_headings_and_executor_boundaries_are_stable() {
         let mut data = sample_data(JOB_ROLE_ANALYSIS);
         data.replan_reason = Some("原计划与仓库现状冲突".into());
         data.replan_source = Some("executor".into());
@@ -2233,28 +2075,6 @@ mod tests {
             "缺少重规划验收口径约束"
         );
 
-        let mut child = sample_data(JOB_ROLE_EXECUTOR);
-        child.derived_from = Some(DependencyInfo {
-            key: "T1".into(),
-            title: "父任务".into(),
-            summary: "进行中".into(),
-        });
-        let child_prompt = render(&child);
-        assert!(child_prompt.contains("## 派生任务约束"), "缺少派生约束标题");
-        assert!(child_prompt.contains("接受独立验收"), "缺少独立验收说明");
-        assert!(
-            child_prompt.contains("禁止再次派生新的子任务"),
-            "缺少禁止再次派生说明"
-        );
-
-        let mut parent = sample_data(JOB_ROLE_EXECUTOR);
-        parent.derived_tasks = vec![DerivedTaskInfo {
-            key: "T1.1".into(),
-            title: "子任务".into(),
-            stage: TASK_STAGE_COMPLETED.into(),
-            status: None,
-            summary: "已完成".into(),
-        }];
         let executor = render_role(JOB_ROLE_EXECUTOR);
         assert!(
             executor.contains("不承担其他任务或整个项目的进度判断"),
@@ -2263,17 +2083,6 @@ mod tests {
         assert!(
             !executor.contains("本批还有任务可以继续执行"),
             "执行者 replan 条件不应要求全局批次信息"
-        );
-
-        let parent_prompt = render(&parent);
-        assert!(
-            parent_prompt.contains("## 派生子任务"),
-            "缺少派生子任务标题"
-        );
-        assert!(parent_prompt.contains("T1.1"), "缺少子任务标识");
-        assert!(
-            parent_prompt.contains(&format!("1 到 {MAX_DERIVED_TASKS} 个")),
-            "缺少派生子任务数量上限"
         );
     }
 

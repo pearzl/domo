@@ -117,20 +117,9 @@ export function TaskDrawer({
     !archived && task.status === "blocked" && task.human_gate !== "milestone"
       ? latestFailedJobId(jobs)
       : null;
-  const children = detail.tasks.filter((item) => item.parent_id === task.id);
   // 后继由依赖声明反推：任何依赖本任务 key 的任务都要等它完成。
   const successors = detail.tasks.filter((item) => item.deps.includes(task.key));
   const taskEvents = (detail.events ?? []).filter((event) => event.task_id === task.id);
-  const parent = task.parent_id
-    ? detail.tasks.find((item) => item.id === task.parent_id) ?? null
-    : null;
-  const childCompleted = children.filter(
-    (item) => item.stage === "completed",
-  ).length;
-  const waitingChildren =
-    children.length > 0 &&
-    task.stage === "pending" &&
-    childCompleted < children.length;
   const guidanceDraft = useDraftValue(
     { projectId: task.project_id, taskId: task.id, field: "guidance" },
     task.guidance,
@@ -335,55 +324,6 @@ export function TaskDrawer({
       />
     </section>
   );
-  const deriveSection =
-    parent || children.length > 0 ? (
-      <section>
-        <h3>派生关系</h3>
-        {parent ? (
-          <>
-            <div className="kv">
-              <span>父任务</span>
-              <span>
-                {parent.key} {parent.title}
-              </span>
-            </div>
-            <p className="muted">
-              {isGit
-                ? "派生任务按验收要求推进，通过后合入项目交付分支；父任务负责整合子任务成果。"
-                : "派生任务按验收要求推进，产物保留在普通工作区；父任务负责整合子任务成果。"}
-            </p>
-          </>
-        ) : null}
-        {children.length > 0 ? (
-          <>
-            <div className="kv">
-              <span>子任务</span>
-              <span>
-                {childCompleted}/{children.length} 已完成
-                {waitingChildren ? "，父任务等待中" : ""}
-              </span>
-            </div>
-            <div className="derive-list">
-              {children.map((child) => (
-                <div className="derive-child" key={child.id}>
-                  <div className="derive-child-head">
-                    <span className="task-key">{child.key}</span>
-                    <span className="derive-child-title">{child.title}</span>
-                    <TaskStateBadge stage={child.stage} status={child.status} />
-                  </div>
-                  <div className="muted">
-                    <RichContent
-                      content={child.result_summary || child.last_error}
-                      emptyText="尚无结果"
-                    />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </>
-        ) : null}
-      </section>
-    ) : null;
   // 依赖与位置分层：依赖、排队位置与等待原因常显，其余字段折叠在“更多位置信息”中。
   const depsRow = (field: DepsField) => {
     const label = DEPS_FIELD_LABELS[field];
@@ -704,8 +644,6 @@ export function TaskDrawer({
         return <div key={key}>{acceptanceSection}</div>;
       case "feedback":
         return feedbackSection ? <div key={key}>{feedbackSection}</div> : null;
-      case "derive":
-        return deriveSection ? <div key={key}>{deriveSection}</div> : null;
       case "deps":
         return <div key={key}>{depsSection}</div>;
       case "rawError":
@@ -761,19 +699,11 @@ export function TaskDrawer({
                 {FAILURE_KIND_LABELS[task.last_failure_kind] ?? task.last_failure_kind}
               </Badge>
             ) : null}
-            {!resultFirst && task.parent_id ? (
-              <Badge tone="info">派生任务</Badge>
-            ) : null}
             {!resultFirst && task.milestone ? (
               <Badge tone="warn">里程碑 · 需人工验收</Badge>
             ) : null}
             {!resultFirst && layout.gateCarriesError ? (
               <Badge tone="danger">等待人工验收</Badge>
-            ) : null}
-            {!resultFirst && waitingChildren ? (
-              <Badge tone="warn">
-                等待子任务 {childCompleted}/{children.length}
-              </Badge>
             ) : null}
           </div>
           <div className="drawer-lead" data-lead={layout.lead}>

@@ -71,7 +71,7 @@ pub(super) async fn handle_verdict(
             block_task_after_merge_failure(state, project, task, &issue).await?;
             return Ok(());
         }
-        let target = task_merge_target(state, project, task).await?;
+        let target = task_merge_target(state, project);
         if current.milestone != 0 {
             let prepared = {
                 let _guard = state.git_lock.lock().await;
@@ -366,7 +366,7 @@ pub(crate) async fn handoff_merge_conflict_unlocked(
     agent_id: Option<&str>,
     job: Option<&JobRow>,
 ) -> Result<()> {
-    let target = task_merge_target(state, project, task).await?;
+    let target = task_merge_target(state, project);
     let files = if files.is_empty() {
         "（验收者未列出具体文件）".to_string()
     } else {

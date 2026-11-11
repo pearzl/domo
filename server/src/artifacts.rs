@@ -32,21 +32,16 @@ pub type ArtifactsResult<T> = std::result::Result<T, ArtifactsError>;
 
 pub const ARTIFACTS_RELEASING: &str = "releasing";
 
-/// Releases the worktree and branch of a merged or canceled task. A task with
-/// unfinished derived tasks keeps its integration checkout unless forced.
+/// Releases the worktree and branch of a merged or canceled task.
 /// Canceled tasks discard uncommitted work. Other dirty worktrees stay intact.
 pub async fn cleanup_task(
     state: &AppState,
     project: &ProjectRow,
     task: &TaskRow,
-    force: bool,
 ) -> ArtifactsResult<bool> {
     // 普通工作区的产物位于用户目录，不随任务完成回收。
     if !project.is_git() {
         return Ok(true);
-    }
-    if !force && has_unfinished_children(&state.db, &task.id).await? {
-        return Ok(false);
     }
 
     let workspace = PathBuf::from(&project.workspace);
@@ -177,11 +172,7 @@ pub async fn cleanup_task(
 /// Releases every task artifact together with the project checkout and branch.
 /// Job directories remain because they back the audit view of archived projects.
 /// Commits are preserved under `refs/domo-archive/`.
-pub async fn cleanup_project(
-    state: &AppState,
-    project: &ProjectRow,
-    force: bool,
-) -> ArtifactsResult<bool> {
+pub async fn cleanup_project(state: &AppState, project: &ProjectRow) -> ArtifactsResult<bool> {
     // 普通工作区归档保留产物与 `jobs` 审计记录，不执行 Git 引用操作。
     if !project.is_git() {
         return Ok(true);
@@ -206,7 +197,7 @@ pub async fn cleanup_project(
         if !release_pending(task.artifacts_released_at.as_deref()) {
             continue;
         }
-        if !cleanup_task(state, project, task, force).await? {
+        if !cleanup_task(state, project, task).await? {
             clean = false;
         }
     }
@@ -298,7 +289,7 @@ pub async fn cleanup_completed_tasks(
     .fetch_all(&state.db)
     .await?;
     for task in &tasks {
-        if let Err(error) = cleanup_task(state, project, task, false).await {
+        if let Err(error) = cleanup_task(state, project, task).await {
             tracing::warn!(
                 task = %task.id,
                 error = %format!("{error:#}"),
@@ -331,7 +322,7 @@ pub async fn recover(state: &AppState) {
         let Some(project) = project else {
             continue;
         };
-        if let Err(error) = cleanup_task(state, &project, task, false).await {
+        if let Err(error) = cleanup_task(state, &project, task).await {
             tracing::warn!(
                 task = %task.id,
                 error = %format!("{error:#}"),
@@ -346,7 +337,7 @@ pub async fn recover(state: &AppState) {
         .await
         .unwrap_or_default();
     for project in &archived {
-        if let Err(error) = cleanup_project(state, project, true).await {
+        if let Err(error) = cleanup_project(state, project).await {
             tracing::warn!(
                 project = %project.id,
                 error = %format!("{error:#}"),
@@ -364,19 +355,6 @@ fn project_repo(project: &ProjectRow) -> ArtifactsResult<PathBuf> {
         });
     }
     Ok(repo)
-}
-
-async fn has_unfinished_children(pool: &SqlitePool, task_id: &str) -> ArtifactsResult<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE parent_id = ? AND stage != ? \
-         AND COALESCE(status, '') != ?",
-    )
-    .bind(task_id)
-    .bind(TASK_STAGE_COMPLETED)
-    .bind(STATUS_CANCELED)
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
 }
 
 /// A task without a timestamp, or with the in-flight marker, still needs its
@@ -598,7 +576,7 @@ mod tests {
             "keep unless canceled",
         )
         .unwrap();
-        assert!(!cleanup_task(&state, &project, &task, true).await.unwrap());
+        assert!(!cleanup_task(&state, &project, &task).await.unwrap());
         assert!(task_worktree.join("uncommitted.txt").exists());
         sqlx::query("UPDATE tasks SET status = 'canceled' WHERE id = ?")
             .bind(&task.id)
@@ -607,14 +585,14 @@ mod tests {
             .unwrap();
         sqlx::query("INSERT INTO jobs (id, project_id, task_id, role, status, prompt, created_at) VALUES ('job_busy', 'prj_test', 'tsk_test', 'executor', 'running', '', ?)")
             .bind(&now).execute(&state.db).await.unwrap();
-        assert!(!cleanup_task(&state, &project, &task, true).await.unwrap());
+        assert!(!cleanup_task(&state, &project, &task).await.unwrap());
         assert!(task_worktree.exists(), "运行作业存在时不能丢弃现场");
         sqlx::query("UPDATE jobs SET status = 'failed' WHERE id = 'job_busy'")
             .execute(&state.db)
             .await
             .unwrap();
         // Read the persisted cancellation instead of trusting a stale task row.
-        assert!(cleanup_task(&state, &project, &task, true).await.unwrap());
+        assert!(cleanup_task(&state, &project, &task).await.unwrap());
         assert!(!task_worktree.exists());
         let (worktree, released_at, branch_ref): (Option<String>, Option<String>, Option<String>) =
             sqlx::query_as("SELECT worktree, artifacts_released_at, branch FROM tasks WHERE id = ?")
@@ -642,7 +620,7 @@ mod tests {
             .fetch_one(&state.db)
             .await
             .unwrap();
-        assert!(cleanup_task(&state, &project, &task, false).await.unwrap());
+        assert!(cleanup_task(&state, &project, &task).await.unwrap());
         let released_at: Option<String> =
             sqlx::query_scalar("SELECT artifacts_released_at FROM tasks WHERE id = ?")
                 .bind("tsk_test")
@@ -665,7 +643,7 @@ mod tests {
             .fetch_one(&state.db)
             .await
             .unwrap();
-        assert!(cleanup_task(&state, &project, &task, false).await.unwrap());
+        assert!(cleanup_task(&state, &project, &task).await.unwrap());
         assert!(!task_worktree.exists());
 
         let _ = std::fs::remove_dir_all(&root);

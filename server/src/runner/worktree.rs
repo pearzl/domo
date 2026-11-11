@@ -15,43 +15,16 @@ pub(crate) struct TaskMergeTarget {
     pub label: &'static str,
 }
 
-/// Children integrate into their parent's checkout; only root tasks publish to
-/// the project delivery branch. Recreating a checkout reuses its saved branch.
-pub(crate) async fn task_merge_target(
-    state: &AppState,
-    project: &ProjectRow,
-    task: &TaskRow,
-) -> Result<TaskMergeTarget> {
-    if let Some(parent_id) = &task.parent_id {
-        let parent =
-            sqlx::query_as::<_, TaskRow>("SELECT * FROM tasks WHERE id = ? AND project_id = ?")
-                .bind(parent_id)
-                .bind(&project.id)
-                .fetch_one(&state.db)
-                .await?;
-        if parent.stage == TASK_STAGE_COMPLETED || parent.status.as_deref() == Some(STATUS_CANCELED)
-        {
-            return Err(anyhow!("父任务已完成或取消，不能接收子任务成果"));
-        }
-        let branch = parent
-            .branch
-            .clone()
-            .ok_or_else(|| anyhow!("父任务缺少执行分支"))?;
-        let worktree = prepare_task_worktree(state, project, Some(&parent)).await?;
-        Ok(TaskMergeTarget {
-            worktree,
-            branch,
-            label: "父任务分支",
-        })
-    } else {
-        Ok(TaskMergeTarget {
-            worktree: paths::project_repo(&paths::project_checkouts(
-                &state.cfg.worktree_root,
-                &project.id,
-            )),
-            branch: project.branch.clone(),
-            label: "项目交付分支",
-        })
+/// Every task integrates into the project delivery branch. Recreating a
+/// checkout reuses its saved branch.
+pub(crate) fn task_merge_target(state: &AppState, project: &ProjectRow) -> TaskMergeTarget {
+    TaskMergeTarget {
+        worktree: paths::project_repo(&paths::project_checkouts(
+            &state.cfg.worktree_root,
+            &project.id,
+        )),
+        branch: project.branch.clone(),
+        label: "项目交付分支",
     }
 }
 
@@ -103,18 +76,7 @@ pub(super) async fn prepare_task_worktree(
         task.seq,
         slug(&task.key)
     );
-    let base_branch = if let Some(parent_id) = &task.parent_id {
-        sqlx::query_scalar::<_, Option<String>>(
-            "SELECT branch FROM tasks WHERE id = ? AND project_id = ?",
-        )
-        .bind(parent_id)
-        .bind(&project.id)
-        .fetch_one(&state.db)
-        .await?
-        .ok_or_else(|| anyhow!("父任务缺少执行分支，无法创建子任务工作区"))?
-    } else {
-        project.branch.clone()
-    };
+    let base_branch = project.branch.clone();
     {
         let _guard = state.git_lock.lock().await;
         if path.exists() {

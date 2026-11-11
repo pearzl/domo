@@ -554,7 +554,7 @@ async fn cleanup_current(state: &AppState, project_id: &str, generation: i64) {
     .unwrap_or_default();
     let mut complete = true;
     for task in tasks {
-        match crate::artifacts::cleanup_task(state, &project, &task, true).await {
+        match crate::artifacts::cleanup_task(state, &project, &task).await {
             Ok(true) => {}
             Ok(false) => complete = false,
             Err(error) => {
@@ -627,9 +627,9 @@ pub async fn cancel(state: &AppState, project_id: &str) -> Result<Option<Project
     .await?;
     let guidance =
         "用户已放弃替代方案，请沿用原任务，核对请求中提出的问题；不得把未应用的方案当作有效输入。";
-    sqlx::query("UPDATE tasks SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'queued' END, guidance = guidance || char(10) || ?, waiting_reason = NULL, last_error = NULL, updated_at = ? WHERE id IN (SELECT task_id FROM replan_requests WHERE project_id = ? AND reviewer_task_id IS NULL AND state IN ('planned', 'ready') AND ? LIKE '任务请求 ' || id || '：%')")
+    sqlx::query("UPDATE tasks SET status = CASE WHEN status IN ('paused', 'pausing') THEN status ELSE 'queued' END, guidance = guidance || char(10) || ?, waiting_reason = NULL, last_error = NULL, updated_at = ? WHERE id IN (SELECT task_id FROM replan_requests WHERE project_id = ? AND state IN ('planned', 'ready') AND ? LIKE '任务请求 ' || id || '：%')")
         .bind(guidance).bind(now()).bind(project_id).bind(&project.replan_reason).execute(&mut *tx).await?;
-    sqlx::query("UPDATE replan_requests SET state = 'resolved', guidance = ?, updated_at = ? WHERE project_id = ? AND reviewer_task_id IS NULL AND state IN ('planned', 'ready') AND ? LIKE '任务请求 ' || id || '：%'")
+    sqlx::query("UPDATE replan_requests SET state = 'resolved', guidance = ?, updated_at = ? WHERE project_id = ? AND state IN ('planned', 'ready') AND ? LIKE '任务请求 ' || id || '：%'")
         .bind(guidance).bind(now()).bind(project_id).bind(&project.replan_reason).execute(&mut *tx).await?;
     tx.commit().await?;
     emit(
@@ -655,21 +655,11 @@ pub(crate) fn partition_tasks(tasks: Vec<TaskRow>) -> TaskPartition {
         .into_iter()
         .filter(|task| task.status.as_deref() != Some(STATUS_CANCELED))
         .collect();
-    let mut canceled: HashSet<String> = active
+    let canceled: HashSet<String> = active
         .iter()
         .filter(|task| task.stage != TASK_STAGE_COMPLETED)
         .map(|task| task.id.clone())
         .collect();
-    // A child's delivery belongs to its family, not to the project branch.
-    for task in &active {
-        if task
-            .parent_id
-            .as_ref()
-            .is_some_and(|id| canceled.contains(id))
-        {
-            canceled.insert(task.id.clone());
-        }
-    }
     let (canceled_tasks, retained): (Vec<TaskRow>, Vec<TaskRow>) = active
         .into_iter()
         .partition(|task| canceled.contains(&task.id));

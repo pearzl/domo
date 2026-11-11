@@ -19,8 +19,6 @@ const CORRIDOR_SEPARATION = 10;
 /// 层间区段编号：-1 表示最左列左侧的空白边距。
 const LEFT_MARGIN_GAP = -1;
 
-export type DagEdgeKind = "dependency" | "derived";
-
 /** 折线顶点；只读二元组便于直接断言坐标。 */
 export type DagPoint = readonly [number, number];
 
@@ -47,7 +45,6 @@ export interface DagEdgeLayout {
   id: string;
   from: string;
   to: string;
-  kind: DagEdgeKind;
   path: string;
   /** 路径顶点：首点是源端口，末点是目标端口，中间是通道折线点。 */
   points: DagPoint[];
@@ -84,7 +81,6 @@ export interface DagLayout {
 interface EdgeSpec {
   from: Task;
   to: Task;
-  kind: DagEdgeKind;
 }
 
 interface PlannedEdge {
@@ -99,16 +95,14 @@ interface PlannedEdge {
   gaps: number[];
 }
 
-/// 布局只依赖任务的 deps 与 parent_id：取消的任务不进入图，缺失依赖被忽略，
+/// 布局只依赖任务的 deps：取消的任务不进入图，缺失依赖被忽略，
 /// 环内任务统一放到最右侧一列，保证布局计算在异常数据下仍能终止。
 /// 列分配只由依赖层级决定；连线在列间通道里折线行走，避让所有节点矩形。
 export function layoutTaskDag(tasks: Task[]): DagLayout {
   const active = tasks.filter((task) => task.status !== "canceled");
   const byKey = new Map<string, Task>();
-  const byId = new Map<string, Task>();
   for (const task of active) {
     byKey.set(task.key, task);
-    byId.set(task.id, task);
   }
 
   const resolvedDeps = new Map<string, Task[]>();
@@ -220,21 +214,16 @@ export function layoutTaskDag(tasks: Task[]): DagLayout {
 
   const specs: EdgeSpec[] = [];
   const seenEdges = new Set<string>();
-  const addSpec = (from: Task, to: Task, kind: DagEdgeKind) => {
-    const id = `${kind}:${from.id}->${to.id}`;
+  const addSpec = (from: Task, to: Task) => {
+    const id = `${from.id}->${to.id}`;
     if (seenEdges.has(id)) return;
     seenEdges.add(id);
-    specs.push({ from, to, kind });
+    specs.push({ from, to });
   };
   for (const task of active) {
     for (const dep of resolvedDeps.get(task.id) ?? []) {
-      addSpec(dep, task, "dependency");
+      addSpec(dep, task);
     }
-  }
-  for (const task of active) {
-    if (!task.parent_id) continue;
-    const parent = byId.get(task.parent_id);
-    if (parent) addSpec(parent, task, "derived");
   }
 
   const outgoingCount = new Map<string, number>();
@@ -258,17 +247,13 @@ export function layoutTaskDag(tasks: Task[]): DagLayout {
     outgoingCursor.set(spec.from.id, outIndex + 1);
     incomingCursor.set(spec.to.id, inIndex + 1);
 
-    const derived = spec.kind === "derived";
-    const derivedShift = derived ? -7 : 0;
     const startY =
       fromNode.y +
       DAG_NODE_HEIGHT / 2 +
-      derivedShift +
       anchorOffset(outIndex, outgoingCount.get(spec.from.id) ?? 1);
     const endY =
       toNode.y +
       DAG_NODE_HEIGHT / 2 +
-      derivedShift +
       anchorOffset(inIndex, incomingCount.get(spec.to.id) ?? 1);
 
     const span = toNode.level - fromNode.level;
@@ -283,7 +268,7 @@ export function layoutTaskDag(tasks: Task[]): DagLayout {
       endX = toNode.x;
       gaps = ascend(fromNode.level, toNode.level - 1);
     } else if (span <= -2) {
-      // 跨层（反向，例如派生关系跨回更左侧）：左侧出、右侧进。
+      // 跨层（反向）：左侧出、右侧进。
       startX = fromNode.x;
       endX = toNode.x + DAG_NODE_WIDTH;
       gaps = descend(fromNode.level - 1, toNode.level);
@@ -389,10 +374,9 @@ export function layoutTaskDag(tasks: Task[]): DagLayout {
     const path = polylinePath(points);
 
     edges.push({
-      id: `${plan.spec.kind}:${plan.spec.from.id}->${plan.spec.to.id}`,
+      id: `${plan.spec.from.id}->${plan.spec.to.id}`,
       from: plan.spec.from.id,
       to: plan.spec.to.id,
-      kind: plan.spec.kind,
       path,
       points,
       crossLevel: plan.span >= 2,

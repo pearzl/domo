@@ -2315,11 +2315,6 @@ small {
   border-color: var(--accent);
 }
 
-.task-row-derived {
-  margin-left: 14px;
-  border-left: 3px solid var(--line-strong);
-}
-
 .task-row-open {
   display: flex;
   flex-direction: column;
@@ -2962,20 +2957,10 @@ button.dag-fit-btn {
   stroke: #9aa7b8;
 }
 
-.dag-edge-derived {
-  stroke: #b07a2a;
-  stroke-dasharray: 6 5;
-  opacity: 0.85;
-}
-
 .dag-edge-highlight {
   stroke: var(--accent);
   stroke-width: 2.4;
   opacity: 1;
-}
-
-.dag-edge-derived.dag-edge-highlight {
-  stroke: #c26b00;
 }
 
 .dag-edge-dimmed {
@@ -3119,11 +3104,6 @@ button.dag-fit-btn {
   width: 26px;
   height: 0;
   border-top: 2px solid #9aa7b8;
-}
-
-.dag-legend-derived {
-  border-top-color: #b07a2a;
-  border-top-style: dashed;
 }
 
 .agent-pool-tabs {
@@ -4450,14 +4430,14 @@ button.event-job-title:hover:not(:disabled) {
   color: var(--muted);
 }
 
-.derive-list {
+.archive-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 10px;
 }
 
-.derive-child {
+.archive-item {
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #fcfdff;
@@ -4467,14 +4447,14 @@ button.event-job-title:hover:not(:disabled) {
   gap: 4px;
 }
 
-.derive-child-head {
+.archive-item-head {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
 
-.derive-child-title {
+.archive-item-title {
   font-weight: 600;
   flex: 1;
 }

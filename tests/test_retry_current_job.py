@@ -78,7 +78,7 @@ def run_case(server, root, workspace, paused, action):
     verification = call("GET", base + f"/tasks/{task_id}/verifications")["verifications"][-1]
     assert verification["passed"] is True, verification
     assert verification["execution_job_id"] == new_execution["id"], verification
-    assert verification["round"] == len(executions_after), verification
+    assert verification["round"] == before["tasks"][0]["rejections"] + 1, verification
     if action == "guide":
         assert "补齐结论后再提交" in call("GET", f"/api/jobs/{new_execution['id']}")["prompt"]
     call("POST", base + "/archive", {})

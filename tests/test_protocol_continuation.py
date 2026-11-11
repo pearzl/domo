@@ -63,9 +63,9 @@ if model == "task-failure":
 if model in ("invalid", "invalid-never"):
     if not marker.exists() or model == "invalid-never":
         marker.write_text("1", encoding="utf-8")
-        (job_dir / "result.json").write_text('{"kind":"derive","tasks":[{"key":"T1.9","title":"bad","description":"bad","acceptance":["bad"],"deps":["T1"]}]}', encoding="utf-8")
+        (job_dir / "result.json").write_text('{"kind":"done","summary":"bad","artifacts":[{"path":"domo_mock/T1.txt"}]}', encoding="utf-8")
         sys.exit(0)
-    assert "具体校验错误" in prompt and "本批次以外" in prompt and "T1.9" in prompt, prompt
+    assert "具体校验错误" in prompt and "domo_mock/T1.txt" in prompt, prompt
     artifact = pathlib.Path.cwd() / "domo_mock" / "T1.txt"
     artifact.parent.mkdir(parents=True, exist_ok=True)
     artifact.write_text("T1", encoding="utf-8")
@@ -247,7 +247,7 @@ def main():
         assert len(executor_entries) == 2, executor_entries
         assert executor_entries[0]["session"] == executor_entries[1]["session"], executor_entries
         assert "继续" in executor_entries[1]["prompt"], executor_entries[1]
-        assert "派生子任务" in executor_entries[1]["prompt"], executor_entries[1]
+        assert "## 执行要求" in executor_entries[1]["prompt"], executor_entries[1]
         assert "未能读取结果文件" in executor_entries[1]["prompt"], executor_entries[1]
 
         # 2. 最多 2 轮结果缺失续写后仍无结果：协议失败并阻塞，不切换 Agent。
@@ -318,7 +318,6 @@ def main():
                 (lambda item: bool(item["tasks"]) and item["tasks"][0]["status"] == "blocked") if blocked else None,
             )
             jobs = [job for job in detail["jobs"] if job["role"] == "executor"]
-            assert not any(task["parent_id"] for task in detail["tasks"]), detail["tasks"]
             calls = [entry for entry in entries if entry["role"] == "executor"]
             agent = next(agent for agent in detail["agents"] if agent["name"] == "Test Executor")
             assert agent["transient_failures"] == 0 and agent["cooldown_until"] is None, agent

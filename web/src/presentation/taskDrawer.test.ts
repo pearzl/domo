@@ -202,22 +202,20 @@ describe("drawerLayout 区块顺序", () => {
     );
   });
 
-  it("验收反馈位于验收标准之后，并先于派生与依赖信息", () => {
+  it("验收反馈位于验收标准之后，并先于依赖信息", () => {
     const layout = drawerLayout({ ...base, verifier_issues: ["需要补充边界"] });
     const feedback = layout.tail.indexOf("feedback");
     expect(feedback).toBeGreaterThan(layout.tail.indexOf("acceptance"));
-    expect(feedback).toBeLessThan(layout.tail.indexOf("derive"));
     expect(feedback).toBeLessThan(layout.tail.indexOf("deps"));
   });
 
-  it("执行与验收历史位于验收标准之后，且先于派生与依赖信息", () => {
+  it("执行与验收历史位于验收标准之后，且先于依赖信息", () => {
     for (const item of cases) {
       const layout = drawerLayout(item.input);
       expect(layout.tail.filter((entry) => entry === "history")).toHaveLength(1);
       expect(layout.tail.indexOf("history")).toBeGreaterThan(
         layout.tail.indexOf("acceptance"),
       );
-      expect(layout.tail.indexOf("history")).toBeLessThan(layout.tail.indexOf("derive"));
       expect(layout.tail.indexOf("history")).toBeLessThan(layout.tail.indexOf("deps"));
     }
   });
