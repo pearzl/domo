@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode, SyntheticEvent } from "react";
-import type { JobDetail, JobSummary } from "../types";
+import type { JobCheckpoint, JobDetail, JobHistory, JobSummary } from "../types";
 import { api, errorMessage } from "../api";
 import { SkeletonLines } from "./Skeleton";
 import { JobActivity } from "./JobActivity";
@@ -23,6 +23,38 @@ import {
 /// 作业记录默认只列出最近若干条；更早的记录通过“展开全部”显示。
 export const RECENT_JOB_LIMIT = 3;
 
+type Diagnosis = NonNullable<JobSummary["diagnostic"]>;
+
+const STOP_LABELS: Record<Diagnosis["stop"], string> = {
+  completed: "正常结束",
+  timeout: "运行超时",
+  stalled: "长时间无输出",
+  process_exit: "进程异常退出",
+  service_interrupted: "服务中断",
+  user_stopped: "人工停止",
+  launch_error: "启动或运行设施错误",
+};
+
+const DIAGNOSIS_LABELS: Record<Diagnosis["kind"], string> = {
+  network: "网络异常",
+  provider_transient: "供应商临时错误",
+  rate_limit: "限流",
+  authentication: "认证或权限",
+  quota: "余额或配额",
+  configuration: "配置错误",
+  session_unavailable: "原会话不可恢复",
+  context_limit: "上下文硬限制",
+  cli: "CLI 错误",
+  unknown: "未知原因",
+};
+
+const EVIDENCE_LABELS: Record<Diagnosis["evidence"], string> = {
+  supervisor: "DOMO 终止记录",
+  structured: "适配器结构化事件",
+  text: "文本推断，非确定结论",
+  unknown: "无可靠诊断",
+};
+
 export function JobDetailView({
   job,
   retryable = false,
@@ -41,6 +73,7 @@ export function JobDetailView({
   focusNonce?: number;
 }) {
   const [detail, setDetail] = useState<JobDetail | null>(null);
+  const [history, setHistory] = useState<JobHistory | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(job.status === "running" || focusNonce > 0);
@@ -65,6 +98,7 @@ export function JobDetailView({
     if (!open) return;
     let active = true;
     setDetail(null);
+    setHistory(null);
     setLoading(true);
     setError("");
     api
@@ -77,6 +111,15 @@ export function JobDetailView({
       })
       .finally(() => {
         if (active) setLoading(false);
+      });
+    // 继续前的留档只作为审计信息随作业详情一起取；读取失败不打断作业正文的呈现。
+    api
+      .getJobHistory(job.id)
+      .then((next) => {
+        if (active) setHistory(next);
+      })
+      .catch(() => {
+        if (active) setHistory({ runs: [], diagnostics: [] });
       });
     return () => {
       active = false;
@@ -150,12 +193,11 @@ export function JobDetailView({
               {pid ? ` · PID ${pid}` : ""}
              </div>
              {job.diagnostic ? <div className="job-meta">
-               上次结束：{{ completed: "正常结束", timeout: "运行超时", stalled: "长时间无输出", process_exit: "进程异常退出", service_interrupted: "服务中断", user_stopped: "人工停止", launch_error: "启动或运行设施错误" }[job.diagnostic.stop]}
-               {" · "}诊断：{{ network: "网络异常", provider_transient: "供应商临时错误", rate_limit: "限流", authentication: "认证或权限", quota: "余额或配额", configuration: "配置错误", session_unavailable: "原会话不可恢复", context_limit: "上下文硬限制", cli: "CLI 错误", unknown: "未知原因" }[job.diagnostic.kind]}
-               {" · "}依据：{{ supervisor: "DOMO 终止记录", structured: "适配器结构化事件", text: "文本推断，非确定结论", unknown: "无可靠诊断" }[job.diagnostic.evidence]}
+               上次结束：{STOP_LABELS[job.diagnostic.stop]}
+               {" · "}诊断：{DIAGNOSIS_LABELS[job.diagnostic.kind]}
+               {" · "}依据：{EVIDENCE_LABELS[job.diagnostic.evidence]}
                {job.diagnostic.code ? ` · ${job.diagnostic.code}` : ""}
              </div> : null}
-            <a href={`/api/jobs/${encodeURIComponent(job.id)}/history`} target="_blank" rel="noreferrer">查看继续前的历史输入、输出与费用记录</a>
             <div className="job-meta">
               用量：
               {job.usage_known
@@ -197,6 +239,7 @@ export function JobDetailView({
             {error ? <div className="error-box">{error}</div> : null}
             {detail ? <JobBlock title="结果" value={detail.result} /> : null}
             {detail ? <JobPrompt value={detail.prompt} /> : null}
+            {history ? <JobHistoryBlock history={history} /> : null}
           </div>
         ) : null}
       </details>
@@ -213,6 +256,74 @@ export function JobPrompt({ value }: { value: string | null }) {
       <RichContent content={value} />
     </details>
   );
+}
+
+/**
+ * 继续前的执行留档：同一作业被“继续”复用 id 后，上一次的提示词、结果与费用
+ * 只留在这里。没有留档时不占据任何位置。
+ */
+export function JobHistoryBlock({ history }: { history: JobHistory }) {
+  const runs = history.runs ?? [];
+  const checkpoints = history.diagnostics ?? [];
+  if (runs.length === 0 && checkpoints.length === 0) return null;
+  return (
+    <details className="job-history drawer-fold">
+      <summary>
+        {runs.length ? `继续前的执行记录（${runs.length} 次）` : "继续前的会话记录"}
+      </summary>
+      <p className="muted job-history-note">
+        同一作业被继续时沿用同一个作业号，作业列表只显示最近一次；更早的提示词、结果与费用留在这里备查。
+      </p>
+      {runs.length ? (
+        <ol className="job-runs">
+          {runs.map((run, index) => (
+            <li className="job-run" key={run.id}>
+              <div className="job-run-head">
+                <span className="job-run-index">第 {index + 1} 次</span>
+                {run.finished_at ? (
+                  <span className="muted">{formatTime(run.finished_at)}</span>
+                ) : null}
+                {run.cost != null ? (
+                  <span className="muted">费用 {formatCost(run.cost)}</span>
+                ) : null}
+                {run.snapshot?.error ? <Badge tone="danger">上次失败</Badge> : null}
+              </div>
+              {run.snapshot?.result ? (
+                <JobBlock title="结果" value={run.snapshot.result} />
+              ) : null}
+              {run.snapshot?.error ? (
+                <div className="error-box">
+                  <RichContent content={run.snapshot.error} />
+                </div>
+              ) : null}
+              <JobPrompt value={run.snapshot?.prompt ?? null} />
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {checkpoints.length ? (
+        <div className="job-meta job-history-checkpoints">
+          {checkpoints.map((checkpoint, index) => (
+            <div key={`${checkpoint.session}-${index}`}>
+              {checkpointSummary(checkpoint)}
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </details>
+  );
+}
+
+/// 会话检查点一句话：多少轮、能否继续、上次为什么结束。
+function checkpointSummary(checkpoint: JobCheckpoint): string {
+  const rounds = `${checkpoint.turns} 轮 · 协议 ${checkpoint.protocol_rounds} 轮`;
+  const eligible = checkpoint.eligible
+    ? "可继续"
+    : `不可继续${checkpoint.missing_rounds > 0 ? `（缺 ${checkpoint.missing_rounds} 轮记录）` : ""}`;
+  const stop = checkpoint.diagnostic
+    ? STOP_LABELS[checkpoint.diagnostic.stop]
+    : "未知";
+  return `会话检查点：${rounds} · ${eligible} · 上次结束：${stop}`;
 }
 
 /// 作业记录的可见切片：展开后返回全部，否则只取最近 limit 条（limit <= 0 视为不截断）。

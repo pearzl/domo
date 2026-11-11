@@ -9,6 +9,7 @@ import type {
   Health,
   JobActivity,
   JobDetail,
+  JobHistory,
   ProjectAgentPool,
   ProjectArchiveRefs,
   ProjectDetail,
@@ -262,6 +263,10 @@ export const api = {
     }>(`/api/projects/${id}/merge`, { method: "POST" }),
   getJob: (id: string) =>
     request<JobDetail>(`/api/jobs/${id}`, { cache: "no-store" }),
+  getJobHistory: (id: string) =>
+    request<JobHistory>(`/api/jobs/${encodeURIComponent(id)}/history`, {
+      cache: "no-store",
+    }),
   listEvents: (projectId?: string, after?: number) => {
     const params = new URLSearchParams();
     if (projectId) params.set("project_id", projectId);

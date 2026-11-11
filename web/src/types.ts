@@ -400,6 +400,46 @@ export interface JobDetail extends JobSummary {
   pid: number | null;
 }
 
+/** 继续前的一次执行留档：同一作业被“继续”复用后，上一次的输入、输出与费用归档在这里。 */
+export interface JobRunRecord {
+  id: number;
+  snapshot: {
+    prompt: string | null;
+    result: string | null;
+    stdout: string | null;
+    stderr: string | null;
+    error: string | null;
+    contract_id: number | null;
+  } | null;
+  cost: number | null;
+  finished_at: string | null;
+}
+
+/** 会话检查点：继续资格判定时落盘的轮次与上次结束原因。 */
+export interface JobCheckpoint {
+  session: string;
+  agent_kind: string;
+  turns: number;
+  missing_rounds: number;
+  protocol_rounds: number;
+  eligible: boolean;
+  diagnostic: {
+    stop: NonNullable<JobSummary["diagnostic"]>["stop"];
+    kind: NonNullable<JobSummary["diagnostic"]>["kind"];
+    evidence: NonNullable<JobSummary["diagnostic"]>["evidence"];
+    status: number | null;
+    code: string | null;
+    retry_after_ms: number | null;
+    message: string;
+  };
+}
+
+/** 继续前的历史：按时间升序的执行留档与会话检查点。 */
+export interface JobHistory {
+  runs: JobRunRecord[];
+  diagnostics: JobCheckpoint[];
+}
+
 /** 作业活动条目：助手消息、推理（思维链）、工具调用、步骤或纯文本行预览。 */
 export interface JobActivityItem {
   kind: "message" | "reasoning" | "tool" | "step" | "line";

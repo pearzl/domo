@@ -1,8 +1,15 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { JobActivity, JobActivityItem, JobSummary } from "./types";
+import type {
+  JobActivity,
+  JobActivityItem,
+  JobCheckpoint,
+  JobHistory,
+  JobSummary,
+} from "./types";
 import {
   JobDetailView,
+  JobHistoryBlock,
   JobPrompt,
   JobRecordList,
   RECENT_JOB_LIMIT,
@@ -265,13 +272,106 @@ describe("JobDetailView 折叠", () => {
     expect(markup).not.toContain("<details open");
     expect(markup).toContain("<summary>提示词（2 行）</summary>");
   });
-
   it("作业展开后结果与活动保持可达", () => {
     const markup = renderToStaticMarkup(
       <JobDetailView job={{ ...job(1), status: "running" }} />,
     );
     expect(markup).toContain("作业活动");
     expect(markup).not.toContain("原始输出");
+  });
+
+  it("继续前的历史不再跳转原始接口，改为页内折叠区块", () => {
+    const markup = renderToStaticMarkup(
+      <JobDetailView job={{ ...job(1), status: "running" }} />,
+    );
+    expect(markup).not.toContain("/history");
+    expect(markup).not.toContain('target="_blank"');
+  });
+});
+
+describe("JobHistoryBlock 继续前的执行记录", () => {
+  function run(id: number, error: string | null = null): JobHistory["runs"][number] {
+    return {
+      id,
+      snapshot: {
+        prompt: `PROMPT_${id}`,
+        result: `RESULT_${id}`,
+        stdout: "",
+        stderr: "",
+        error,
+        contract_id: 1,
+      },
+      cost: 0.25,
+      finished_at: "2026-01-10T10:00:00Z",
+    };
+  }
+
+  const checkpoint: JobCheckpoint = {
+    session: "s1",
+    agent_kind: "codex",
+    turns: 12,
+    missing_rounds: 0,
+    protocol_rounds: 8,
+    eligible: true,
+    diagnostic: {
+      stop: "process_exit",
+      kind: "cli",
+      evidence: "supervisor",
+      status: null,
+      code: null,
+      retry_after_ms: null,
+      message: "",
+    },
+  };
+
+  it("没有留档时不占据位置", () => {
+    expect(
+      renderToStaticMarkup(<JobHistoryBlock history={{ runs: [], diagnostics: [] }} />),
+    ).toBe("");
+  });
+
+  it("按次列出每次的费用、结果与提示词，提示词默认收起", () => {
+    const markup = renderToStaticMarkup(
+      <JobHistoryBlock history={{ runs: [run(1), run(2)], diagnostics: [] }} />,
+    );
+    expect(markup).toContain("<summary>继续前的执行记录（2 次）</summary>");
+    expect(markup).toContain("第 1 次");
+    expect(markup).toContain("第 2 次");
+    expect(markup).toContain("费用 0.2500");
+    expect(markup).toContain("RESULT_1");
+    expect(markup).toContain("PROMPT_1");
+    expect((markup.match(/<summary>提示词/g) ?? []).length).toBe(2);
+    expect(markup).not.toContain("<details open");
+  });
+
+  it("上次失败标出失败结论，并把会话检查点写成一句话", () => {
+    const markup = renderToStaticMarkup(
+      <JobHistoryBlock
+        history={{
+          runs: [run(1, "BOOM")],
+          diagnostics: [checkpoint],
+        }}
+      />,
+    );
+    expect(markup).toContain("上次失败");
+    expect(markup).toContain("BOOM");
+    expect(markup).toContain(
+      "会话检查点：12 轮 · 协议 8 轮 · 可继续 · 上次结束：进程异常退出",
+    );
+  });
+
+  it("不可继续时说明缺少多少轮记录", () => {
+    const markup = renderToStaticMarkup(
+      <JobHistoryBlock
+        history={{
+          runs: [],
+          diagnostics: [{ ...checkpoint, eligible: false, missing_rounds: 3 }],
+        }}
+      />,
+    );
+    expect(markup).toContain("不可继续（缺 3 轮记录）");
+    // 只有会话检查点没有执行留档时，标题不再报“0 次”。
+    expect(markup).toContain("<summary>继续前的会话记录</summary>");
   });
 });
 

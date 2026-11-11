@@ -3686,6 +3686,50 @@ button.agent-pool-tab.active .agent-pool-tab-counts {
   margin-bottom: 4px;
 }
 
+/* 继续前的执行留档：与作业正文同一套卡片与折叠语言，不跳出页面去开原始 JSON。 */
+.job-history-note {
+  margin: 6px 0 8px;
+  font-size: 0.78rem;
+}
+
+.job-runs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-run {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.job-run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.job-run-index {
+  font-weight: 600;
+}
+
+.job-history-checkpoints {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 8px;
+}
+
 .report {
   margin-top: 12px;
 }
