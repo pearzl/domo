@@ -1064,11 +1064,9 @@ fn parse_retry_after(reason: &str) -> Option<i64> {
     }
     for marker in ["分钟后", "分钟", "minute", "min ", "hour", "小时"] {
         if let Some(position) = lowered.find(marker) {
-            let start = lowered[..position]
-                .rfind(|ch: char| !ch.is_ascii_digit())
-                .map(|index| index + 1)
-                .unwrap_or(0);
-            if let Ok(value) = lowered[start..position].trim().parse::<i64>() {
+            // `position` 由 find 返回，一定是字符边界；数量部分交给
+            // parse_trailing_amount 按字符切分，不能对字节下标做 +1。
+            if let Some(value) = parse_trailing_amount(&lowered[..position]) {
                 let multiplier = if marker.contains("小时") || marker.contains("hour") {
                     3600
                 } else {
@@ -1079,6 +1077,78 @@ fn parse_retry_after(reason: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// Parses the amount that sits immediately before a unit marker. Supports ASCII
+/// digits and Chinese numerals ("五分钟" / "十五分钟"), and only ever slices on
+/// character boundaries so multi-byte characters can never be split.
+fn parse_trailing_amount(text: &str) -> Option<i64> {
+    let text = text.trim_end();
+    let last = text.chars().next_back()?;
+    if last.is_ascii_digit() {
+        let start = text
+            .char_indices()
+            .rev()
+            .take_while(|(_, ch)| ch.is_ascii_digit())
+            .last()
+            .map(|(index, _)| index)?;
+        return text[start..].parse::<i64>().ok();
+    }
+    if !is_chinese_numeral(last) {
+        return None;
+    }
+    let start = text
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| is_chinese_numeral(*ch))
+        .last()
+        .map(|(index, _)| index)?;
+    parse_chinese_numeral(&text[start..])
+}
+
+fn is_chinese_numeral(ch: char) -> bool {
+    ch == '十' || chinese_digit(ch).is_some()
+}
+
+fn chinese_digit(ch: char) -> Option<i64> {
+    Some(match ch {
+        '一' => 1,
+        '二' | '两' => 2,
+        '三' => 3,
+        '四' => 4,
+        '五' => 5,
+        '六' => 6,
+        '七' => 7,
+        '八' => 8,
+        '九' => 9,
+        _ => return None,
+    })
+}
+
+/// Handles the Chinese numerals that realistically appear in rate-limit
+/// messages: "五", "十二", "二十", "二十五" (1-99). Anything else yields None.
+fn parse_chinese_numeral(text: &str) -> Option<i64> {
+    let chars: Vec<char> = text.chars().collect();
+    match chars.iter().position(|ch| *ch == '十') {
+        Some(position) => {
+            if position > 1 || chars[position + 1..].iter().any(|ch| *ch == '十') {
+                return None;
+            }
+            // "十" = 10, "十五" = 15, "二十" = 20, "二十五" = 25.
+            let tens = match position {
+                0 => 1,
+                _ => chinese_digit(chars[0])?,
+            };
+            let ones = match chars[position + 1..] {
+                [] => 0,
+                [single] => chinese_digit(single)?,
+                _ => return None,
+            };
+            Some(tens * 10 + ones)
+        }
+        None if chars.len() == 1 => chinese_digit(chars[0]),
+        None => None,
+    }
 }
 
 /// 毫秒字段的值可能紧跟 JSON 的引号、逗号与花括号，只取前导数字。
@@ -1412,5 +1482,45 @@ mod tests {
             rate_limit_cooldown(r#""retry_after_ms":"120000""#).num_seconds(),
             120
         );
+    }
+
+    /// Regression: Chinese limit messages used to slice byte indices and panic
+    /// with "start byte index N is not a char boundary" inside a multi-byte char.
+    #[test]
+    fn parses_rate_limit_cooldown_from_chinese_message() {
+        assert_eq!(
+            rate_limit_cooldown("429 请求过于频繁，请在五分钟后重试").num_seconds(),
+            5 * 60
+        );
+        assert_eq!(
+            rate_limit_cooldown("额度已用尽，十五分钟后重试").num_seconds(),
+            15 * 60
+        );
+        assert_eq!(
+            rate_limit_cooldown("请在两小时后重试").num_seconds(),
+            2 * 3600
+        );
+        assert_eq!(
+            rate_limit_cooldown("限流，20 分钟后重试").num_seconds(),
+            20 * 60
+        );
+    }
+
+    /// The panic itself: no amount must mean "no parsed window", never a panic.
+    #[test]
+    fn ignores_chinese_markers_without_amount() {
+        let fallback = rate_limit_cooldown("429 rate limit").num_seconds();
+        for reason in [
+            "请求过于频繁，请稍等几分钟后再试",
+            "每分钟请求数超限",
+            "重试间隔见每小时限额",
+            "分钟",
+        ] {
+            assert_eq!(
+                rate_limit_cooldown(reason).num_seconds(),
+                fallback,
+                "reason: {reason}"
+            );
+        }
     }
 }
