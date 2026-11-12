@@ -236,6 +236,14 @@ pub(super) async fn task_arbitration(
         .iter()
         .map(|agent| (agent.id.clone(), agent.name.clone()))
         .collect();
+    let task_summary = crate::failure_ai::task_summary(&state.db, &task).await;
+    let mut job_summaries: HashMap<String, Option<crate::failure::FailureSummary>> = HashMap::new();
+    for job in &jobs {
+        job_summaries.insert(
+            job.id.clone(),
+            crate::failure_ai::job_summary(&state.db, job).await,
+        );
+    }
     Ok(Json(json!({
         "project": {
             "id": project.id,
@@ -251,7 +259,7 @@ pub(super) async fn task_arbitration(
             "stage": task.stage,
             "status": task.status,
             "last_error": task.last_error,
-            "failure_summary": crate::failure::summarize_classified(task.last_error.as_deref(), task.last_failure_kind.as_deref()),
+            "failure_summary": task_summary,
             "last_failure_kind": task.last_failure_kind,
             "waiting_reason": task.waiting_reason,
             "attempts": task.attempts,
@@ -281,7 +289,7 @@ pub(super) async fn task_arbitration(
             "status": job.status,
             "attempt": job.attempt,
             "error": job.error,
-            "failure_summary": crate::failure::summarize_classified(job.error.as_deref(), job.failure_kind.as_deref()),
+            "failure_summary": job_summaries.get(&job.id).cloned().flatten(),
             "exit_code": job.exit_code,
             "failure_kind": job.failure_kind,
             "input_tokens": job.input_tokens,

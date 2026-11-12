@@ -48,7 +48,9 @@ import {
 import {
   Badge,
   FAILURE_KIND_LABELS,
+  FailureSummaryNote,
   TaskStateBadge,
+  failureSummaryTitle,
 } from "../ui";
 
 /// 与后端在回收工作区前写入的标记保持一致。
@@ -141,6 +143,15 @@ export function TaskDrawer({
   const taskPaused = task.status === "paused" || task.status === "pausing";
   // 首区块按状态决定：blocked 与里程碑人工验收先裁决，已完成/已取消先给结果，其余进行中先给控制条。
   const layout = drawerLayout({ ...task, archived });
+  // 任务失败分类优先取摘要里的 kind：last_failure_kind 只在尝试上限时写入。
+  const failure = task.failure_summary ?? null;
+  const failureKind = failure?.kind ?? task.last_failure_kind;
+  // 摘要带来源（机械 / AI / 分析中），仅在没有摘要时退回枚举标签。
+  const failureTitle = failure
+    ? failureSummaryTitle(failure)
+    : failureKind
+      ? FAILURE_KIND_LABELS[failureKind] ?? failureKind
+      : "";
   // 视图分组：每个 tail 区块只归属一个视图，切换视图即换页。
   const tabSections = drawerTabSections(layout);
   // 裁决面板与原始错误入口已经呈现失败原因，验收摘要不再重复同一条原文。
@@ -399,11 +410,7 @@ export function TaskDrawer({
         return (
           <div className="kv" key={field}>
             <span>{label}</span>
-            <span>
-              {task.last_failure_kind
-                ? FAILURE_KIND_LABELS[task.last_failure_kind] ?? task.last_failure_kind
-                : "—"}
-            </span>
+            <span>{failureTitle || "—"}</span>
           </div>
         );
       case "agent":
@@ -490,7 +497,10 @@ export function TaskDrawer({
   const rawErrorSection =
     rawErrorEntry(layout) === "collapsed" && task.last_error ? (
       <details className="raw-error drawer-fold" key="rawError">
-        <summary>查看原始错误</summary>
+        <summary>查看原始错误（{task.last_error.length} 字符）</summary>
+        {task.failure_summary ? (
+          <FailureSummaryNote summary={task.failure_summary} showMessage />
+        ) : null}
         <div className="error-box">
           <RichContent content={task.last_error} />
         </div>
@@ -726,11 +736,8 @@ export function TaskDrawer({
           <TaskStateBadge stage={task.stage} status={task.status} />
           {task.attempts ? <Badge tone="warn" title="本任务最近的连续执行失败次数，达到 3 次阻塞；不是轮次，也不计入验收退回次数">连续失败 {task.attempts}</Badge> : null}
           {task.rejections ? <Badge tone="warn" title="轮次与验收退回次数是同一个计量：第 N 轮表示已退回 N-1 次；执行尝试上限与升级判断都读这个值">第 {task.rejections + 1} 轮 · 已退回 {task.rejections} 次</Badge> : null}
-          {!resultFirst && task.last_failure_kind ? (
-            <Badge tone="danger">
-              失败分类 ·{" "}
-              {FAILURE_KIND_LABELS[task.last_failure_kind] ?? task.last_failure_kind}
-            </Badge>
+          {!resultFirst && failureKind ? (
+            <Badge tone="danger">失败分类 · {failureTitle}</Badge>
           ) : null}
           {!resultFirst && task.milestone ? (
             <Badge tone="warn">里程碑 · 需人工验收</Badge>

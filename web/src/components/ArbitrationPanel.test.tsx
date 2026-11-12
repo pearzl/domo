@@ -54,6 +54,39 @@ describe("重规划决策呈现", () => {
     expect(text).toContain("重跑完整矩阵");
     for (const detail of rendered!.root.findAllByType("details")) expect(detail.props.open).not.toBe(true);
   });
+  it("阻塞原因只展示摘要，原始错误折叠收起", async () => {
+    const raw = `Agent 进程退出码 Some(1): ${"x".repeat(5000)}`;
+    vi.mocked(api.getTaskArbitration).mockResolvedValue({
+      project: { id: "project", name: "项目", stage: "executing", status: "blocked", blocked_reason: "T5：等待人工选择" },
+      role: "executor", task: { id: "task", key: "T5", title: "事件脚本", stage: "executing", status: "blocked",
+        attempts: 1, rejections: 0, last_error: raw,
+        failure_summary: {
+          kind: "rate_limit",
+          message: "You've reached your 5-hour usage limit.",
+          status: 429,
+          retry_after_ms: 3_600_000,
+          source: "mechanical",
+          ai_state: "none",
+          ai_category: null,
+          mechanical_kind: null,
+        },
+        milestone: false, human_gate: null, forced_agent_id: null, forced_agent_role: null },
+      agents: [], jobs: [], actions: ["retry", "guide"], decision_reason: raw, replan_request: null,
+    } satisfies ArbitrationContext);
+    await act(async () => {
+      rendered = create(<ArbitrationPanel projectId="project" task={{ id: "task", status: "blocked", stage: "executing" } as Task}
+        onRefresh={async () => {}} disabled={false} onLegacyRetry={() => {}} />);
+    });
+    const text = JSON.stringify(rendered!.toJSON());
+    expect(text).toContain("You've reached your 5-hour usage limit.");
+    expect(text).toContain("限流");
+    expect(text).toContain("HTTP 429");
+    const fold = rendered!.root.findAllByType("summary")
+      .find((node) => JSON.stringify(node.props.children).includes("查看原始错误"));
+    expect(fold).toBeTruthy();
+    expect(fold!.children.join("")).toContain(`${raw.length}`);
+    for (const detail of rendered!.root.findAllByType("details")) expect(detail.props.open).not.toBe(true);
+  });
   it("验收等待提供重新验收入口，不把阻塞统一描述为执行失败", async () => {
     vi.mocked(api.getTaskArbitration).mockResolvedValue({
       project: { id: "project", name: "项目", stage: "executing", status: "blocked", blocked_reason: null },
@@ -71,6 +104,61 @@ describe("重规划决策呈现", () => {
     const retry = rendered!.root.findAllByType("button").find(button => button.children.includes("条件已补齐，重新验收"));
     expect(retry?.props.disabled).toBe(false);
   });
+  it("模型判定后标注来源，并保留机械分类用于对照", async () => {
+    vi.mocked(api.getTaskArbitration).mockResolvedValue({
+      project: { id: "project", name: "项目", stage: "executing", status: "blocked", blocked_reason: null },
+      role: "executor", task: { id: "task", key: "T5", title: "事件脚本", stage: "executing", status: "blocked",
+        attempts: 1, rejections: 0, last_error: "Agent 进程退出码 Some(1): quota",
+        failure_summary: {
+          kind: "permanent",
+          message: "You've reached your monthly usage limit.",
+          status: 429,
+          retry_after_ms: null,
+          source: "ai",
+          ai_state: "done",
+          ai_category: "quota",
+          mechanical_kind: "rate_limit",
+        },
+        milestone: false, human_gate: null, forced_agent_id: null, forced_agent_role: null },
+      agents: [], jobs: [], actions: ["retry", "guide"], replan_request: null,
+    } satisfies ArbitrationContext);
+    await act(async () => {
+      rendered = create(<ArbitrationPanel projectId="project" task={{ id: "task", status: "blocked", stage: "executing" } as Task}
+        onRefresh={async () => {}} disabled={false} onLegacyRetry={() => {}} />);
+    });
+    const text = JSON.stringify(rendered!.toJSON());
+    expect(text).toContain("配置错误（AI）");
+    expect(text).toContain("机械分类原判");
+    expect(text).toContain("模型判定为");
+  });
+
+  it("判定进行中先按机械结论处理，并说明模型正在分析", async () => {
+    vi.mocked(api.getTaskArbitration).mockResolvedValue({
+      project: { id: "project", name: "项目", stage: "executing", status: "blocked", blocked_reason: null },
+      role: "executor", task: { id: "task", key: "T5", title: "事件脚本", stage: "executing", status: "blocked",
+        attempts: 1, rejections: 0, last_error: "Agent 进程退出码 Some(1): quota",
+        failure_summary: {
+          kind: "rate_limit",
+          message: "You've reached your monthly usage limit.",
+          status: 429,
+          retry_after_ms: null,
+          source: "mechanical",
+          ai_state: "pending",
+          ai_category: null,
+          mechanical_kind: "rate_limit",
+        },
+        milestone: false, human_gate: null, forced_agent_id: null, forced_agent_role: null },
+      agents: [], jobs: [], actions: ["retry", "guide"], replan_request: null,
+    } satisfies ArbitrationContext);
+    await act(async () => {
+      rendered = create(<ArbitrationPanel projectId="project" task={{ id: "task", status: "blocked", stage: "executing" } as Task}
+        onRefresh={async () => {}} disabled={false} onLegacyRetry={() => {}} />);
+    });
+    const text = JSON.stringify(rendered!.toJSON());
+    expect(text).toContain("限流（AI 分析中）");
+    expect(text).toContain("模型正在判定");
+  });
+
   it("决策进行中不允许重试或人工换人绕过上级决策", async () => {
     const view = await renderDecision("running", []);
     expect(view.root.findByType("h3").children).toEqual(["上级决策"]);

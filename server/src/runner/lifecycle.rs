@@ -21,11 +21,15 @@ pub(super) async fn finish_job(
     error: Option<&str>,
     _parsed: Option<ParsedResult>,
 ) -> Result<bool> {
-    let diagnostic = crate::continuation::diagnostic(state, job).await;
+    let diagnosis = if status == JOB_STATUS_FAILED {
+        some_diagnosis(state, job, run).await
+    } else {
+        None
+    };
     let failure_kind = if status == JOB_STATUS_FAILED {
         error.map(|reason| {
             let kind = if run.process_failure() {
-                diagnostic.as_ref().and_then(|d| d.failure_kind())
+                diagnosis.as_ref().and_then(|d| d.failure_kind())
             } else {
                 None
             };
@@ -42,56 +46,38 @@ pub(super) async fn finish_job(
     } else {
         None
     };
-    let usage = run.usage.clone().or_else(|| {
-        result
-            .as_deref()
-            .and_then(crate::usage::UsageRecord::from_result)
-    });
-    let finished_at = now();
-    let started_at: Option<String> = sqlx::query_scalar("SELECT started_at FROM jobs WHERE id = ?")
-        .bind(&job.id)
-        .fetch_optional(&state.db)
-        .await?
-        .flatten();
-    let duration_ms = usage
-        .as_ref()
-        .and_then(|usage| usage.duration_ms)
-        .or_else(|| {
-            started_at
-                .as_deref()
-                .and_then(|started| crate::usage::elapsed_ms(Some(started), &finished_at))
-        });
-    let updated = sqlx::query(
-        "UPDATE jobs SET status = ?, result = ?, stdout = ?, stderr = ?, error = ?, \
-         exit_code = ?, failure_kind = ?, input_tokens = ?, output_tokens = ?, \
-         cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, cost = ?, \
-         duration_ms = ?, usage_known = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+    let settled = record_outcome(
+        state,
+        &job.id,
+        status,
+        result.as_deref(),
+        run,
+        error,
+        failure_kind,
     )
-    .bind(status)
-    .bind(result)
-    .bind(&run.stdout)
-    .bind(&run.stderr)
-    .bind(error)
-    .bind(run.exit_code)
-    .bind(failure_kind)
-    .bind(usage.as_ref().and_then(|usage| usage.input_tokens))
-    .bind(usage.as_ref().and_then(|usage| usage.output_tokens))
-    .bind(usage.as_ref().and_then(|usage| usage.cache_read_tokens))
-    .bind(usage.as_ref().and_then(|usage| usage.cache_write_tokens))
-    .bind(usage.as_ref().and_then(|usage| usage.reasoning_tokens))
-    .bind(usage.as_ref().and_then(|usage| usage.cost))
-    .bind(duration_ms)
-    .bind(if usage.as_ref().is_some_and(|usage| usage.known()) {
-        1
-    } else {
-        0
-    })
-    .bind(&finished_at)
-    .bind(&job.id)
-    .execute(&state.db)
     .await?;
-    if updated.rows_affected() == 0 {
+    if !settled {
         return Ok(false);
+    }
+    if status == JOB_STATUS_FAILED {
+        // 机械分类已经落库；模型判定在后台作为独立作业补一次，界面先按机械
+        // 结论展示。只有机械规则自己无法定论时才安排。
+        if let (Some(kind), Some(reason)) = (failure_kind, error) {
+            crate::failure_ai::schedule(
+                state,
+                crate::failure_ai::FailureEvent {
+                    project_id: job.project_id.clone(),
+                    task_id: job.task_id.clone(),
+                    job_id: Some(job.id.clone()),
+                    agent_id: job.agent_id.clone(),
+                    mechanical_kind: kind.to_string(),
+                    error: reason.to_string(),
+                    needs_judgement: diagnosis
+                        .as_ref()
+                        .is_some_and(|diagnosis| diagnosis.needs_model_judgement()),
+                },
+            );
+        }
     }
     if status == JOB_STATUS_SUCCEEDED {
         if let Some(agent_id) = &job.agent_id {
@@ -129,6 +115,82 @@ pub(super) async fn finish_job(
     )
     .await;
     Ok(true)
+}
+
+/// 现场诊断：优先用作业目录里已经持久化的那一份（与自动接续同源），缺失时
+/// 按 Agent 类型重新解析本次输出。两者都只读，不写入任何状态。
+async fn some_diagnosis(
+    state: &AppState,
+    job: &JobRow,
+    run: &agents::AgentRun,
+) -> Option<agents::Diagnosis> {
+    if let Some(diagnosis) = crate::continuation::diagnostic(state, job).await {
+        return Some(diagnosis);
+    }
+    let agent_id = job.agent_id.as_deref()?;
+    let agent = crate::db::load_agent(&state.db, agent_id).await.ok()??;
+    Some(agents::diagnose(&agent, run))
+}
+
+/// 写入作业结果。所有 Agent 调用（项目作业与后台分类作业）都通过这里结算，
+/// 耗时、费用、错误类别、日志落在同一组列上，账目和作业详情不需要区分来源。
+pub(crate) async fn record_outcome(
+    state: &AppState,
+    job_id: &str,
+    status: &str,
+    result: Option<&str>,
+    run: &agents::AgentRun,
+    error: Option<&str>,
+    failure_kind: Option<&str>,
+) -> Result<bool> {
+    let usage = run
+        .usage
+        .clone()
+        .or_else(|| result.and_then(crate::usage::UsageRecord::from_result));
+    let finished_at = now();
+    let started_at: Option<String> = sqlx::query_scalar("SELECT started_at FROM jobs WHERE id = ?")
+        .bind(job_id)
+        .fetch_optional(&state.db)
+        .await?
+        .flatten();
+    let duration_ms = usage
+        .as_ref()
+        .and_then(|usage| usage.duration_ms)
+        .or_else(|| {
+            started_at
+                .as_deref()
+                .and_then(|started| crate::usage::elapsed_ms(Some(started), &finished_at))
+        });
+    let updated = sqlx::query(
+        "UPDATE jobs SET status = ?, result = ?, stdout = ?, stderr = ?, error = ?, \
+         exit_code = ?, failure_kind = ?, input_tokens = ?, output_tokens = ?, \
+         cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, cost = ?, \
+         duration_ms = ?, usage_known = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+    )
+    .bind(status)
+    .bind(result)
+    .bind(&run.stdout)
+    .bind(&run.stderr)
+    .bind(error)
+    .bind(run.exit_code)
+    .bind(failure_kind)
+    .bind(usage.as_ref().and_then(|usage| usage.input_tokens))
+    .bind(usage.as_ref().and_then(|usage| usage.output_tokens))
+    .bind(usage.as_ref().and_then(|usage| usage.cache_read_tokens))
+    .bind(usage.as_ref().and_then(|usage| usage.cache_write_tokens))
+    .bind(usage.as_ref().and_then(|usage| usage.reasoning_tokens))
+    .bind(usage.as_ref().and_then(|usage| usage.cost))
+    .bind(duration_ms)
+    .bind(if usage.as_ref().is_some_and(|usage| usage.known()) {
+        1
+    } else {
+        0
+    })
+    .bind(&finished_at)
+    .bind(job_id)
+    .execute(&state.db)
+    .await?;
+    Ok(updated.rows_affected() > 0)
 }
 
 pub(super) async fn fail_runtime(state: &AppState, job_id: &str, reason: &str) -> Result<()> {

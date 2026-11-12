@@ -11,6 +11,7 @@ mod domain;
 mod event_preview;
 mod events;
 mod failure;
+mod failure_ai;
 mod git;
 mod models;
 mod opencode;

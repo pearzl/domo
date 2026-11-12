@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { FailureSummary } from "./types";
 
 /** 小型线性图标只作视觉定位，含义由旁边的文字提供。 */
 export function Icon({ name }: { name: "projects" | "attention" | "agents" | "usage" | "search" | "plus" | "arrow" }) {
@@ -115,6 +116,7 @@ export const ROLE_LABELS: Record<string, string> = {
   project_acceptance: "项目验收",
   summary: "总结",
   replan_review: "重规划审批",
+  failure_classify: "失败分类",
 };
 
 export const JOB_STATUS_LABELS: Record<string, string> = {
@@ -183,6 +185,58 @@ export const FAILURE_SUMMARY_LABELS: Record<string, string> = {
 export function failureSummaryLabel(kind?: string | null): string {
   if (!kind) return "失败";
   return FAILURE_SUMMARY_LABELS[kind] ?? kind;
+}
+
+/** 分类来源：机械规则、模型判定，或模型仍在判定。 */
+export function failureSourceLabel(summary?: {
+  source: string;
+  ai_state: string;
+} | null): string {
+  if (!summary) return "";
+  if (summary.ai_state === "pending") return "AI 分析中";
+  return summary.source === "ai" ? "AI" : "机械";
+}
+
+/** 摘要标题：`限流（AI）`，判定进行中时说明还在分析。 */
+export function failureSummaryTitle(summary?: {
+  kind: string;
+  source: string;
+  ai_state: string;
+} | null): string {
+  if (!summary) return "失败";
+  return `${failureSummaryLabel(summary.kind)}（${failureSourceLabel(summary)}）`;
+}
+
+/** 失败摘要说明：来源、HTTP 状态、建议重试时间，以及和机械结论的差异。 */
+export function FailureSummaryNote({
+  summary,
+  showMessage = false,
+}: {
+  summary: FailureSummary;
+  showMessage?: boolean;
+}) {
+  const retryMinutes = summary.retry_after_ms
+    ? Math.max(1, Math.round(summary.retry_after_ms / 60000))
+    : null;
+  return (
+    <div className="failure-summary-note">
+      <p className="muted">
+        {failureSummaryTitle(summary)}
+        {summary.status ? ` · HTTP ${summary.status}` : ""}
+        {retryMinutes ? ` · 建议约 ${retryMinutes} 分钟后重试` : ""}
+        {summary.ai_state === "pending" ? " · 模型正在判定，先按机械结论处理" : ""}
+      </p>
+      {showMessage ? <p className="muted">{summary.message}</p> : null}
+      {summary.source === "ai" &&
+      summary.mechanical_kind &&
+      summary.mechanical_kind !== summary.kind ? (
+        <p className="muted">
+          机械分类原判 {failureSummaryLabel(summary.mechanical_kind)}
+          ，模型判定为 {failureSummaryLabel(summary.kind)}。
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 /** 行内只放摘要，避免长文本撑开列表。 */

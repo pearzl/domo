@@ -67,6 +67,10 @@ pub const JOB_ROLE_VERIFIER: &str = ROLE_VERIFIER;
 pub const JOB_ROLE_SUMMARY: &str = "summary";
 pub const JOB_ROLE_ACCEPTANCE: &str = "project_acceptance";
 pub const JOB_ROLE_REPLAN_REVIEW: &str = "replan_review";
+/// 失败分类是后台补判作业：由失败结算触发，不进入派发队列；它在 jobs 里
+/// 有一条完整记录（Agent、提示词、输出、耗时、费用、结论），execution_job_id
+/// 指向被判定作业。
+pub const JOB_ROLE_FAILURE_CLASSIFY: &str = "failure_classify";
 
 pub const CONFIRM_MANUAL: &str = "manual";
 pub const CONFIRM_AUTO: &str = "auto";
@@ -651,6 +655,8 @@ pub struct TaskView {
     pub merge_conflicts: i64,
     pub last_error: Option<String>,
     pub last_failure_kind: Option<String>,
+    /// 从 last_error 派生的可读摘要；原文仍在 last_error，界面默认只展示它。
+    pub failure_summary: Option<FailureSummary>,
     pub waiting_reason: Option<String>,
     pub result_summary: Option<String>,
     pub verifier_issues: Vec<String>,
@@ -661,6 +667,10 @@ pub struct TaskView {
 
 impl TaskView {
     pub fn from_row(row: TaskRow) -> Self {
+        let failure_summary = crate::failure::summarize_classified(
+            row.last_error.as_deref(),
+            row.last_failure_kind.as_deref(),
+        );
         Self {
             contract_id: row.contract_id,
             id: row.id,
@@ -689,6 +699,7 @@ impl TaskView {
             merge_conflicts: row.merge_conflicts,
             last_error: row.last_error,
             last_failure_kind: row.last_failure_kind,
+            failure_summary,
             waiting_reason: row.waiting_reason,
             result_summary: row.result_summary,
             verifier_issues: parse_string_list(&row.verifier_issues),

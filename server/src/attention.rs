@@ -76,10 +76,11 @@ pub(crate) async fn items(
         return Ok(Vec::new());
     }
     let latest_project_job_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM jobs WHERE project_id = ? AND task_id IS NULL \
+        "SELECT status FROM jobs WHERE project_id = ? AND task_id IS NULL AND role != ? \
          ORDER BY rowid DESC LIMIT 1",
     )
     .bind(&project.id)
+    .bind(JOB_ROLE_FAILURE_CLASSIFY)
     .fetch_optional(pool)
     .await?;
     let analysis_running: i64 = sqlx::query_scalar(

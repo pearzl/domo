@@ -5,6 +5,7 @@ import { InputBox } from "./InputBox";
 import { useDraftValue } from "./useDraft";
 import { RichContent } from "./RichContent";
 import {
+  FailureSummaryNote,
   ROLE_LABELS,
   failureSummaryLabel,
   jobStatusLabel,
@@ -78,6 +79,10 @@ export function ArbitrationPanel({
   }
 
   const roleLabel = context?.role === "verifier" ? "验收" : "执行";
+  // 默认只展示摘要；原文（可能是一整份 stdout）折叠在“查看原始错误”里。
+  const failure = context?.task.failure_summary ?? null;
+  const rawError = context?.task.last_error ?? null;
+  const reason = failure?.message ?? context?.decision_reason ?? rawError ?? "等待人工处理";
 
   return (
     <section className="arbitration-panel">
@@ -99,7 +104,16 @@ export function ArbitrationPanel({
         <>
           <div className="blocked-banner">
             <p><strong>阻塞原因</strong></p>
-            <RichContent content={context.decision_reason ?? context.task.last_error ?? "等待人工处理"} />
+            {failure ? <FailureSummaryNote summary={failure} /> : null}
+            <RichContent content={reason} />
+            {rawError && rawError !== reason ? (
+              <details className="raw-error drawer-fold">
+                <summary>查看原始错误（{rawError.length} 字符）</summary>
+                <div className="error-box">
+                  <RichContent content={rawError} />
+                </div>
+              </details>
+            ) : null}
           </div>
           {context.agent_guidance ? (
             <details className="reference-fold">

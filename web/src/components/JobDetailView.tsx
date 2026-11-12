@@ -15,6 +15,7 @@ import {
   formatTime,
   formatTokens,
   failureSummaryLabel,
+  failureSummaryTitle,
   jobStatusLabel,
   shortText,
   toneForStatus,
@@ -212,9 +213,15 @@ export function JobDetailView({
             {failure ? (
               <div className="failure-summary">
                 <div className="failure-summary-head">
-                  <Badge tone="danger">{failureSummaryLabel(failure.kind)}</Badge>
+                  <Badge tone="danger">{failureSummaryTitle(failure)}</Badge>
                   <span>{failure.message}</span>
                 </div>
+                {failure.source === "ai" && failure.mechanical_kind &&
+                failure.mechanical_kind !== failure.kind ? (
+                  <div className="job-meta">
+                    机械分类原判 {failureSummaryLabel(failure.mechanical_kind)}
+                  </div>
+                ) : null}
                 {failure.status !== null || failure.retry_after_ms !== null ? (
                   <div className="job-meta">
                     {failure.status !== null ? `HTTP ${failure.status}` : ""}

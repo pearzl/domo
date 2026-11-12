@@ -212,6 +212,10 @@ pub(super) async fn restart_job(
         return Err(ApiError::bad("只有失败或人工停止的作业可以新会话执行"));
     }
     let project = require_project(&state, &job.project_id).await?;
+    if job.role == JOB_ROLE_FAILURE_CLASSIFY {
+        // 分类作业是失败的附属记录：重试的对象是被判定的那次执行。
+        return Err(ApiError::bad("失败分类作业不需要重试，请重试原作业"));
+    }
     let dir = paths::job_dir(&PathBuf::from(&project.workspace), &job.id);
     if state.job_active(&dir) || crate::agents::job_process_alive(&dir) {
         return Err(ApiError::conflict(
@@ -424,8 +428,7 @@ pub(super) async fn get_job(
         None => None,
     };
     let pid = job_pid_file(&state, &job).await;
-    let failure_summary =
-        crate::failure::summarize_classified(job.error.as_deref(), job.failure_kind.as_deref());
+    let failure_summary = crate::failure_ai::job_summary(&state.db, &job).await;
     let can_continue = crate::continuation::can_continue(&state, &job).await;
     let diagnostic = crate::continuation::diagnostic(&state, &job).await;
     Ok(Json(JobView {

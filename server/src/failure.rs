@@ -1,5 +1,9 @@
-//! Failure summaries for user-facing views. Summaries are derived from the
-//! stored error text on read; the original error stays untouched.
+//! Failure summaries for user-facing views.
+//!
+//! 失败文本本身由 Agent 适配层生成（`agents/diagnostic.rs` 的
+//! `Diagnosis::stored_text`），写入 `jobs.error` / `tasks.last_error`。
+//! 这里只做读取侧的展示加工：压成一行、截断、归类，不解析任何 Agent 的
+//! 输出协议。旧记录里可能残留整段标准输出，`summarize` 尽量从中挑出说明。
 
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -17,12 +21,30 @@ pub const KIND_PERMANENT: &str = "permanent";
 pub const KIND_PROVIDER_ERROR: &str = "provider_error";
 pub const KIND_UNKNOWN: &str = "unknown";
 
+/// 分类来源：规则（机械）或模型判定。
+pub const SOURCE_MECHANICAL: &str = "mechanical";
+pub const SOURCE_AI: &str = "ai";
+
+/// AI 分类进度。`none` 表示这次失败没有安排模型判定。
+pub const AI_NONE: &str = "none";
+pub const AI_PENDING: &str = "pending";
+pub const AI_DONE: &str = "done";
+pub const AI_FAILED: &str = "failed";
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct FailureSummary {
     pub kind: String,
     pub message: String,
     pub status: Option<i64>,
     pub retry_after_ms: Option<i64>,
+    /// `mechanical` 或 `ai`：当前 kind 来自规则还是模型判定。
+    pub source: String,
+    /// `none` / `pending` / `done` / `failed`。
+    pub ai_state: String,
+    /// 模型给出的原始类别（quota、auth…），便于和机械结果对照。
+    pub ai_category: Option<String>,
+    /// 模型判定后保留的机械结果；未判定时为空。
+    pub mechanical_kind: Option<String>,
 }
 
 /// Builds a summary from a stored error. Returns `None` for missing or blank
@@ -44,65 +66,41 @@ pub fn summarize(raw: Option<&str>) -> Option<FailureSummary> {
 pub fn summarize_classified(raw: Option<&str>, kind: Option<&str>) -> Option<FailureSummary> {
     if let Some(kind @ (crate::models::FAILURE_TASK | crate::models::FAILURE_PROTOCOL)) = kind {
         let text = raw?.trim();
-        return (!text.is_empty()).then(|| FailureSummary {
-            kind: kind.to_string(),
-            message: truncate_message(text),
-            status: None,
-            retry_after_ms: None,
+        return (!text.is_empty()).then(|| {
+            let mut summary = FailureSummary::mechanical(kind);
+            summary.message = truncate_message(text);
+            summary
         });
     }
     summarize(raw)
 }
 
-/// Builds the stored failure detail for an agent run. The opening lines keep
-/// local context, and the last structured error event is appended because it
-/// may fall outside the excerpt and carries the provider status that drives
-/// retry policy.
-pub fn error_detail(text: &str, line_count: usize) -> String {
-    let excerpt = text
-        .lines()
-        .take(line_count)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    match last_error_line(text) {
-        Some(error) if !excerpt.contains(error) => {
-            if excerpt.is_empty() {
-                error.to_string()
-            } else {
-                format!("{excerpt}\n{error}")
-            }
+impl FailureSummary {
+    /// 机械分类的默认形态：来源规则、没有模型判定。
+    pub fn mechanical(kind: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            message: String::new(),
+            status: None,
+            retry_after_ms: None,
+            source: SOURCE_MECHANICAL.to_string(),
+            ai_state: AI_NONE.to_string(),
+            ai_category: None,
+            mechanical_kind: None,
         }
-        _ => excerpt,
     }
 }
 
-/// Returns the last JSONL line whose top-level payload is an error event.
-/// Nested tool-state errors are not failure events for the job.
-pub fn last_error_line(text: &str) -> Option<&str> {
-    text.lines().rev().find_map(|line| {
-        let fragment = json_fragment(line)?;
-        let value = serde_json::from_str::<Value>(fragment).ok()?;
-        is_error_event(&value).then_some(fragment)
-    })
-}
-
-/// Error events come from OpenCode as `type=error` and from CodeBuddy as a
-/// `result` event whose `is_error` or `subtype` marks the failure.
-fn is_error_event(value: &Value) -> bool {
-    if value.get("type").and_then(Value::as_str) == Some("error") {
-        return true;
+/// 把任意文本压成一行并截断。失败文本跨层传递时统一走这里，界面上不会
+/// 出现换行导致的空白块。
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let collapsed = collapse_whitespace(text);
+    if collapsed.chars().count() <= max {
+        return collapsed;
     }
-    if value.get("error").is_some_and(|error| !error.is_null()) {
-        return true;
-    }
-    value.get("type").and_then(Value::as_str) == Some("result")
-        && (value.get("is_error").and_then(Value::as_bool) == Some(true)
-            || value
-                .get("subtype")
-                .and_then(Value::as_str)
-                .is_some_and(|subtype| subtype != "success"))
+    let mut truncated: String = collapsed.chars().take(max.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
 }
 
 fn summarize_json_lines(text: &str) -> Option<FailureSummary> {
@@ -170,6 +168,10 @@ impl Candidate {
             message: truncate_message(&self.message),
             status: self.context.status,
             retry_after_ms: self.context.retry_after_ms,
+            source: SOURCE_MECHANICAL.to_string(),
+            ai_state: AI_NONE.to_string(),
+            ai_category: None,
+            mechanical_kind: None,
         }
     }
 }
@@ -476,22 +478,28 @@ fn summarize_text(text: &str) -> FailureSummary {
         message: truncate_message(&message),
         status: None,
         retry_after_ms: None,
+        source: SOURCE_MECHANICAL.to_string(),
+        ai_state: AI_NONE.to_string(),
+        ai_category: None,
+        mechanical_kind: None,
     }
 }
 
 fn process_exit_message(text: &str) -> String {
-    if let Some(position) = text.find("进程退出码") {
-        if let Some(colon) = text[position..].find(':') {
-            let detail = collapse_whitespace(&text[position + colon + 1..]);
-            if !detail.is_empty() {
-                return detail;
-            }
+    const MARKER: &str = "进程退出码";
+    if let Some(position) = text.find(MARKER) {
+        // 分隔符可能是半角冒号，也可能是全角冒号。全角冒号占三个字节，字节下标
+        // 加一就会切在字符中间——交给 split_once 按字符匹配，永远落在边界上。
+        let rest = &text[position + MARKER.len()..];
+        let (code, detail) = match rest.split_once([':', '：']) {
+            Some((code, detail)) => (code, Some(detail)),
+            None => (rest, None),
+        };
+        let detail = detail.map(collapse_whitespace).unwrap_or_default();
+        if !detail.is_empty() {
+            return detail;
         }
-        let code = text[position + "进程退出码".len()..]
-            .split(':')
-            .next()
-            .unwrap_or_default()
-            .trim();
+        let code = code.trim();
         if !code.is_empty() {
             return format!("Agent 进程退出（退出码 {code}）");
         }
@@ -515,13 +523,7 @@ fn contains_status_code(text: &str, code: &str) -> bool {
 }
 
 fn truncate_message(text: &str) -> String {
-    let collapsed = collapse_whitespace(text);
-    if collapsed.chars().count() <= MAX_MESSAGE_CHARS {
-        return collapsed;
-    }
-    let mut truncated: String = collapsed.chars().take(MAX_MESSAGE_CHARS - 1).collect();
-    truncated.push('…');
-    truncated
+    one_line(text, MAX_MESSAGE_CHARS)
 }
 
 #[cfg(test)]
@@ -598,30 +600,6 @@ mod tests {
     }
 
     #[test]
-    fn appends_the_last_error_event_outside_the_excerpt() {
-        let mut raw = String::new();
-        for _ in 0..30 {
-            raw.push_str("{\"type\":\"step_start\",\"timestamp\":1793430854011,\"size\":2403}\n");
-        }
-        raw.push_str(
-            "{\"type\":\"error\",\"error\":{\"type\":\"provider.rate-limit\",\
-             \"message\":\"Too many requests\",\"status\":429}}",
-        );
-        let detail = error_detail(&raw, 30);
-        assert!(detail.contains("provider.rate-limit"));
-        let summary = summarize(Some(&detail)).expect("error event is summarized");
-        assert_eq!(summary.kind, KIND_RATE_LIMIT);
-        assert_eq!(summary.message, "Too many requests");
-        assert_eq!(summary.status, Some(429));
-    }
-
-    #[test]
-    fn does_not_duplicate_an_error_event_inside_the_excerpt() {
-        let raw = "{\"type\":\"error\",\"error\":{\"message\":\"boom\",\"status\":401}}";
-        assert_eq!(error_detail(raw, 30), raw);
-    }
-
-    #[test]
     fn summarizes_codebuddy_error_result() {
         let raw = concat!(
             r#"{"type":"system","subtype":"init","session_id":"s"}"#,
@@ -650,21 +628,24 @@ mod tests {
         assert!(summary.message.contains("429"));
     }
 
+    /// 全角冒号占三个字节：早先按下标 `+1` 切会落在字符中间，直接 panic 掉
+    /// 渲染该视图的 tokio worker。
     #[test]
-    fn selects_codebuddy_error_result_line() {
-        let raw = concat!(
-            r#"{"type":"system","subtype":"init","session_id":"s"}"#,
-            "\n",
-            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["429 您的使用量已超出频率限制…"]}"#
-        );
-        let line = last_error_line(raw).expect("error result is selected");
-        assert!(line.contains("error_during_execution"));
-    }
+    fn full_width_colon_after_exit_code_never_splits_a_character() {
+        let raw = "Agent 进程退出码 Some(1)：启动失败，未进入会话";
+        let summary = summarize(Some(raw)).expect("exit message is summarized");
+        assert_eq!(summary.kind, KIND_PROCESS_EXIT);
+        assert_eq!(summary.message, "启动失败，未进入会话");
 
-    #[test]
-    fn ignores_nested_tool_errors_when_selecting_the_job_error() {
-        let raw = "{\"type\":\"tool\",\"state\":{\"status\":\"error\",\"error\":\"exit 1\"}}\n\
-                   {\"type\":\"step_start\",\"timestamp\":1793430854011}";
-        assert!(last_error_line(raw).is_none());
+        // 冒号后为空：退回只展示退出码。
+        let summary = summarize(Some("Agent 进程退出码 Some(1)：")).expect("code is kept");
+        assert_eq!(summary.kind, KIND_PROCESS_EXIT);
+        assert_eq!(summary.message, "Agent 进程退出（退出码 Some(1)）");
+
+        // 半角冒号与没有冒号两种写法都要照旧。
+        let summary = summarize(Some("Agent 进程退出码 Some(1): 段错误")).expect("half width");
+        assert_eq!(summary.message, "段错误");
+        let summary = summarize(Some("Agent 进程退出码 Some(137)")).expect("no colon");
+        assert_eq!(summary.message, "Agent 进程退出（退出码 Some(137)）");
     }
 }

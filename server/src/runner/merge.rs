@@ -117,7 +117,11 @@ pub(super) async fn run(state: &AppState, job: &JobRow) -> Result<()> {
         .await
         .ok();
     let mut failure = if run.process_failure() {
-        Some(format!("Agent 进程失败：{}", run.stderr))
+        // 失败细节由适配层归一化，合并作业不解析任何 Agent 输出格式。
+        Some(format!(
+            "Agent 进程失败：{}",
+            agents::failure_text(&agent, &run)
+        ))
     } else {
         raw.as_deref()
             .and_then(crate::domain::extract_json)

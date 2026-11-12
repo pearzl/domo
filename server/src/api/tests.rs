@@ -1309,6 +1309,143 @@ async fn running_project_exposes_the_same_task_attention_in_list_and_detail() {
 }
 
 #[tokio::test]
+async fn task_detail_exposes_a_short_failure_summary_instead_of_raw_stdout() {
+    let (state, root) = verification_test_state().await;
+    let raw = format!(
+        "Agent 进程退出码 Some(1): {{\"type\":\"step_start\",\"timestamp\":1}}\n{}\n{{\"type\":\"error\",\"error\":{{\"type\":\"provider.quota\",\"message\":\"You've reached your 5-hour usage limit\",\"status\":429,\"response\":{{\"body\":\"{{\\\"error\\\":{{\\\"type\\\":\\\"exceeded_current_quota_error\\\"}}}}\"}}}}}}",
+        "x".repeat(4000)
+    );
+    sqlx::query("UPDATE tasks SET status = 'blocked', stage = 'executing', attempts = 1, last_error = ? WHERE id = 'tsk_a'")
+        .bind(&raw)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = super::detail::load_detail(&state, "prj_test")
+        .await
+        .unwrap();
+    let task = detail.tasks.iter().find(|task| task.id == "tsk_a").unwrap();
+    assert_eq!(task.last_error.as_deref(), Some(raw.as_str()));
+    let summary = task.failure_summary.as_ref().expect("失败摘要应可用");
+    assert_eq!(summary.kind, crate::failure::KIND_RATE_LIMIT);
+    assert_eq!(summary.status, Some(429));
+    assert!(summary.message.chars().count() <= crate::failure::MAX_MESSAGE_CHARS);
+    assert!(!summary.message.contains("step_start"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn task_summary_shows_the_ai_verdict_and_keeps_the_mechanical_one() {
+    let (state, root) = verification_test_state().await;
+    let raw = "Agent 进程退出码 Some(1): {\"type\":\"error\",\"error\":{\"type\":\"provider.quota\",\"message\":\"You've reached your monthly usage limit\",\"status\":429}}";
+    sqlx::query("UPDATE tasks SET status = 'blocked', stage = 'executing', attempts = 1, last_error = ? WHERE id = 'tsk_a'")
+        .bind(raw)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    insert_failure_classify_job(
+        &state,
+        "job_classify",
+        "job_src",
+        JOB_STATUS_SUCCEEDED,
+        Some(
+            &serde_json::json!({
+                "category": "quota",
+                "retry_after_seconds": 10800,
+                "mechanical_kind": crate::models::FAILURE_RATE_LIMIT,
+            })
+            .to_string(),
+        ),
+        crate::models::FAILURE_RATE_LIMIT,
+        0,
+    )
+    .await;
+
+    let detail = super::detail::load_detail(&state, "prj_test")
+        .await
+        .unwrap();
+    let task = detail.tasks.iter().find(|task| task.id == "tsk_a").unwrap();
+    let summary = task.failure_summary.as_ref().expect("失败摘要应可用");
+    // 模型判定接管摘要，但机械结论保留下来用于对照。
+    assert_eq!(summary.kind, crate::models::FAILURE_RATE_LIMIT);
+    assert_eq!(summary.source, crate::failure::SOURCE_AI);
+    assert_eq!(summary.ai_category.as_deref(), Some("quota"));
+    assert_eq!(summary.retry_after_ms, Some(10_800_000));
+    assert_eq!(
+        summary.mechanical_kind.as_deref(),
+        Some(crate::models::FAILURE_RATE_LIMIT)
+    );
+
+    // 新的失败正在分类：先展示机械结论，并标注分析中。
+    insert_failure_classify_job(
+        &state,
+        "job_classify_running",
+        "job_src_new",
+        JOB_STATUS_RUNNING,
+        None,
+        crate::models::FAILURE_RATE_LIMIT,
+        0,
+    )
+    .await;
+    let detail = super::detail::load_detail(&state, "prj_test")
+        .await
+        .unwrap();
+    let task = detail.tasks.iter().find(|task| task.id == "tsk_a").unwrap();
+    let summary = task.failure_summary.as_ref().unwrap();
+    assert_eq!(summary.source, crate::failure::SOURCE_MECHANICAL);
+    assert_eq!(summary.ai_state, crate::failure::AI_PENDING);
+    assert_eq!(
+        summary.mechanical_kind.as_deref(),
+        Some(crate::models::FAILURE_RATE_LIMIT)
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// 分类作业是普通作业行：插一条被判定作业，再插一条指向它的分类作业。
+async fn insert_failure_classify_job(
+    state: &crate::state::AppState,
+    id: &str,
+    source_id: &str,
+    status: &str,
+    result: Option<&str>,
+    kind: &str,
+    minutes_ago: i64,
+) {
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago)).to_rfc3339();
+    sqlx::query(
+        "INSERT OR IGNORE INTO jobs (id, project_id, task_id, role, status, attempt, prompt, \
+         started_at, finished_at, created_at) VALUES (?, 'prj_test', 'tsk_a', 'executor', \
+         'failed', 1, '', ?, ?, ?)",
+    )
+    .bind(source_id)
+    .bind(&at)
+    .bind(&at)
+    .bind(&at)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO jobs (id, project_id, task_id, role, agent_id, status, attempt, prompt, \
+         result, failure_kind, execution_job_id, started_at, finished_at, created_at) \
+         VALUES (?, 'prj_test', NULL, 'failure_classify', 'agt_1', ?, 1, '', ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(result)
+    .bind(kind)
+    .bind(source_id)
+    .bind(&at)
+    .bind(if status == JOB_STATUS_RUNNING {
+        None
+    } else {
+        Some(at.clone())
+    })
+    .bind(&at)
+    .execute(&state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn manual_retry_clears_runtime_failures_but_keeps_rejections() {
     let (state, root) = verification_test_state().await;
     sqlx::query(

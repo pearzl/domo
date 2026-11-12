@@ -68,7 +68,7 @@ function task(overrides: Partial<Task> = {}): Task {
     attempts: 0,
     rejections: 0,
     last_error: null,
-    last_failure_kind: null,
+    last_failure_kind: null,    failure_summary: null,
     waiting_reason: null,
     result_summary: null,
     verifier_issues: [],

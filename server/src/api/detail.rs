@@ -133,7 +133,10 @@ pub(super) async fn load_detail(state: &AppState, id: &str) -> Result<ProjectDet
         project.proposal.as_deref()
     };
     let proposal = proposal_raw.and_then(|raw| serde_json::from_str::<AnalysisProposal>(raw).ok());
-    let tasks = task_views(tasks);
+    let mut tasks = task_views(tasks);
+    // 模型判定只叠加在摘要上，机械分类仍是任务与作业记录本身。
+    crate::failure_ai::attach_tasks(&state.db, id, &mut tasks).await?;
+    crate::failure_ai::attach_jobs(&state.db, id, &mut jobs).await?;
     let merge_conflicts = project
         .merge_conflicts
         .as_deref()

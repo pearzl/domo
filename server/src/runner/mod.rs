@@ -30,6 +30,7 @@ mod verifier;
 mod worktree;
 
 use self::agent::{append_log_separator, continuation_allowed, merge_usage, run_agent_job};
+pub(crate) use self::lifecycle::record_outcome;
 
 /// 项目工作区出现未提交文件时的阻塞原因前缀；用于去重识别。
 const DIRTY_WORKSPACE_NOTE: &str = "项目工作区存在未提交文件";
@@ -246,10 +247,8 @@ mod tests {
 }
 pub(crate) use self::analysis::apply_analysis_plan_locked;
 use self::analysis::{handle_analysis_failure, handle_analysis_plan, handle_analysis_questions};
-pub(crate) use self::common::{analysis_needs_dispatch, insert_message};
-use self::common::{
-    load_job, load_project, load_task, parsed_error, result_is_failure, role_label,
-};
+pub(crate) use self::common::{analysis_needs_dispatch, insert_message, load_job};
+use self::common::{load_project, load_task, parsed_error, result_is_failure, role_label};
 pub(crate) use self::executor::cleanup_task_artifacts;
 use self::executor::{handle_executor_failure, handle_executor_success};
 use self::lifecycle::{fail_runtime, finish_job, mark_archived_job, mark_canceled_job};
@@ -306,6 +305,20 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
     }
     if job.role == "merge_conflict" {
         return merge::run(state, &job).await;
+    }
+    if job.role == JOB_ROLE_FAILURE_CLASSIFY {
+        // 分类作业由失败结算直接执行，不经过调度器；误入此处只结算，不碰业务状态。
+        let _ = sqlx::query(
+            "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = ?",
+        )
+        .bind(JOB_STATUS_FAILED)
+        .bind("失败分类作业不能由调度器执行")
+        .bind(now())
+        .bind(&job.id)
+        .bind(JOB_STATUS_RUNNING)
+        .execute(&state.db)
+        .await;
+        return Ok(());
     }
     let mut project = load_project(&state.db, &job.project_id)
         .await?
@@ -959,12 +972,10 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
                 state.cfg.stall_timeout.as_secs()
             )
         } else {
-            let detail = format!("{}\n{}", run.stderr, run.stdout);
-            format!(
-                "Agent 进程退出码 {:?}: {}",
-                run.exit_code,
-                crate::failure::error_detail(&detail, 30)
-            )
+            // 失败细节由适配层按各自的输出协议提取，这里只负责加上"进程退出"
+            // 这个与 Agent 无关的上下文。
+            let detail = agents::failure_text(&agent, &run);
+            format!("Agent 进程退出码 {:?}：{detail}", run.exit_code)
         };
         (JOB_STATUS_FAILED, raw_result.clone(), Some(reason))
     } else if let Some(reported) = run.reported_error.clone() {

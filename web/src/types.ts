@@ -44,6 +44,14 @@ export interface FailureSummary {
   message: string;
   status: number | null;
   retry_after_ms: number | null;
+  /** 当前 kind 来自哪里：机械规则还是模型判定。 */
+  source: "mechanical" | "ai";
+  /** 模型判定进度：none / pending / done / failed。 */
+  ai_state: "none" | "pending" | "done" | "failed";
+  /** 模型给出的原始类别（quota、auth…），便于和机械结果对照。 */
+  ai_category: string | null;
+  /** 模型判定后保留的机械结论。 */
+  mechanical_kind: string | null;
 }
 
 export type UsageAggregateMetric =
@@ -311,6 +319,8 @@ export interface Task {
   rejections: number;
   last_error: string | null;
   last_failure_kind: string | null;
+  /** 从 last_error 派生的可读摘要；原文仍在 last_error。 */
+  failure_summary: FailureSummary | null;
   waiting_reason: string | null;
   result_summary: string | null;
   verifier_issues: string[];

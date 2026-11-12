@@ -353,10 +353,12 @@ pub async fn pending_manual(
     task_id: Option<&str>,
 ) -> Result<bool> {
     let job = sqlx::query_as::<_, JobRow>(
-        "SELECT * FROM jobs WHERE project_id = ? AND task_id IS ? ORDER BY rowid DESC LIMIT 1",
+        "SELECT * FROM jobs WHERE project_id = ? AND task_id IS ? AND role != ? \
+         ORDER BY rowid DESC LIMIT 1",
     )
     .bind(&project.id)
     .bind(task_id)
+    .bind(JOB_ROLE_FAILURE_CLASSIFY)
     .fetch_optional(&state.db)
     .await?;
     let Some(job) = job else {

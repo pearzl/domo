@@ -200,6 +200,24 @@ pub fn diagnose(agent: &AgentRow, run: &AgentRun) -> Diagnosis {
     dispatch_diagnose(&AgentConfig::from_row(agent), run)
 }
 
+/// 没有可上报错误时的固定说明。进程被杀、什么都没输出时，退出码之外
+/// 没有更多信息，完整输出仍在作业日志里。
+pub const NO_DETAIL_TEXT: &str = "进程异常终止，没有可上报的错误（完整输出见作业日志）";
+
+/// 写入 `jobs.error` / `tasks.last_error` 的失败文本。这是失败细节离开
+/// 适配层的唯一出口：上层拿到的永远是与具体 Agent 无关的一句话。
+pub fn failure_text(agent: &AgentRow, run: &AgentRun) -> String {
+    describe(diagnose(agent, run).stored_text())
+}
+
+fn describe(text: String) -> String {
+    if text.trim().is_empty() {
+        NO_DETAIL_TEXT.to_string()
+    } else {
+        text
+    }
+}
+
 pub fn recover_session(
     agent: &AgentRow,
     job_id: &str,

@@ -88,3 +88,15 @@
 - 原会话继续前把输入、结果、输出、错误和费用保存到 `job_runs`；用量聚合读取 `accounting_jobs`，包含当前作业与历史运行。
 - 会话账本提供累计值时扣除已入账部分，避免重复计费。
 - 资源操作（worktree 回收、分支归档）在数据库外执行，失败时留下可重入标记，由启动恢复重试。
+
+## 8. 失败原文与分类
+
+- 作业与任务只保存一条错误：`jobs.error` / `tasks.last_error`。**这条文本由 Agent 适配层生成**（`agents/diagnostic.rs`，每个适配器按自己的输出协议解析）：有结构化错误事件时写成一行 JSON，只含类别、HTTP 状态、重试时间与说明，例如 `{"type":"provider.quota","status":429,"message":"You've reached your 5-hour usage limit"}`；没有错误事件时取输出末尾若干行（编译错误、堆栈）压成一行。流里的 `step_start`、`reasoning`、`tool_use` 是活动记录，不是错误，不进入任务记录。原始 stdout/stderr 仍完整保存在 `jobs.stdout` / `jobs.stderr`，排查时看这两列。
+- 适配层之上（结算、视图、失败分类、提示词）只接触这条已归一化的文本，不再解析任何 Agent 的输出格式；新增一种 Agent 只需在适配层声明自己的错误事件形状。
+- 界面展示的摘要（kind、HTTP 状态、建议重试时间）在读取时从这条文本派生，不单独落库；文本本身可在「查看原始错误」展开。
+- 机械分类（`agents/diagnostic.rs` 的 `Diagnosis::failure_kind`、`domain::classify_failure`）是唯一影响调度决策的结论：它决定限流冷却、换人与任务连续失败计数，并写入 `jobs.failure_kind`。它按状态码和关键词匹配，跨供应商只保证“限流 / 永久 / 波动 / 协议 / 任务”五档。
+- 模型补判也是一次 Agent 调用，因此同样是一条作业：`jobs` 里一行 `role = failure_classify`，`execution_job_id` 指向被判定作业。它像其他作业一样记录 Agent、提示词、`stdout` / `stderr`、退出码、耗时、token 与费用，结论写在 `result`（`{"category","retry_after_seconds","mechanical_kind","source_job"}`）与 `failure_kind`（映射后的调度档位）里，失败时 `error` 写原因、状态为 `failed`。费用因此自动进入 `accounting_jobs`，报表与预算口径不需要单列。
+- 只有机械规则自己定不下来时才创建这条作业（`Diagnosis::needs_model_judgement`）：结构化事件但类别未知、429 / 额度类没有给出恢复时间、或者会话已经跑起来却只留下无法识别的文本。超时、卡死、被外部终止、什么都没输出，以及会话没起来就退出的本地启动失败，都属于已确定的事实，不调用模型。
+- 判定在结算之后异步进行，不阻塞结算；同一时刻只跑一次，超时 90 秒。它不覆盖被判定作业与任务的机械分类，只在读取时叠加到摘要上并标注来源（机械 / AI）；唯一的状态影响是更新失败 Agent 的 `cooldown_until`：额度耗尽给出恢复时间时按该时间冷却，没有恢复时间按 24 小时冷却。
+- 分类作业固定在 `task_id` 为空的项目级位置，不进入派发队列，也不参与 `pending_manual`、重试入口与阶段判断；服务重启时遗留的 `running` 行直接结算为失败。
+- 判定失败、无可用 Agent、服务重启都只把这条作业记为失败，不重试、不改动业务状态；`DOMO_FAILURE_CLASSIFY=0` 关闭判定，`DOMO_FAILURE_CLASSIFY_AGENT=<名称>` 固定使用的 Agent。

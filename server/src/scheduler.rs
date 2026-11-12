@@ -93,6 +93,20 @@ async fn recover(state: &AppState) -> Result<()> {
             .fetch_one(&state.db)
             .await?;
         let dir = paths::job_dir(&PathBuf::from(workspace), &job.id);
+        // 分类作业随进程结束，重启后不会再有结果；它也没有业务状态要恢复。
+        if job.role == JOB_ROLE_FAILURE_CLASSIFY {
+            sqlx::query(
+                "UPDATE jobs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = ?",
+            )
+            .bind(JOB_STATUS_FAILED)
+            .bind("服务重启，失败分类未完成")
+            .bind(now())
+            .bind(&job.id)
+            .bind(JOB_STATUS_RUNNING)
+            .execute(&state.db)
+            .await?;
+            continue;
+        }
         let raw = tokio::fs::read_to_string(dir.join("result.json"))
             .await
             .ok();
@@ -1837,6 +1851,7 @@ fn role_label(role: &str) -> &'static str {
         ROLE_VERIFIER => "验收",
         JOB_ROLE_ACCEPTANCE => "项目验收",
         JOB_ROLE_REPLAN_REVIEW => "重规划审批",
+        JOB_ROLE_FAILURE_CLASSIFY => "失败分类",
         JOB_ROLE_SUMMARY => "总结",
         _ => "未知",
     }

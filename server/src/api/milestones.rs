@@ -49,7 +49,9 @@ pub(super) async fn save_task_guidance(
         .bind(&task.id)
         .fetch_one(&state.db)
         .await?;
-    Ok(Json(TaskView::from_row(row)))
+    let mut view = TaskView::from_row(row);
+    crate::failure_ai::attach_task(&state.db, &mut view).await?;
+    Ok(Json(view))
 }
 
 pub(super) async fn set_task_milestone(
@@ -94,7 +96,9 @@ pub(super) async fn set_task_milestone(
     )
     .await;
     let row = load_project_task(&state, &project_id, &task.id).await?;
-    Ok(Json(TaskView::from_row(row)))
+    let mut view = TaskView::from_row(row);
+    crate::failure_ai::attach_task(&state.db, &mut view).await?;
+    Ok(Json(view))
 }
 
 pub(super) async fn accept_milestone(
