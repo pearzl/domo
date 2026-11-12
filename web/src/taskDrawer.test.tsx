@@ -216,13 +216,9 @@ describe("TaskDrawer 首屏区块", () => {
 });
 
 describe("TaskDrawer 信息去重", () => {
-  it("无 gate 时保留一个默认收起的原始错误入口", () => {
+  it("无 gate 时也不渲染原始错误入口：摘要之外不再展开审计原文", () => {
     const markup = renderDrawer(task({ last_error: RAW }));
-    expect((markup.match(/查看原始错误/g) ?? []).length).toBe(1);
-    const entry = markup.slice(markup.indexOf('<details class="raw-error'));
-    const detailsTag = entry.slice(0, entry.indexOf(">"));
-    expect(detailsTag).not.toContain("open");
-    expect(entry.slice(0, entry.indexOf("查看原始错误"))).not.toContain(RAW);
+    expect(markup).not.toContain("查看原始错误");
   });
 
   it("blocked 时抽屉不额外渲染原始错误入口，由 gate 面板承载", () => {

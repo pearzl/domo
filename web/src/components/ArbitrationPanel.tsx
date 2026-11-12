@@ -79,10 +79,9 @@ export function ArbitrationPanel({
   }
 
   const roleLabel = context?.role === "verifier" ? "验收" : "执行";
-  // 默认只展示摘要；原文（可能是一整份 stdout）折叠在“查看原始错误”里。
+  // 阻塞原因只取摘要或决策原因：原始错误是审计数据，不在任务视图展开。
   const failure = context?.task.failure_summary ?? null;
-  const rawError = context?.task.last_error ?? null;
-  const reason = failure?.message ?? context?.decision_reason ?? rawError ?? "等待人工处理";
+  const reason = failure?.message ?? context?.decision_reason ?? "等待人工处理";
 
   return (
     <section className="arbitration-panel">
@@ -106,14 +105,6 @@ export function ArbitrationPanel({
             <p><strong>阻塞原因</strong></p>
             {failure ? <FailureSummaryNote summary={failure} /> : null}
             <RichContent content={reason} />
-            {rawError && rawError !== reason ? (
-              <details className="raw-error drawer-fold">
-                <summary>查看原始错误（{rawError.length} 字符）</summary>
-                <div className="error-box">
-                  <RichContent content={rawError} />
-                </div>
-              </details>
-            ) : null}
           </div>
           {context.agent_guidance ? (
             <details className="reference-fold">
@@ -146,10 +137,10 @@ export function ArbitrationPanel({
                     {ROLE_LABELS[job.role] ?? job.role} · {job.agent_name ?? "—"} ·{" "}
                     {jobStatusLabel(job.status)}
                     {job.failure_summary
-                      ? ` · ${failureSummaryLabel(job.failure_summary.kind)} · ${shortText(
-                          job.failure_summary.message,
-                          100,
-                        )}`
+                      ? ` · ${failureSummaryLabel(
+                          job.failure_summary.kind,
+                          job.failure_summary.ai_category,
+                        )} · ${shortText(job.failure_summary.message, 100)}`
                       : job.error
                         ? " · 失败 · 摘要不可用"
                         : ""}

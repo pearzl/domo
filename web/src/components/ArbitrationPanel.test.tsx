@@ -54,7 +54,7 @@ describe("重规划决策呈现", () => {
     expect(text).toContain("重跑完整矩阵");
     for (const detail of rendered!.root.findAllByType("details")) expect(detail.props.open).not.toBe(true);
   });
-  it("阻塞原因只展示摘要，原始错误折叠收起", async () => {
+  it("阻塞原因只展示摘要，不再提供原始错误入口", async () => {
     const raw = `Agent 进程退出码 Some(1): ${"x".repeat(5000)}`;
     vi.mocked(api.getTaskArbitration).mockResolvedValue({
       project: { id: "project", name: "项目", stage: "executing", status: "blocked", blocked_reason: "T5：等待人工选择" },
@@ -81,10 +81,8 @@ describe("重规划决策呈现", () => {
     expect(text).toContain("You've reached your 5-hour usage limit.");
     expect(text).toContain("限流");
     expect(text).toContain("HTTP 429");
-    const fold = rendered!.root.findAllByType("summary")
-      .find((node) => JSON.stringify(node.props.children).includes("查看原始错误"));
-    expect(fold).toBeTruthy();
-    expect(fold!.children.join("")).toContain(`${raw.length}`);
+    // 原文是审计数据，任务视图只给摘要；完整内容在作业详情的日志里。
+    expect(text).not.toContain("查看原始错误");
     for (const detail of rendered!.root.findAllByType("details")) expect(detail.props.open).not.toBe(true);
   });
   it("验收等待提供重新验收入口，不把阻塞统一描述为执行失败", async () => {
@@ -127,7 +125,7 @@ describe("重规划决策呈现", () => {
         onRefresh={async () => {}} disabled={false} onLegacyRetry={() => {}} />);
     });
     const text = JSON.stringify(rendered!.toJSON());
-    expect(text).toContain("配置错误（AI）");
+    expect(text).toContain("额度耗尽（AI）");
     expect(text).toContain("机械分类原判");
     expect(text).toContain("模型判定为");
   });

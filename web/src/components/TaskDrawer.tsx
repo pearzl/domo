@@ -39,7 +39,6 @@ import {
   drawerLayout,
   drawerTabSections,
   hasVerifierFeedback,
-  rawErrorEntry,
   verifierFeedback,
   type DepsField,
   type DrawerTabKey,
@@ -48,7 +47,6 @@ import {
 import {
   Badge,
   FAILURE_KIND_LABELS,
-  FailureSummaryNote,
   TaskStateBadge,
   failureSummaryTitle,
 } from "../ui";
@@ -154,13 +152,11 @@ export function TaskDrawer({
       : "";
   // 视图分组：每个 tail 区块只归属一个视图，切换视图即换页。
   const tabSections = drawerTabSections(layout);
-  // 裁决面板与原始错误入口已经呈现失败原因，验收摘要不再重复同一条原文。
+  // 裁决面板已呈现失败原因，验收摘要不再重复同一条原文。
   const verificationRecapValue = verificationRecap(
     {
       ...task,
-      last_error: layout.gateCarriesError || rawErrorEntry(layout) === "collapsed"
-        ? null
-        : task.last_error,
+      last_error: layout.gateCarriesError ? null : task.last_error,
     },
     verificationHistory.history,
     verificationHistory.state,
@@ -494,18 +490,6 @@ export function TaskDrawer({
       </details>
     </section>
   );
-  const rawErrorSection =
-    rawErrorEntry(layout) === "collapsed" && task.last_error ? (
-      <details className="raw-error drawer-fold" key="rawError">
-        <summary>查看原始错误（{task.last_error.length} 字符）</summary>
-        {task.failure_summary ? (
-          <FailureSummaryNote summary={task.failure_summary} showMessage />
-        ) : null}
-        <div className="error-box">
-          <RichContent content={task.last_error} />
-        </div>
-      </details>
-    ) : null;
   const saveGuidance = async () => {
     const ok = await onSaveGuidance(guidance);
     if (ok) guidanceDraft.clear(guidance);
@@ -694,8 +678,6 @@ export function TaskDrawer({
         return feedbackSection ? <div key={key}>{feedbackSection}</div> : null;
       case "deps":
         return <div key={key}>{depsSection}</div>;
-      case "rawError":
-        return rawErrorSection;
       case "guidance":
         return <div key={key}>{guidanceSection}</div>;
       case "jobs":

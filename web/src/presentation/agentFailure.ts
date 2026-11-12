@@ -44,7 +44,10 @@ export function agentFailureStatus(
   const kindLabel = agent.failure_kind
     ? (FAILURE_KIND_LABELS[agent.failure_kind] ?? agent.failure_kind)
     : agent.failure_summary
-      ? failureSummaryLabel(agent.failure_summary.kind)
+      ? failureSummaryLabel(
+          agent.failure_summary.kind,
+          agent.failure_summary.ai_category,
+        )
       : null;
 
   const label = [
@@ -57,7 +60,10 @@ export function agentFailureStatus(
 
   const title = [
     agent.failure_summary
-      ? `${failureSummaryLabel(agent.failure_summary.kind)}：${agent.failure_summary.message}`
+      ? `${failureSummaryLabel(
+          agent.failure_summary.kind,
+          agent.failure_summary.ai_category,
+        )}：${agent.failure_summary.message}`
       : kindLabel,
     agent.failure_summary && agent.failure_summary.status !== null
       ? `HTTP ${agent.failure_summary.status}`

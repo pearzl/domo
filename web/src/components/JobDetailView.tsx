@@ -157,7 +157,8 @@ export function JobDetailView({
           ) : null}
           {failure ? (
             <Badge tone="danger">
-              {failureSummaryLabel(failure.kind)} · {shortText(failure.message, 60)}
+              {failureSummaryLabel(failure.kind, failure.ai_category)} ·{" "}
+              {shortText(failure.message, 60)}
             </Badge>
           ) : job.failure_kind ? (
             <Badge tone="danger">

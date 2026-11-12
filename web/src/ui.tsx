@@ -182,7 +182,29 @@ export const FAILURE_SUMMARY_LABELS: Record<string, string> = {
   unknown: "失败",
 };
 
-export function failureSummaryLabel(kind?: string | null): string {
+/** 模型类别比机械档位具体：额度耗尽不能显示成「配置错误」。 */
+export const FAILURE_AI_CATEGORY_LABELS: Record<string, string> = {
+  quota: "额度耗尽",
+  rate_limit: "限流",
+  auth: "认证失败",
+  config: "配置错误",
+  context_limit: "上下文超限",
+  content: "内容被拒",
+  network: "网络波动",
+  unknown: "无法判定",
+};
+
+/**
+ * 失败文案。模型给出类别时以它为准（`ai_category` 只在判定完成后才有值），
+ * 否则退回机械档位的通用说法。
+ */
+export function failureSummaryLabel(
+  kind?: string | null,
+  aiCategory?: string | null,
+): string {
+  if (aiCategory && FAILURE_AI_CATEGORY_LABELS[aiCategory]) {
+    return FAILURE_AI_CATEGORY_LABELS[aiCategory];
+  }
   if (!kind) return "失败";
   return FAILURE_SUMMARY_LABELS[kind] ?? kind;
 }
@@ -202,9 +224,11 @@ export function failureSummaryTitle(summary?: {
   kind: string;
   source: string;
   ai_state: string;
+  ai_category?: string | null;
 } | null): string {
   if (!summary) return "失败";
-  return `${failureSummaryLabel(summary.kind)}（${failureSourceLabel(summary)}）`;
+  const label = failureSummaryLabel(summary.kind, summary.ai_category);
+  return `${label}（${failureSourceLabel(summary)}）`;
 }
 
 /** 失败摘要说明：来源、HTTP 状态、建议重试时间，以及和机械结论的差异。 */
@@ -232,7 +256,7 @@ export function FailureSummaryNote({
       summary.mechanical_kind !== summary.kind ? (
         <p className="muted">
           机械分类原判 {failureSummaryLabel(summary.mechanical_kind)}
-          ，模型判定为 {failureSummaryLabel(summary.kind)}。
+          ，模型判定为 {failureSummaryLabel(summary.kind, summary.ai_category)}。
         </p>
       ) : null}
     </div>

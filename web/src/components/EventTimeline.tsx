@@ -646,7 +646,7 @@ function JobRow({
           {failure ? (
             <span className="event-failure">
               <Badge tone="danger" title={failure.message}>
-                {failureSummaryLabel(failure.kind)}
+                {failureSummaryLabel(failure.kind, failure.ai_category)}
               </Badge>
               <span className="event-failure-message">{shortText(failure.message, 100)}</span>
             </span>

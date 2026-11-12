@@ -696,6 +696,7 @@ fn prompt(event: &FailureEvent, source: Option<&JobRow>, verdict_path: &std::pat
     format!(
         "你是 DOMO 的失败分类器。判断下面这次 Agent 失败会如何影响自动重试，只回答类别和建议重试时间。\n\n\
          ## 机械判定（供参考）\n{kind}\n\n\
+         ## 当前时间（UTC）\n{now}\n\n\
          ## 错误原文\n```\n{excerpt}\n```\n\n\
          ## 输出要求\n\
          把结果写入文件：{path}\n\
@@ -704,16 +705,28 @@ fn prompt(event: &FailureEvent, source: Option<&JobRow>, verdict_path: &std::pat
          {{\"category\": \"quota|rate_limit|auth|config|context_limit|content|network|unknown\", \
          \"retry_after_seconds\": 整数或 null}}\n\n\
          category 定义：\n\
-         - quota：账号或套餐额度耗尽（5 小时 / 日 / 月额度）。能判断恢复时间就填 retry_after_seconds，判断不了填 null。\n\
-         - rate_limit：短时频率限制（RPM / TPM / 并发），尽量给出 retry_after_seconds。\n\
+         - quota：账号或套餐额度耗尽（5 小时 / 日 / 月额度）。\n\
+         - rate_limit：短时频率限制（RPM / TPM / 并发）。\n\
          - auth：认证或授权失败（401 / 403、无效密钥）。\n\
          - config：配置错误（模型名不存在、参数非法、命令模板错误）。\n\
          - context_limit：上下文长度超限。\n\
          - content：模型拒绝或内容过滤。\n\
          - network：网络、DNS、连接中断或服务端 5xx 抖动。\n\
          - unknown：无法判断。\n\n\
-         retry_after_seconds 取 0 到 86400 的整数，无法判断时用 null。判断只依据上面的证据。\n",
+         ## retry_after_seconds 怎么填\n\
+         它唯一的用途是告诉调度器这个 Agent 最早多久后可以再用。给一个上界远比填 null 有用：\
+         填 null 会让这个 Agent 被冷却一整天，给上界只冷却到恢复时间。\n\
+         因此只要原文提到周期或时间，就给出秒数，不要因为不知道窗口起点就填 null：\n\
+         - \"5-hour limit\" / \"5 小时额度\" / \"5 小时窗口\" → 18000\n\
+         - \"daily limit\" / \"24 小时\" / \"每日额度\" → 86400\n\
+         - \"weekly\" / \"monthly\" / \"每周\" / \"每月\" → 86400（上限是一天，按 86400 封顶）\n\
+         - \"retry after 30\" / \"请 30 秒后重试\" / \"Retry-After: 120\" → 30 / 120\n\
+         - 原文给出恢复时刻（如 \"resets at 18:00\"）→ 用该时刻减去上面的当前时间；算不出就按同类周期的整窗\n\
+         窗口起点未知时按整窗计：5 小时额度耗尽最坏等 5 小时，不是长期不可用。\n\
+         只有原文完全没有任何时间或周期线索（例如只有一条 429 状态码）时才填 null。\n\n\
+         retry_after_seconds 取 0 到 86400 的整数。判断只依据上面的证据，允许按上述规则推算上界。\n",
         kind = kind_label(&event.mechanical_kind),
+        now = Utc::now().to_rfc3339(),
         path = verdict_path.display()
     )
 }
@@ -1146,6 +1159,51 @@ mod tests {
             let summary = summary.unwrap();
             assert_eq!(summary.source, SOURCE_MECHANICAL);
             assert_eq!(summary.ai_state, expected);
+        }
+    }
+
+    /// 补判历史的失败：按新流程真实调用一次 Agent，结果写进正式库，与“当时
+    /// 就在跑新代码”的效果一致。需要真实 CLI 与网络，不进 CI。
+    ///
+    /// ```text
+    /// DOMO_CLASSIFY_JOBS=job_a,job_b DOMO_FAILURE_CLASSIFY_AGENT=qiniu-ai/conatus-free \
+    ///   cargo test --quiet classify_recorded_failures -- --ignored --nocapture
+    /// ```
+    #[tokio::test]
+    #[ignore = "需要真实 Agent CLI 与网络，仅用于手工补判历史失败"]
+    async fn classify_recorded_failures() {
+        let ids = std::env::var("DOMO_CLASSIFY_JOBS").expect("需要 DOMO_CLASSIFY_JOBS");
+        let cfg = crate::config::Config::from_env().expect("读取配置");
+        let pool = crate::db::connect(&cfg.db_path())
+            .await
+            .expect("打开数据库");
+        let (notify, _rx) = tokio::sync::mpsc::channel(8);
+        let state = AppState::new(pool.clone(), cfg, crate::events::EventBus::new(), notify);
+        for job_id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            let job = crate::runner::load_job(&pool, job_id)
+                .await
+                .expect("查询作业")
+                .expect("作业存在");
+            let event = FailureEvent {
+                project_id: job.project_id.clone(),
+                task_id: job.task_id.clone(),
+                job_id: Some(job.id.clone()),
+                agent_id: job.agent_id.clone(),
+                mechanical_kind: job.failure_kind.clone().unwrap_or_default(),
+                error: job.error.clone().unwrap_or_default(),
+                // 机械规则给出了“限流”却没给出恢复时间，正是要补判的形态。
+                needs_judgement: true,
+            };
+            println!("\n== {job_id}：机械判定 {} ==", event.mechanical_kind);
+            classify(state.clone(), event).await.expect("分类执行");
+            match latest_for_job(&pool, job_id).await.expect("回查分类作业") {
+                Some(judgement) => println!(
+                    "分类结果：state={} kind={:?} category={:?} retry_after_ms={:?}",
+                    judgement.state, judgement.kind, judgement.category, judgement.retry_after_ms
+                ),
+                None => println!("分类结果：没有写入分类作业"),
+            }
+            println!("任务摘要：{:#?}", job_summary(&pool, &job).await);
         }
     }
 }

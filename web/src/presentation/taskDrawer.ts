@@ -12,7 +12,6 @@ export type DrawerTailSection =
   | "acceptance"
   | "feedback"
   | "deps"
-  | "rawError"
   | "guidance"
   | "jobs"
   | "events"
@@ -40,7 +39,7 @@ export interface DrawerLayout {
   lead: DrawerLead;
   /// 首区块之后依次呈现的区块；tail 内每个区块只出现一次，末尾固定为 Agent 池。
   tail: DrawerTailSection[];
-  /// gate 面板承载失败原因与原始错误，抽屉其它位置不再完整重复。
+  /// gate 面板承载失败原因，抽屉其它位置不再重复同一段原因。
   gateCarriesError: boolean;
 }
 
@@ -91,8 +90,8 @@ export function drawerLayout(task: DrawerTaskInput): DrawerLayout {
   tail.push("history");
   tail.push("deps");
 
-  // 原始错误只保留一个默认收起的入口；有 gate 时由 gate 面板承载。
-  if (!gateCarriesError && task.last_error) tail.push("rawError");
+  // 失败原因只在 gate 面板或验收摘要里出现一次；原始错误属于审计数据，
+  // 由作业详情的作业日志承载，任务视图不再重复展开。
   tail.push("guidance", "jobs", "events", "agentPool");
 
   return { lead, tail, gateCarriesError };
@@ -125,7 +124,6 @@ export const DRAWER_SECTION_TAB: Record<DrawerTailSection, DrawerTabKey> = {
   verification: "status",
   milestone: "status",
   feedback: "status",
-  rawError: "status",
   guidance: "status",
   description: "content",
   acceptance: "content",
@@ -218,11 +216,6 @@ export const DEPS_FIELD_LABELS: Record<DepsField, string> = {
   archiveRef: "归档 ref",
   archiveRecovery: "恢复命令",
 };
-
-/// 原始错误入口：没有 gate 承载时保留一个默认收起的入口，有 gate 时由 gate 面板承载。
-export function rawErrorEntry(layout: DrawerLayout): "collapsed" | "none" {
-  return layout.tail.includes("rawError") ? "collapsed" : "none";
-}
 
 /// 首区块标题，用于首屏断言。
 export const DRAWER_LEAD_TITLES: Record<DrawerLead, string> = {

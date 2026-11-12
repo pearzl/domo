@@ -18,7 +18,6 @@ import {
   drawerTabSections,
   hasVerifierFeedback,
   isTaskTerminal,
-  rawErrorEntry,
   verifierFeedback,
 } from "./taskDrawer";
 
@@ -188,7 +187,7 @@ describe("抽屉的分页视图", () => {
     expect(sections.deps).toEqual(["deps", "agentPool"]);
     expect(sections.history).toEqual(["history", "events"]);
     // 状态页只留下裁决、结果、验收与人工指导，长篇的任务说明与验收标准已独立成页。
-    for (const key of ["milestone", "feedback", "guidance", "rawError"] as const) {
+    for (const key of ["milestone", "feedback", "guidance"] as const) {
       expect(DRAWER_SECTION_TAB[key]).toBe("status");
     }
   });
@@ -213,7 +212,7 @@ describe("drawerLayout 区块顺序", () => {
     }
   });
 
-  it("gate 首区块承载失败原因，抽屉不再追加原始错误入口", () => {
+  it("gate 首区块承载失败原因，抽屉其它位置不再重复原因或原文", () => {
     for (const input of [
       { ...base, status: "blocked" },
       { ...base, human_gate: "milestone" },
@@ -222,20 +221,14 @@ describe("drawerLayout 区块顺序", () => {
       expect(layout.lead).toBe("gate");
       expect(layout.gateCarriesError).toBe(true);
       expect(layout.tail).not.toContain("rawError" as never);
-      expect(rawErrorEntry(layout)).toBe("none");
     }
   });
 
-  it("无 gate 且有失败原因时保留一个默认收起的原始错误入口", () => {
+  it("任务视图不提供原始错误入口：摘要之外不再展开审计原文", () => {
     for (const input of [base, { ...base, stage: "completed" }, { ...base, status: "canceled" }]) {
       const layout = drawerLayout({ ...input, last_error: "boom" });
-      expect(layout.tail.filter((item) => (item as string) === "rawError")).toHaveLength(1);
-      expect(rawErrorEntry(layout)).toBe("collapsed");
+      expect(layout.tail.filter((item) => (item as string) === "rawError")).toHaveLength(0);
     }
-  });
-
-  it("没有失败原因时不渲染原始错误入口", () => {
-    expect(rawErrorEntry(drawerLayout(base))).toBe("none");
   });
 
   it("验收标准只出现一次，且紧跟任务描述之后", () => {
