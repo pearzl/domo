@@ -194,8 +194,15 @@ fn check_task(task: &TaskRow, action: TaskAction) -> Result<()> {
                 "只有尚未开始的任务可以调整排队顺序",
             ))
         }
-        TaskAction::Arbitrate if task.status.as_deref() != Some(STATUS_BLOCKED) => {
-            Err(TransitionError::Rejected("只有阻塞中的任务可以裁决"))
+        // 排队中的任务也可能需要人工介入：限流冷却期间人仍可以换 Agent 或
+        // 用新会话直接执行，不必等冷却结束。
+        TaskAction::Arbitrate
+            if !matches!(
+                task.status.as_deref(),
+                Some(STATUS_BLOCKED | STATUS_QUEUED)
+            ) =>
+        {
+            Err(TransitionError::Rejected("只有阻塞或排队等待中的任务可以裁决"))
         }
         _ => Ok(()),
     }

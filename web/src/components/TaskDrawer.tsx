@@ -640,7 +640,8 @@ export function TaskDrawer({
         onRefresh={onRefresh}
         disabled={archived}
       />
-    ) : task.status === "blocked" ? (
+    ) : task.status === "blocked" ||
+      (task.status === "queued" && task.last_failure_kind === "rate_limit") ? (
       <ArbitrationPanel
         projectId={task.project_id}
         task={task}

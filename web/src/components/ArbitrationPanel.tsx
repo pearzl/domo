@@ -79,13 +79,20 @@ export function ArbitrationPanel({
   }
 
   const roleLabel = context?.role === "verifier" ? "验收" : "执行";
+  // 限流带明确恢复时间时任务留在队列里等，不是阻塞；面板只提供“等”以外的选择。
+  const autoWaiting = task.status === "queued";
   // 阻塞原因只取摘要或决策原因：原始错误是审计数据，不在任务视图展开。
   const failure = context?.task.failure_summary ?? null;
   const reason = failure?.message ?? context?.decision_reason ?? "等待人工处理";
 
   return (
     <section className="arbitration-panel">
-      <h3>{context?.replan_request?.state === "waiting" ? "需要补充条件" : context?.replan_request ? "上级决策" : context?.role === "verifier" ? "验收条件与处置" : "人工裁决"}</h3>
+      <h3>{autoWaiting ? "限流冷却中" : context?.replan_request?.state === "waiting" ? "需要补充条件" : context?.replan_request ? "上级决策" : context?.role === "verifier" ? "验收条件与处置" : "人工裁决"}</h3>
+      {autoWaiting ? (
+        <p className="muted">
+          冷却到期会自动继续原会话，无需人工处理。等待期间可以直接换 Agent 或用新会话执行。
+        </p>
+      ) : null}
       {context?.replan_request ? <p className="muted">
         {context.replan_request.state === "waiting"
           ? "等待输入或处理条件：补齐后可重新决策，或记录指导让原任务继续。"
@@ -102,7 +109,7 @@ export function ArbitrationPanel({
       {context ? (
         <>
           <div className="blocked-banner">
-            <p><strong>阻塞原因</strong></p>
+            <p><strong>{autoWaiting ? "等待原因" : "阻塞原因"}</strong></p>
             {failure ? <FailureSummaryNote summary={failure} /> : null}
             <RichContent content={reason} />
           </div>

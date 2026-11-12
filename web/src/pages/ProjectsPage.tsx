@@ -352,7 +352,9 @@ function renderProjectCards(
         </div>
         <p className="goal-line">{project.goal || "尚未输入项目目标"}</p>
         {project.blocked_reason ? (
-          <p className="blocked-line">阻塞：{project.blocked_reason}</p>
+          <p className="blocked-line">
+            {project.status === "blocked" ? "阻塞" : "等待"}：{project.blocked_reason}
+          </p>
         ) : null}
         <div className="meta-line">
           <span className="project-path" title={project.repo_path}>{project.workspace_type === "plain" ? "目录" : "Git"} · {project.repo_path}</span>

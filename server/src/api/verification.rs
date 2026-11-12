@@ -429,7 +429,7 @@ pub(super) async fn submit_arbitration(
          last_error = NULL, \
          last_failure_kind = NULL, waiting_reason = NULL, human_gate = NULL, guidance = ?, \
          forced_agent_id = ?, forced_agent_role = ?, retry_agent_id = ?, retry_role = ?, \
-         updated_at = ? WHERE id = ? AND status = ?",
+         updated_at = ? WHERE id = ? AND COALESCE(status, '') IN ('blocked', 'queued')",
     )
     .bind(STATUS_QUEUED)
     .bind(if reset_counts { 0 } else { task.attempts })
@@ -444,7 +444,6 @@ pub(super) async fn submit_arbitration(
     .bind(reset_counts.then_some(role))
     .bind(now())
     .bind(&task.id)
-    .bind(STATUS_BLOCKED)
     .execute(&mut *tx)
     .await?;
     sqlx::query(

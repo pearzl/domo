@@ -377,6 +377,93 @@ pub async fn pending_manual(
     )
 }
 
+/// 失败带明确恢复时间（限流、带重置时间的额度耗尽）时，工作留在队列里等冷却
+/// 到期自动续原会话，不打断人。写的是与人工“继续”相同的持久意图，因此调度、
+/// 队列和审计读到的都是同一种继续请求；等待期间人工仍可裁决换 Agent 或新会话，
+/// 那条路径会删掉这里的请求。
+pub async fn queue_auto_resume(
+    state: &AppState,
+    job: &JobRow,
+    kind: crate::domain::FailureKind,
+    until: &str,
+    reason: &str,
+) -> Result<()> {
+    let agent_id = job
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("作业没有关联 Agent，无法自动续期"))?;
+    // 队列与任务视图显示本地时间：UTC 的冷却截止时间会让人差出时区。
+    let local_until = chrono::DateTime::parse_from_rfc3339(until)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| until.to_string());
+    let note = format!("限流冷却至 {local_until}，到点自动继续原会话");
+    match job.task_id.as_deref() {
+        Some(task_id) => {
+            sqlx::query(
+                "UPDATE tasks SET status = 'queued', waiting_reason = ?, \
+                 last_failure_kind = ?, last_agent_id = COALESCE(agent_id, last_agent_id), \
+                 updated_at = ? WHERE id = ? AND COALESCE(status, '') NOT IN ('canceled', 'paused', 'pausing') \
+                 AND stage != 'completed'",
+            )
+            .bind(&note)
+            .bind(kind.as_str())
+            .bind(domain::now())
+            .bind(task_id)
+            .execute(&state.db)
+            .await?;
+            sqlx::query(
+                "INSERT INTO retry_requests(task_id, job_id, agent_id, role, requested_at) \
+                 VALUES(?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET job_id = excluded.job_id, \
+                 agent_id = excluded.agent_id, role = excluded.role, requested_at = excluded.requested_at",
+            )
+            .bind(task_id)
+            .bind(&job.id)
+            .bind(agent_id)
+            .bind(&job.role)
+            .bind(domain::now())
+            .execute(&state.db)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO project_continuations(project_id, job_id) VALUES(?, ?) \
+                 ON CONFLICT(project_id) DO UPDATE SET job_id = excluded.job_id",
+            )
+            .bind(&job.project_id)
+            .bind(&job.id)
+            .execute(&state.db)
+            .await?;
+        }
+    }
+    // 这是可自动恢复的等待：项目不该停在 blocked 等人。倒计时放在任务与队列的
+    // 等待原因里，项目层保持干净，否则界面会把自动等待显示成“阻塞”。
+    sqlx::query(
+        "UPDATE projects SET status = 'running', blocked_reason = NULL, updated_at = ? \
+         WHERE id = ? AND status IN ('blocked', 'running')",
+    )
+    .bind(domain::now())
+    .bind(&job.project_id)
+    .execute(&state.db)
+    .await?;
+    // 事件消息只带一行摘要：完整错误留在作业上，时间线不展开 JSON。
+    let brief: String = reason.chars().take(160).collect();
+    crate::events::emit_job(
+        &state.db,
+        &state.bus,
+        Some(&job.project_id),
+        job.task_id.as_deref(),
+        Some(&job.id),
+        "auto_resume_queued",
+        format!("{brief}；{note}"),
+    )
+    .await;
+    Ok(())
+}
+
 /// A failed continuation remains visible for human choice instead of silently
 /// starting a fresh session. Preserve pauses and terminal task states.
 pub async fn block_interrupted(state: &AppState, job: &JobRow, reason: &str) -> Result<()> {

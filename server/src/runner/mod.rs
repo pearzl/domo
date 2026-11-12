@@ -229,9 +229,22 @@ async fn block_missing_contract(
     Ok(())
 }
 
+/// 什么时候把限流失败留在队列里自动等：供应商给出明确恢复时间，且会话还有
+/// 继续额度。其余情况仍交给人选择继续或新会话。
+fn auto_resume_eligible(
+    kind: crate::domain::FailureKind,
+    cooldown_until: Option<&str>,
+    turns: Option<u64>,
+) -> bool {
+    kind == crate::domain::FailureKind::RateLimit
+        && cooldown_until.is_some()
+        && turns.is_some_and(|turns| turns < crate::continuation::MAX_CONTINUES)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::contract_has_proposal;
+    use super::{auto_resume_eligible, contract_has_proposal};
+    use crate::domain::FailureKind;
 
     #[test]
     fn only_a_non_empty_proposal_counts_as_a_contract() {
@@ -243,6 +256,19 @@ mod tests {
         ));
         assert!(!contract_has_proposal(&serde_json::json!({"proposal": {}})));
         assert!(!contract_has_proposal(&serde_json::json!({})));
+    }
+
+    /// 有明确恢复时间的限流才留在队列等；缺时间或继续额度用尽都交给人。
+    #[test]
+    fn rate_limit_with_a_known_recovery_time_waits_in_the_queue() {
+        let until = Some("2026-11-13T02:28:39+08:00");
+        assert!(auto_resume_eligible(FailureKind::RateLimit, until, Some(0)));
+        assert!(auto_resume_eligible(FailureKind::RateLimit, until, Some(1)));
+        assert!(!auto_resume_eligible(FailureKind::RateLimit, until, Some(2)));
+        assert!(!auto_resume_eligible(FailureKind::RateLimit, until, None));
+        assert!(!auto_resume_eligible(FailureKind::RateLimit, None, Some(0)));
+        assert!(!auto_resume_eligible(FailureKind::Permanent, until, Some(0)));
+        assert!(!auto_resume_eligible(FailureKind::Protocol, until, Some(0)));
     }
 }
 pub(crate) use self::analysis::apply_analysis_plan_locked;
@@ -1131,17 +1157,21 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             .and_then(|r| r.diagnostic.failure_kind())
             .unwrap_or(crate::domain::FailureKind::Transient);
         self::failure::apply_agent_failure(state, &agent, reason, kind).await?;
-        if let Some(delay) = record
+        // 供应商给出明确恢复时间时，冷却截止时间就是恢复时间；限流与带重置时间
+        // 的额度耗尽都属于“等得起”，不需要人干预。
+        let cooldown_until = record
             .as_ref()
             .and_then(|r| r.diagnostic.retry_after_ms)
             .filter(|ms| *ms > 0)
-        {
-            let until = chrono::Duration::try_milliseconds(delay)
-                .and_then(|duration| chrono::Utc::now().checked_add_signed(duration))
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
-                .to_rfc3339();
+            .map(|delay| {
+                chrono::Duration::try_milliseconds(delay)
+                    .and_then(|duration| chrono::Utc::now().checked_add_signed(duration))
+                    .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+                    .to_rfc3339()
+            });
+        if let Some(until) = &cooldown_until {
             sqlx::query("UPDATE agents SET cooldown_until = CASE WHEN cooldown_until IS NULL OR cooldown_until < ? THEN ? ELSE cooldown_until END WHERE id = ?")
-                .bind(&until).bind(&until).bind(&agent.id).execute(&state.db).await?;
+                .bind(until).bind(until).bind(&agent.id).execute(&state.db).await?;
         }
         let _guard = state.schedule_lock.lock().await;
         if finish_job(
@@ -1155,7 +1185,28 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         )
         .await?
         {
-            crate::continuation::block_interrupted(state, &job, reason).await?;
+            // 会话还能继续时，限流不该把任务交给人：留在队列里等冷却到期自动
+            // 继续原会话。继续额度已用尽或没有明确恢复时间，才回到人工选择。
+            let auto_wait = auto_resume_eligible(
+                kind,
+                cooldown_until.as_deref(),
+                record.as_ref().map(|r| r.turns),
+            );
+            let queued = match (auto_wait, cooldown_until) {
+                (true, Some(until)) => crate::continuation::queue_auto_resume(
+                    state, &job, kind, &until, reason,
+                )
+                .await
+                .is_ok(),
+                _ => false,
+            };
+            // 自动等待没写成功就退回人工选择，不让这次结算悬空。
+            if !queued {
+                if auto_wait {
+                    tracing::warn!(job = %job.id, "限流自动等待写入失败，转为人工选择");
+                }
+                crate::continuation::block_interrupted(state, &job, reason).await?;
+            }
         }
         return Ok(());
     }
