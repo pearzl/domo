@@ -700,7 +700,7 @@ fn prompt(event: &FailureEvent, source: Option<&JobRow>, verdict_path: &std::pat
          ## 错误原文\n```\n{excerpt}\n```\n\n\
          ## 输出要求\n\
          把结果写入文件：{path}\n\
-         只写这一个文件，不要修改其他文件，不要调用工具，不要解释。\n\
+         只写这一个文件，不修改其他文件，不运行其他命令，不解释。\n\
          文件内容是一个 JSON 对象：\n\
          {{\"category\": \"quota|rate_limit|auth|config|context_limit|content|network|unknown\", \
          \"retry_after_seconds\": 整数或 null}}\n\n\

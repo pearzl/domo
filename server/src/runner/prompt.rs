@@ -107,6 +107,10 @@ pub(super) async fn build_prompt_data(
                 .unwrap_or_default(),
         })
         .collect();
+    let task_keys: Vec<(String, String)> = rows
+        .iter()
+        .map(|row| (row.id.clone(), row.key.clone()))
+        .collect();
     let partition = crate::replan::partition_tasks(rows);
     for row in &partition.retained {
         summary_tasks.push(SummaryTaskInfo {
@@ -272,6 +276,7 @@ pub(super) async fn build_prompt_data(
         project_summary,
         project_assumptions,
         confirm_mode: project.confirm_mode.clone(),
+        task_keys,
     })
 }
 

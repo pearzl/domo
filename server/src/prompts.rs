@@ -87,6 +87,24 @@ pub struct PromptData {
     pub project_summary: Option<String>,
     pub project_assumptions: Vec<String>,
     pub confirm_mode: String,
+    /// 任务主键到任务 key 的映射。提示中的来源标识一律用 key，见 `task_label`。
+    pub task_keys: Vec<(String, String)>,
+}
+
+impl PromptData {
+    /// 给 Agent 看的来源标识：任务 key 而不是数据库主键。已不在任务表中的历史
+    /// 记录不还原成主键，避免把内部标识当成可核查的定位信息。
+    fn task_label(&self, task_id: Option<&str>) -> String {
+        match task_id.filter(|id| !id.is_empty()) {
+            Some(id) => self
+                .task_keys
+                .iter()
+                .find(|(known, _)| known == id)
+                .map(|(_, key)| key.clone())
+                .unwrap_or_else(|| "历史任务".to_string()),
+            None => "项目".to_string(),
+        }
+    }
 }
 
 const MAX_HISTORY_CHARS: usize = 10_000;
@@ -103,6 +121,10 @@ const MAX_CONTRACT_CHARS: usize = 6_000;
 const MAX_REPLAN_REASON_CHARS: usize = 4_000;
 const MAX_ACCEPTANCE_CRITERIA_CHARS: usize = 6_000;
 const MAX_PREVIOUS_REPORT_CHARS: usize = 12_000;
+/// 导航条目的字符预算。按字符而非字节计，中文路径的字节能到字符的三倍。
+const MAX_ARTIFACT_INDEX_CHARS: usize = 2_400;
+/// 提交只用于定位版本，7 位足够区分且不会把 40 位哈希塞进正文。
+const SHORT_COMMIT_CHARS: usize = 7;
 
 fn clip(text: &str, limit: usize) -> String {
     let mut chars = text.chars();
@@ -173,22 +195,35 @@ pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> 
         JOB_ROLE_REPLAN_REVIEW => replan_review_prompt(data),
         _ => format!("未知作业角色: {}", data.role),
     };
-    let mut prompt = format!("{}{body}", common_header(data));
+    let mut parts = vec![common_header(data), body];
     if matches!(data.role.as_str(), JOB_ROLE_ACCEPTANCE | JOB_ROLE_SUMMARY) {
-        prompt.push_str(user_report_rules());
+        parts.push(user_report_rules().to_string());
     }
     if let Some(inputs) = inputs {
-        prompt.push_str(&format!(
-            "\n## 交付契约\n{}\n",
+        parts.push(format!(
+            "## 交付契约\n{}",
             contract_context(data, inputs.contract)
         ));
-        prompt.push_str(&shared_context(data, inputs.shared));
-        prompt.push_str(&artifact_context(data, inputs.artifacts));
+        parts.push(shared_context(data, inputs.shared));
+        parts.push(artifact_context(data, inputs.artifacts));
         if let Some(review) = inputs.review {
-            prompt.push_str(&format!("\n## 审批固定上下文\n{review}\n"));
+            parts.push(format!("## 审批固定上下文\n{review}"));
         }
     }
-    prompt.push_str(&result_rules(data, &result_schema(data, inputs)));
+    parts.push(result_rules(data, &result_schema(data, inputs)));
+    // 每个部分之间恰好一个空行：既有的尾部换行和标题前的换行不再叠加。
+    let mut prompt = String::new();
+    for part in parts {
+        let part = part.trim_matches('\n');
+        if part.is_empty() {
+            continue;
+        }
+        if !prompt.is_empty() {
+            prompt.push_str("\n\n");
+        }
+        prompt.push_str(part);
+    }
+    prompt.push('\n');
     prompt
 }
 
@@ -196,72 +231,93 @@ pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> 
 /// belong in the prompt. Task text and status come from the frozen task entry for
 /// execution roles, and the historical task list and replan impact never compete
 /// with the current task records.
+///
+/// 契约按条目列出而不是转储原始 JSON：字段名和转义符对 Agent 没有信息量，
+/// 指令也不该藏进数据字段（docs/notes/agent-prompt-design.md §5.1）。
 fn contract_context(data: &PromptData, contract: &serde_json::Value) -> String {
+    let version = match contract.get("id") {
+        Some(serde_json::Value::String(value)) => value.clone(),
+        Some(value) => value.to_string(),
+        None => "未知".to_string(),
+    };
+    let goal = contract
+        .get("goal")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let proposal = contract.get("proposal");
-    let mut snapshot = serde_json::json!({
-        "id": contract.get("id"),
-        "goal": contract.get("goal"),
-    });
-    match data.role.as_str() {
+    let items = |key: &str| -> Vec<String> {
+        proposal
+            .and_then(|value| value.get(key))
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.as_str())
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .collect()
+    };
+    let carries_lists = matches!(
+        data.role.as_str(),
+        JOB_ROLE_EXECUTOR | JOB_ROLE_VERIFIER | JOB_ROLE_ANALYSIS | JOB_ROLE_REPLAN_REVIEW
+    );
+    let (acceptance, assumptions) = if carries_lists {
+        (items("acceptance"), items("assumptions"))
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut note = match data.role.as_str() {
         JOB_ROLE_EXECUTOR | JOB_ROLE_VERIFIER => {
-            snapshot["acceptance"] = proposal
-                .and_then(|value| value.get("acceptance"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            snapshot["assumptions"] = proposal
-                .and_then(|value| value.get("assumptions"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            snapshot["note"] = serde_json::json!(
-                "任务描述与验收以任务章节为准；属于本契约的任务使用契约冻结版，其余任务使用任务记录。其他任务与重规划影响不注入。"
-            );
+            "属于本契约的任务使用契约冻结版，其余任务使用任务记录；其他任务与重规划影响不注入。"
         }
         JOB_ROLE_ACCEPTANCE => {
-            snapshot["note"] = serde_json::json!(
-                "项目验收条目、关键假设和已完成任务见本项目验收章节，不在契约中重复。"
-            );
+            "项目验收条目、关键假设和已完成任务见本项目验收章节，不在契约中重复。"
         }
-        JOB_ROLE_SUMMARY => {
-            snapshot["note"] =
-                serde_json::json!("项目验收结论和已完成任务见本报告章节，不在契约中重复。");
-        }
-        _ => {
-            snapshot["acceptance"] = proposal
-                .and_then(|value| value.get("acceptance"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            snapshot["assumptions"] = proposal
-                .and_then(|value| value.get("assumptions"))
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-        }
-    }
+        JOB_ROLE_SUMMARY => "项目验收结论和已完成任务见本报告章节，不在契约中重复。",
+        _ => "",
+    };
     if proposal.is_none_or(|value| value.is_null()) {
-        snapshot["note"] = serde_json::json!(
-            "当前契约未包含方案正文；按项目目标与任务记录核实，不推断既有验收结论。"
-        );
+        note = "当前契约未包含方案正文；按项目目标与任务记录核实，不推断既有验收结论。";
     }
-    cap_contract(&mut snapshot);
-    format!("当前版本契约，只含本轮需要稳定复用的项目级字段：\n{snapshot}")
+    let render = |truncated: bool| {
+        let mut text = format!(
+            "契约版本 {version}：结果中的 contract_id 取此值。本契约只含本轮需要稳定复用的项目级字段，任务描述与验收以任务章节为准。\n\n\
+             - 项目目标：{goal}\n"
+        );
+        for (title, list) in [("项目级验收标准", &acceptance), ("关键假设", &assumptions)]
+        {
+            if list.is_empty() {
+                continue;
+            }
+            if truncated {
+                text.push_str(&format!(
+                    "- {title}：内容过长，完整条目见作业目录 context.json 的 contract 字段。\n"
+                ));
+            } else {
+                text.push_str(&format!("- {title}：\n{}", numbered(list)));
+            }
+        }
+        if !note.is_empty() {
+            text.push_str(&format!("- 任务与范围口径：{note}\n"));
+        }
+        text
+    };
+    let text = render(false);
+    // 已确认的方案可能带很多验收条目和假设；提示有界，完整快照留在 context.json。
+    if text.chars().count() > MAX_CONTRACT_CHARS {
+        render(true)
+    } else {
+        text
+    }
 }
 
-/// A confirmed plan can carry many acceptance items and assumptions. Keep the
-/// prompt bounded; the full snapshot stays in the job's context.json.
-fn cap_contract(snapshot: &mut serde_json::Value) {
-    if snapshot.to_string().chars().count() <= MAX_CONTRACT_CHARS {
-        return;
+fn numbered(items: &[String]) -> String {
+    let mut text = String::new();
+    for (index, item) in items.iter().enumerate() {
+        text.push_str(&format!("  {}. {item}\n", index + 1));
     }
-    for key in ["acceptance", "assumptions"] {
-        if snapshot
-            .get(key)
-            .is_some_and(|value| value.as_array().is_some_and(|items| !items.is_empty()))
-        {
-            snapshot[key] = serde_json::json!([
-                "（内容过长，完整内容见作业目录 context.json 的 contract 字段）"
-            ]);
-        }
-    }
-    snapshot["truncated"] = serde_json::json!(true);
+    text
 }
 
 /// Task records carry execution state, while the confirmed contract carries the
@@ -310,50 +366,49 @@ pub fn apply_contract_task(data: &mut PromptData, contract: &serde_json::Value) 
 /// Resource indexes locate important results; role, task scope and explicit user
 /// constraints determine write access, never the provenance of a listed file.
 pub fn artifact_context(data: &PromptData, artifacts: &serde_json::Value) -> String {
-    let rules = if data.role != JOB_ROLE_EXECUTOR {
-        "登记的成果与参考输入只读参考；登记不授予本角色修改交付文件的权限，写入位置以本次运行权限为准。"
-    } else if plain_workspace(data) {
-        "普通工作区：所选目录及其内容就是项目输入，任务串行接力。先按需检查当前文件、已有结果与未完成操作，再按已确认目标、任务范围及明确的用户约束修改已有文件和前序任务产物，不因文件来源任务不同要求逐路径授权。用户明确要求只读或保留的资料必须保护；能够安全接续时继续，无法判断或涉及不可逆风险时说明具体问题并请求处理。"
-    } else {
-        "Git 工作区：可在当前目录内按已确认目标、任务范围及明确的用户约束修改源码、配置、测试、文档和前序任务产物，无需额外逐路径覆盖授权。你在当前任务分支自行暂存并提交；DOMO 只负责后续合并，不代为提交。主工作树和其他工作区保持只读。"
-    };
-    let items = artifacts["items"].as_array();
-    let index: Vec<_> = items
+    let items: Vec<&serde_json::Value> = artifacts["items"]
+        .as_array()
         .into_iter()
         .flatten()
-        .map(|item| {
-            select_fields(
-                item,
-                &[
-                    "id",
-                    "path",
-                    "task_id",
-                    "contract_id",
-                    "commit",
-                    "updated_at",
-                ],
-            )
-        })
         .collect();
-    let mut inventory = serde_json::json!({
-        "root": artifacts["root"],
-        "item_count": index.len(),
-        "snapshot_file": format!("{}/artifacts.json", data.job_dir.trim_end_matches(['/', '\\'])),
-        "index": index,
-    });
-    if inventory.to_string().len() > 24_000 {
-        inventory.as_object_mut().unwrap().remove("index");
-        inventory["index_omitted"] = serde_json::json!(true);
+    let mut lines = String::new();
+    for item in &items {
+        let Some(path) = item["path"].as_str().filter(|path| !path.trim().is_empty()) else {
+            continue;
+        };
+        let task = data.task_label(item["task_id"].as_str());
+        let commit: String = item["commit"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(SHORT_COMMIT_CHARS)
+            .collect();
+        if commit.is_empty() {
+            lines.push_str(&format!("- {path}（{task}）\n"));
+        } else {
+            lines.push_str(&format!("- {path}（{task}，{commit}）\n"));
+        }
     }
-    format!("\n## 输入与产物边界\n{rules}\n{inventory}\n这是登记导航，不含完整登记说明；index_omitted=true 时导航条目也已省略，不代表没有成果。完整固定索引见 snapshot_file，按任务、路径或类型检索，无需逐条审计；需要使用某项成果时读取其完整登记及实际文件。verification 是登记者提供的检查说明或方法，不是当前版本已通过验收的保证。索引仅列显式登记的重要成果与参考输入，不是工作区文件清单；未登记不代表文件不存在，登记类型不自动授予或限制修改权限。文件是否存在、包含哪些内容仍需在当前目录核实。中断后先检查现场，停止进程不代表文件回滚。\n")
-}
-
-fn select_fields(value: &serde_json::Value, fields: &[&str]) -> serde_json::Value {
-    serde_json::Value::Object(
-        fields
-            .iter()
-            .filter_map(|field| value.get(*field).map(|v| ((*field).to_string(), v.clone())))
-            .collect(),
+    let snapshot = format!(
+        "{}/artifacts.json",
+        data.job_dir.trim_end_matches(['/', '\\'])
+    );
+    let total = items.len();
+    // 导航是全有或全无：部分清单会让省略项看起来不存在，见 docs/notes/agent-prompt-design.md §7。
+    let navigation = if lines.is_empty() {
+        "暂无登记的成果。".to_string()
+    } else if lines.chars().count() > MAX_ARTIFACT_INDEX_CHARS {
+        format!("共 {total} 条，条目已省略（省略不代表没有成果），完整登记见 {snapshot}。")
+    } else {
+        format!(
+            "共 {total} 条，这是导航摘要而非工作区文件清单；完整登记（类型、验证说明与来源）见 {snapshot}，按任务、路径或类型检索，无需逐条审计：\n{lines}"
+        )
+    };
+    format!(
+        "\n## 输入与产物边界\n\
+         写入与只读范围以「只读边界与运行权限」为准；登记不授予或限制修改权限。\n\
+         {navigation}\
+         未登记不代表文件不存在；登记中的验证说明是登记者采用的检查方式，不是当前版本已通过验收的保证；需要某项成果时以当前文件内容与版本为准。中断后先检查现场，停止进程不代表文件回滚。\n"
     )
 }
 
@@ -446,26 +501,48 @@ fn common_header(data: &PromptData) -> String {
         }
         _ => "未知角色。",
     };
-    let writes = match data.role.as_str() {
-        JOB_ROLE_EXECUTOR => {
-            "交付文件可在当前目录内按任务范围及用户明确约束修改；作业目录用于结果、报告及临时数据。"
-        }
+    let delivery = match data.role.as_str() {
+        JOB_ROLE_EXECUTOR => "可写：按任务范围与用户明确约束修改、新增、删除文件，含前序任务产物。",
         JOB_ROLE_VERIFIER | JOB_ROLE_ACCEPTANCE => {
-            "交付文件只读；可以在本次验证目录或作业目录生成构建、测试及检查产物。"
+            "只读：不修改交付源码、配置、文档、输入资源、现有交付物与忽略规则。"
         }
-        _ => "交付文件只读；仅可写指定结果文件，不运行会改写项目或生成构建产物的命令。",
+        _ => "只读：不修改任何交付文件。",
+    };
+    let verify_row = match data.role.as_str() {
+        JOB_ROLE_VERIFIER | JOB_ROLE_ACCEPTANCE => format!(
+            "| 验证输出 | 写 {}，以及作业目录根下的临时文件 |\n",
+            data.verify_dir
+        ),
+        _ => String::new(),
     };
     let isolation = if plain_workspace(data) {
-        "其他项目目录只读。"
+        "其他项目目录"
     } else {
-        "仓库主工作树及其他工作区只读。"
+        "仓库主工作树、其他工作区、其他作业目录"
     };
-    let git_rule = if data.role == JOB_ROLE_EXECUTOR && !plain_workspace(data) {
-        "- 可以在当前任务分支自行暂存并提交交付内容；不得 amend/rebase/reset，不得改动项目交付分支、base、其他任务分支或 .git/config/hooks。\n"
+    // 四类位置、只读范围与 Git 授权集中在同一张表；散在各节的同类约束会互相竞争。
+    let git = if plain_workspace(data) {
+        "不执行改变暂存区、历史或分支的命令；允许只读检查状态与版本。"
+    } else if data.role == JOB_ROLE_EXECUTOR {
+        "可在当前任务分支暂存并提交；不改写历史（不 amend/rebase/reset），不改动项目交付分支、base、其他任务分支、.git/config 与 hooks。"
+    } else if data.role == JOB_ROLE_VERIFIER {
+        "不执行改变暂存区、历史或分支的命令；唯一例外是核验通过后的合入步骤，见「通过后的合入」。"
     } else {
-        "- 本作业不执行改变暂存区、历史或分支的 Git 命令；允许只读检查状态与版本。\n"
+        "不执行改变暂存区、历史或分支的命令；允许只读检查状态与版本。"
     };
-    let mut header = format!("# 本次作业\n{mission}\n\n{workspace}\n## 只读边界与运行权限\n- {writes}\n- {isolation}可写位置以本节及持续工作资源的角色权限为准，其余目录不写入。读取项目内容限于提供的工作目录、明确授权的参考输入与运行所需的工具链依赖。\n{git_rule}");
+    let permissions = format!(
+        "| 位置 | 权限 |\n\
+         |---|---|\n\
+         | 交付目录（当前目录） | {delivery} |\n\
+         | 作业目录 | 可写：结果文件、报告与临时数据 |\n\
+         {verify_row}\
+         | 项目资源目录、任务资源目录 | 见「持续工作资源」 |\n\
+         | {isolation} | 只读 |\n\
+         | Git | {git} |\n\
+         上表以外的位置不写入；读取范围限于当前工作目录、明确授权的参考输入与运行所需的工具链依赖。"
+    );
+    let mut header =
+        format!("# 本次作业\n{mission}\n\n{workspace}\n## 只读边界与运行权限\n{permissions}\n");
     header.push_str(&work_resource_rules(data));
     header.push_str(input_boundary_rules());
     header.push_str(long_command_rules());
@@ -521,16 +598,10 @@ fn input_boundary_rules() -> &'static str {
 }
 
 fn verification_rules(data: &PromptData) -> String {
-    let merge_git = if data.role == JOB_ROLE_VERIFIER && !plain_workspace(data) {
-        "- 只有「通过后的合入」步骤例外：可在任务工作树内创建候选分支、`merge --squash` 任务分支、编辑冲突文件并提交，结束后切回任务分支。不得改写任务分支历史（不 amend/rebase/reset 任务分支），不得直接移动目标分支引用，不得推送，不得改 .git/config 与 hooks。\n"
-    } else {
-        ""
-    };
+    // 只读范围与 Git 授权已在权限表集中定义，这里只写核验特有的产物位置。
     format!(
         "- 可以运行测试、探针、构建和检查器，核对实际退出码与报告；这些命令可以创建缓存、日志、临时数据和报告。\n\
-         - 验证产物只能写入本次验证目录：{}（已在作业目录下创建），或作业目录根下的临时文件；不要写入交付源码、配置、文档、输入资源或现有交付物。\n\
-         - 核验阶段不要修改交付源码、配置、文档、输入资源或现有交付物，也不要修改忽略规则；不得执行 git add、git commit 或其他改变 Git 状态的命令。\n\
-         {merge_git}\
+         - 验证产物只能写入本次验证目录：{}（已在作业目录下创建），或作业目录根下的临时文件。\n\
          - 输出路径通过工具参数或环境变量指定；不能隔离副作用或缺少依赖时记录未执行项、具体原因与解除条件，不改变被测实现来迁就环境。\n",
         data.verify_dir
     )
@@ -600,7 +671,7 @@ fn shared_context(data: &PromptData, shared: &serde_json::Value) -> String {
         .iter()
         .filter_map(|record| {
             let no = record["no"].as_str()?;
-            let task = record["task_id"].as_str().unwrap_or("项目");
+            let task = data.task_label(record["task_id"].as_str());
             if inline {
                 Some(format!("- [{no}][{task}] {}", record["text"].as_str()?))
             } else {
@@ -933,6 +1004,7 @@ fn executor_prompt(data: &PromptData) -> String {
     } else {
         joined(&task.acceptance, MAX_TASK_TEXT_CHARS)
     };
+    let acceptance = acceptance.trim_end().to_string();
     let description = clip(&task.description, MAX_TASK_TEXT_CHARS);
     let description_note = if task.description.chars().count() > MAX_TASK_TEXT_CHARS {
         "\n（任务描述已截断，完整内容见作业目录 context.json 的 task.description。）"
@@ -940,28 +1012,37 @@ fn executor_prompt(data: &PromptData) -> String {
         ""
     };
     let deps = if data.dependencies.is_empty() {
-        "（无前置任务）".to_string()
+        // 没有前置任务时整节省略；空章节会让 Agent 以为有内容被裁剪。
+        String::new()
     } else {
-        data.dependencies
+        let lines = data
+            .dependencies
             .iter()
             .map(|dep| format!("- {} {}（成果已在当前分支，按需查看）", dep.key, dep.title))
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        format!("\n## 前置任务（成果已在当前分支）\n{lines}\n")
     };
     let issues = if data.verifier_issues.is_empty() {
-        "（暂无待处理验收问题）".to_string()
+        String::new()
     } else {
         let items: Vec<String> = data
             .verifier_issues
             .iter()
             .map(|issue| clip(issue, MAX_REVIEW_MESSAGE_CHARS))
             .collect();
-        joined(&items, MAX_FEEDBACK_CHARS)
+        format!(
+            "\n## 当前待处理反馈（必须逐条处理）\n{}\n",
+            joined(&items, MAX_FEEDBACK_CHARS)
+        )
     };
     let guidance = if task.guidance.trim().is_empty() {
-        "（暂无执行指导）".to_string()
+        String::new()
     } else {
-        clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
+        format!(
+            "\n## 当前执行指导\n{}\n",
+            clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
+        )
     };
     let merge_rules = if plain_workspace(data) {
         ""
@@ -971,10 +1052,9 @@ fn executor_prompt(data: &PromptData) -> String {
     format!(
         "## 执行轮次\n第 {} 轮，本轮第 {} 次执行。\n\
          \n## 任务\n{} - {}\n\n{}{}\n\
-         \n## 当前执行指导\n{}\n\
+         {guidance}\
          \n## 验收标准\n{}\n\
-         \n## 前置任务（成果已在当前分支）\n{}\n\
-          \n## 当前待处理反馈（必须逐条处理）\n{}\n\
+         {deps}{issues}\
          \n## 执行要求\n\
          - 由你决定实现与核验方式，满足任务与验收标准；先在当前任务内组织实现步骤；\n\
          - 对当前反馈逐项修复并给出对应验证证据；发现字段、接口或文档不一致时检查任务范围内的全部同类定义，不只修补被点名的位置；\n\
@@ -989,10 +1069,7 @@ fn executor_prompt(data: &PromptData) -> String {
         task.title,
         description,
         description_note,
-        guidance,
         acceptance,
-        deps,
-        issues,
     )
 }
 
@@ -1006,6 +1083,7 @@ fn verifier_prompt(data: &PromptData) -> String {
     } else {
         joined(&task.acceptance, MAX_TASK_TEXT_CHARS)
     };
+    let acceptance = acceptance.trim_end().to_string();
     let description = clip(&task.description, MAX_TASK_TEXT_CHARS);
     let description_note = if task.description.chars().count() > MAX_TASK_TEXT_CHARS {
         "\n（任务描述已截断，完整内容见作业目录 context.json 的 task.description。）"
@@ -1013,19 +1091,25 @@ fn verifier_prompt(data: &PromptData) -> String {
         ""
     };
     let issues = if data.verifier_issues.is_empty() {
-        "（暂无待复核问题）".to_string()
+        String::new()
     } else {
         let items: Vec<String> = data
             .verifier_issues
             .iter()
             .map(|issue| clip(issue, MAX_REVIEW_MESSAGE_CHARS))
             .collect();
-        joined(&items, MAX_FEEDBACK_CHARS)
+        format!(
+            "\n## 上一轮待处理问题（本轮必须复核）\n{}\n",
+            joined(&items, MAX_FEEDBACK_CHARS)
+        )
     };
     let guidance = if task.guidance.trim().is_empty() {
-        "（暂无执行指导）".to_string()
+        String::new()
     } else {
-        clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
+        format!(
+            "\n## 当前执行指导\n{}\n",
+            clip(task.guidance.trim(), MAX_FEEDBACK_CHARS)
+        )
     };
     let (opening, workspace_note) = if plain_workspace(data) {
         (
@@ -1060,9 +1144,9 @@ fn verifier_prompt(data: &PromptData) -> String {
     format!(
         "## 验收位置\n{opening}\n\
          \n## 任务\n{} - {}\n\n{}{}\n\
-         \n## 当前执行指导\n{}\n\
+         {guidance}\
          \n## 验收标准\n{}\n\
-          \n## 上一轮待处理问题（本轮必须复核）\n{}\n\
+         {issues}\
          \n## 改动规模\n{}\n\
          \n## 验收要求\n\
          - 以任务描述和验收标准为唯一判据，由你决定核验方式，不扩大范围；\n\
@@ -1076,9 +1160,7 @@ fn verifier_prompt(data: &PromptData) -> String {
         task.title,
         description,
         description_note,
-        guidance,
         acceptance,
-        issues,
         if data.diff_stat.is_empty() {
             "（未提供差异统计，请检查当前文件）"
         } else {
@@ -1447,6 +1529,11 @@ mod tests {
             project_summary: Some("项目方案摘要".into()),
             project_assumptions: vec!["关键假设".into()],
             confirm_mode: CONFIRM_MANUAL.into(),
+            task_keys: vec![
+                ("tsk-1".into(), "T1".into()),
+                ("tsk-0".into(), "T0".into()),
+                ("tsk-2".into(), "T2".into()),
+            ],
         }
     }
 
@@ -1735,7 +1822,7 @@ mod tests {
         let prompt = render(&data);
         assert!(prompt.contains(&data.goal));
         assert!(prompt.contains("规划者：调查项目现状"));
-        assert!(prompt.contains("仅可写指定结果文件"));
+        assert!(prompt.contains("只读：不修改任何交付文件"));
         assert!(prompt.contains("人工确认模式"));
         assert!(!prompt.contains("本工作区不使用 Git"));
         assert!(!prompt.contains("其余写入 assumptions"));
@@ -1759,12 +1846,12 @@ mod tests {
             "root": "/multi-repo", "items": items
         });
         let prompt = artifact_context(&data, &artifacts);
-        assert!(prompt.len() < 4_000);
-        assert!(prompt.contains("\"item_count\":15000"));
+        assert!(prompt.chars().count() < 4_000);
+        assert!(prompt.contains("共 15000 条"), "{prompt}");
+        assert!(prompt.contains("条目已省略"));
+        assert!(prompt.contains("省略不代表没有成果"));
         assert!(prompt.contains("/workspace/jobs/job-1/artifacts.json"));
-        assert!(prompt.contains("不是工作区文件清单"));
         assert!(!prompt.contains("permissions"));
-        assert!(prompt.contains("无需逐条审计"));
         assert!(!prompt.contains("file-14999.cpp"));
         assert_eq!(artifacts["items"].as_array().unwrap().len(), 15_000);
     }
@@ -1775,20 +1862,23 @@ mod tests {
         let artifacts = serde_json::json!({
             "root": "/workspace",
             "items": [{"id": "art-report", "path": "outputs/research.md", "kind": "delivery",
-                "task_id": "task-previous", "contract_id": 37, "commit": "checked-commit",
+                "task_id": "tsk-1", "contract_id": 37, "commit": "checked-commit",
                 "updated_at": "2026-01-01T00:00:00Z",
                 "verification": "历史检查声明".repeat(10_000)}]
         });
         let prompt = artifact_context(&data, &artifacts);
-        assert!(prompt.len() < 5_000);
-        let navigation: serde_json::Value =
-            serde_json::from_str(prompt.lines().find(|line| line.starts_with('{')).unwrap())
-                .unwrap();
-        assert_eq!(navigation["index"][0]["path"], "outputs/research.md");
-        assert_eq!(navigation["index"][0]["contract_id"], 37);
-        assert_eq!(navigation["index"][0]["commit"], "checked-commit");
-        assert!(navigation["index"][0].get("verification").is_none());
+        assert!(prompt.chars().count() < 2_000);
+        assert!(
+            prompt.contains("- outputs/research.md（T1，checked）"),
+            "{prompt}"
+        );
+        // 内部主键与时间戳没有消费方；提交只用于定位版本。
+        assert!(!prompt.contains("art-report"));
+        assert!(!prompt.contains("checked-commit"));
+        assert!(!prompt.contains("2026-01-01"));
+        assert!(!prompt.contains("历史检查声明"));
         assert!(prompt.contains("不是当前版本已通过验收的保证"));
+        assert!(prompt.contains("无需逐条审计"));
         assert_eq!(
             artifacts["items"][0]["verification"]
                 .as_str()
@@ -1943,10 +2033,7 @@ mod tests {
         assert!(prompt.contains("无环 DAG"), "缺少无环依赖约束");
         assert!(!prompt.contains("最多 3 个"));
         assert!(prompt.contains("无法通过调查获得"));
-        assert!(
-            prompt.contains("交付文件只读；仅可写指定结果文件"),
-            "缺少只读约束"
-        );
+        assert!(prompt.contains("只读：不修改任何交付文件"), "缺少只读约束");
     }
 
     #[test]
@@ -2116,33 +2203,29 @@ mod tests {
     #[test]
     fn artifact_write_boundaries_follow_workspace_type() {
         let artifacts = serde_json::json!({
-            "items": [{"path": "shared.cpp", "task_id": "previous-task"}]
+            "items": [{"path": "shared.cpp", "task_id": "tsk-1"}]
         });
-        for role in [JOB_ROLE_EXECUTOR] {
-            let mut data = sample_data(role);
-            let git = artifact_context(&data, &artifacts);
-            assert!(git.contains("前序任务产物"));
-            assert!(git.contains("无需额外逐路径覆盖授权"));
-            assert!(git.contains("明确的用户约束"));
-            assert!(git.contains("主工作树和其他工作区保持只读"));
-            assert!(git.contains("你在当前任务分支自行暂存并提交"));
-            assert!(git.contains("DOMO 只负责后续合并，不代为提交"));
-            assert!(!git.contains("只能修改自己任务的产物"));
-            assert!(!git.contains("请求用户在产物区域登记"));
+        let mut data = sample_data(JOB_ROLE_EXECUTOR);
+        let git = render(&data);
+        assert!(git.contains("| 交付目录（当前目录） | 可写"), "{git}");
+        assert!(git.contains("含前序任务产物"));
+        assert!(git.contains("可在当前任务分支暂存并提交"));
+        assert!(git.contains("仓库主工作树、其他工作区、其他作业目录"));
+        assert!(git.contains("上表以外的位置不写入"));
+        assert!(!git.contains("只能修改自己任务的产物"));
+        assert!(!git.contains("请求用户在产物区域登记"));
 
-            data.workspace_type = crate::models::WORKSPACE_PLAIN.into();
-            let plain = artifact_context(&data, &artifacts);
-            assert!(plain.contains("所选目录及其内容就是项目输入"));
-            assert!(plain.contains("前序任务产物"));
-            assert!(plain.contains("不因文件来源任务不同要求逐路径授权"));
-            assert!(plain.contains("用户明确要求只读或保留的资料必须保护"));
-            assert!(!plain.contains("permissions"));
-            for prompt in [git, plain] {
-                assert!(prompt.contains("shared.cpp"));
-                assert!(prompt.contains("previous-task"));
-                assert!(prompt.contains("先检查现场"));
-            }
-        }
+        data.workspace_type = crate::models::WORKSPACE_PLAIN.into();
+        let plain = render(&data);
+        assert!(plain.contains("| 其他项目目录 | 只读 |"));
+        assert!(plain.contains("不执行改变暂存区、历史或分支的命令"));
+        assert!(plain.contains("含前序任务产物"));
+
+        let navigation = artifact_context(&data, &artifacts);
+        assert!(navigation.contains("shared.cpp（T1）"));
+        assert!(navigation.contains("先检查现场"));
+        assert!(navigation.contains("不授予或限制修改权限"));
+        assert!(!navigation.contains("permissions"));
     }
 
     #[test]
@@ -2158,10 +2241,15 @@ mod tests {
                 let mut data = sample_data(role);
                 data.workspace_type = workspace_type.into();
                 let prompt = artifact_context(&data, &serde_json::json!({"items": []}));
-                assert!(prompt.contains("只读参考"), "{role}/{workspace_type}");
-                assert!(prompt.contains("不授予本角色修改交付文件的权限"));
+                assert!(prompt.contains("不授予或限制修改权限"), "{role}");
+                assert!(prompt.contains("只读边界与运行权限"), "{role}");
                 assert!(!prompt.contains("只能修改自己任务的产物"));
-                assert!(!prompt.contains("可在当前工作区内按任务"));
+                assert!(!prompt.contains("可写"));
+                let rendered = render(&data);
+                assert!(
+                    rendered.contains("| 交付目录（当前目录） | 只读"),
+                    "{role}/{workspace_type}"
+                );
             }
         }
     }
@@ -2180,12 +2268,18 @@ mod tests {
                 assert!(prompt.contains("可以创建缓存、日志、临时数据和报告"));
                 assert!(prompt.contains(&data.verify_dir));
                 assert!(prompt.contains("或作业目录"));
-                assert!(prompt.contains("不要修改交付源码、配置、文档、输入资源或现有交付物"));
-                assert!(prompt.contains("也不要修改忽略规则"));
-                assert!(prompt.contains("不得执行 git add、git commit"));
-                assert!(prompt.contains("其余目录不写入"));
+                assert!(prompt
+                    .contains("只读：不修改交付源码、配置、文档、输入资源、现有交付物与忽略规则"));
+                assert!(prompt.contains("不执行改变暂存区、历史或分支的命令"));
+                assert!(prompt.contains("上表以外的位置不写入"));
                 assert!(prompt.contains("资源目录只读"));
                 assert!(prompt.contains(&data.result_path));
+                if role == JOB_ROLE_VERIFIER && workspace_type != crate::models::WORKSPACE_PLAIN {
+                    assert!(
+                        prompt.contains("唯一例外是核验通过后的合入步骤"),
+                        "验收者的合入例外应在权限表内唯一说明"
+                    );
+                }
                 for conflict in [
                     "不要修改任何文件",
                     "不要修改结果文件以外的任何文件",
@@ -2313,7 +2407,13 @@ mod tests {
             "验收者缺少合入冲突的上报方式"
         );
         assert!(
-            verifier.contains("上一轮待处理问题（本轮必须复核）"),
+            !verifier.contains("上一轮待处理问题"),
+            "没有待复核问题时整节省略"
+        );
+        let mut rechecked = sample_data(JOB_ROLE_VERIFIER);
+        rechecked.verifier_issues = vec!["接口与文档不一致".into()];
+        assert!(
+            render(&rechecked).contains("上一轮待处理问题（本轮必须复核）"),
             "验收者缺少当前待复核问题标题"
         );
         let analysis = render_role(JOB_ROLE_ANALYSIS);
