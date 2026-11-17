@@ -5,8 +5,10 @@
 //! 错误与结论。`execution_job_id` 指向被判定作业，审计时能直接对上。
 //!
 //! 判定只补机械规则定不下来的部分（[`Diagnosis::needs_model_judgement`]），
-//! 不改写被判定作业的机械分类，只在视图摘要上标注来源；唯一的状态影响是
-//! 按模型给出的恢复时间更新失败 Agent 的冷却。
+//! 不改写被判定作业的机械分类，只在视图摘要上标注来源。状态影响有两点：
+//! 按模型给出的恢复时间刷新失败 Agent 的冷却；机械诊断没能给出结构化恢复
+//! 时间而任务已交回人工时，若 AI 判出明确的限流窗口，补写自动续期请求把
+//! 任务拉回冷却等待（仍停在阻塞态或人已裁决过的不动）。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -280,6 +282,9 @@ async fn classify(state: AppState, event: FailureEvent) -> Result<()> {
         &job_id,
     )
     .await?;
+    // AI 判出明确恢复时间时，补机械结算时缺席的自动等待：把仍阻塞的任务拉回
+    // 队列冷却，等原 Agent 恢复后继续原会话。
+    try_auto_resume(&state, &event, source.as_ref(), &verdict, &job_id).await?;
     emit_job(
         &state.db,
         &state.bus,
@@ -457,6 +462,125 @@ async fn apply_effects(
         ),
     )
     .await;
+    Ok(())
+}
+
+/// AI 补判要触发自动等待，需与机械闸门同宽：限流档、明确恢复时间、会话仍可
+/// 继续且未用完续期额度。额度类没有恢复时间的补判属于长期不可用，仍交人工。
+fn ai_auto_resume_eligible(
+    kind: &str,
+    retry_after_ms: Option<i64>,
+    record: &crate::continuation::Checkpoint,
+) -> bool {
+    kind == FAILURE_RATE_LIMIT
+        && retry_after_ms.is_some_and(|ms| ms > 0)
+        && record.eligible
+        && record.turns < crate::continuation::MAX_CONTINUES
+        && !record.diagnostic.session_unavailable()
+}
+
+/// 机械诊断没拿到结构化恢复时间时，任务可能已经被 `block_interrupted` 交回人工。
+/// AI 补判若给出明确恢复时间，这里补写与机械路径相同的续期请求，把任务从阻塞
+/// 拉回冷却等待，由原 Agent 冷却到期后续原会话。人已经继续/换人/新会话，或
+/// 原作业不再可续时，一律不覆盖。
+async fn try_auto_resume(
+    state: &AppState,
+    event: &FailureEvent,
+    source: Option<&JobRow>,
+    verdict: &Verified,
+    classify_job_id: &str,
+) -> Result<()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    if source.status != JOB_STATUS_FAILED
+        || source.agent_id.is_none()
+        || matches!(source.role.as_str(), JOB_ROLE_REPLAN_REVIEW | "merge_conflict")
+    {
+        return Ok(());
+    }
+    let workspace: String = sqlx::query_scalar("SELECT workspace FROM projects WHERE id = ?")
+        .bind(&source.project_id)
+        .fetch_optional(&state.db)
+        .await?
+        .unwrap_or_default();
+    let dir = paths::job_dir(&PathBuf::from(workspace), &source.id);
+    let Ok(record) = crate::continuation::load(&dir).await else {
+        return Ok(());
+    };
+    if !ai_auto_resume_eligible(&verdict.kind, verdict.retry_after_ms, &record) {
+        return Ok(());
+    }
+
+    // 与机械结算用同一把锁；锁内复查作业与人是否动过，避免覆盖人工裁决。
+    let _guard = state.schedule_lock.lock().await;
+    let Some(current) = crate::runner::load_job(&state.db, &source.id).await? else {
+        return Ok(());
+    };
+    if current.status != JOB_STATUS_FAILED || current.agent_id.is_none() {
+        return Ok(());
+    }
+    if let Some(task_id) = source.task_id.as_deref() {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+            .bind(task_id)
+            .fetch_optional(&state.db)
+            .await?;
+        if status.as_deref() != Some(STATUS_BLOCKED) {
+            return Ok(());
+        }
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT job_id FROM retry_requests WHERE task_id = ?")
+                .bind(task_id)
+                .fetch_optional(&state.db)
+                .await?;
+        if existing.is_some() {
+            return Ok(());
+        }
+    } else {
+        let status: Option<String> = sqlx::query_scalar("SELECT status FROM projects WHERE id = ?")
+            .bind(&source.project_id)
+            .fetch_optional(&state.db)
+            .await?;
+        if status.as_deref() != Some(STATUS_BLOCKED) {
+            return Ok(());
+        }
+        let existing: Option<String> =
+            sqlx::query_scalar("SELECT job_id FROM project_continuations WHERE project_id = ?")
+                .bind(&source.project_id)
+                .fetch_optional(&state.db)
+                .await?;
+        if existing.is_some() {
+            return Ok(());
+        }
+    }
+
+    let until = verdict
+        .retry_after_ms
+        .map(|delay| {
+            chrono::Duration::try_milliseconds(delay)
+                .and_then(|duration| chrono::Utc::now().checked_add_signed(duration))
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+                .to_rfc3339()
+        });
+    let Some(until) = until else {
+        return Ok(());
+    };
+    let reason = format!(
+        "失败分类 {} 判定存在明确恢复时间：{}；自动等待冷却后继续原会话",
+        classify_job_id,
+        failure::one_line(&event.error, 140)
+    );
+    if let Err(error) = crate::continuation::queue_auto_resume(
+        state,
+        &current,
+        crate::domain::FailureKind::RateLimit,
+        &until,
+        &reason,
+    )
+    .await
+    {
+        tracing::warn!(job = %source.id, error = %error, "AI 分类自动等待写入失败，保持人工选择");
+    }
     Ok(())
 }
 
@@ -1160,6 +1284,198 @@ mod tests {
             assert_eq!(summary.source, SOURCE_MECHANICAL);
             assert_eq!(summary.ai_state, expected);
         }
+    }
+
+    #[test]
+    fn ai_auto_resume_needs_a_resumable_rate_limit_window() {
+        let checkpoint = |eligible: bool, turns: u64| crate::continuation::Checkpoint {
+            session: "sess-1".into(),
+            agent_kind: "opencode".into(),
+            turns,
+            missing_rounds: 0,
+            protocol_rounds: 0,
+            eligible,
+            diagnostic: agents::Diagnosis::stopped(agents::StopReason::ProcessExit),
+        };
+        assert!(ai_auto_resume_eligible(
+            FAILURE_RATE_LIMIT,
+            Some(1800_000),
+            &checkpoint(true, 0)
+        ));
+        assert!(!ai_auto_resume_eligible(
+            FAILURE_RATE_LIMIT,
+            None,
+            &checkpoint(true, 0)
+        ));
+        assert!(!ai_auto_resume_eligible(
+            FAILURE_PERMANENT,
+            Some(1800_000),
+            &checkpoint(true, 0)
+        ));
+        assert!(!ai_auto_resume_eligible(
+            FAILURE_RATE_LIMIT,
+            Some(1800_000),
+            &checkpoint(true, crate::continuation::MAX_CONTINUES)
+        ));
+        assert!(!ai_auto_resume_eligible(
+            FAILURE_RATE_LIMIT,
+            Some(1800_000),
+            &checkpoint(false, 0)
+        ));
+    }
+
+    #[tokio::test]
+    async fn ai_retry_after_unblocks_the_task_into_automatic_cooldown() {
+        let root = std::env::temp_dir().join(format!("domo-ai-resume-{}", new_id("t")));
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let pool = crate::db::connect(&root.join("domo.db")).await.unwrap();
+        let at = now();
+        sqlx::query(
+            "INSERT INTO projects (id, name, goal, repo_path, base_branch, branch, workspace, \
+             workspace_type, stage, status, created_at, updated_at) \
+             VALUES ('prj', 'p', 'g', '', 'main', 'main', ?, 'plain', 'executing', 'blocked', ?, ?)",
+        )
+        .bind(workspace.to_string_lossy().as_ref())
+        .bind(&at)
+        .bind(&at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, seq, key, title, description, acceptance, \
+             deps, stage, status, waiting_reason, created_at, updated_at) \
+             VALUES ('tsk', 'prj', 1, 'T1', '', '', '[]', '[]', ?, 'blocked', \
+             '等待人工选择继续或新会话执行', ?, ?)",
+        )
+        .bind(TASK_STAGE_PENDING)
+        .bind(&at)
+        .bind(&at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agents (id, name, kind, model, roles, created_at, updated_at) \
+             VALUES ('agt_src', 'a', 'opencode', '', '[\"executor\"]', ?, ?)",
+        )
+        .bind(&at)
+        .bind(&at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let source = sqlx::query_as::<_, JobRow>(
+            "INSERT INTO jobs (id, project_id, task_id, role, agent_id, status, attempt, prompt, created_at) \
+             VALUES ('job_src', 'prj', 'tsk', 'executor', 'agt_src', 'failed', 1, '', ?) RETURNING *",
+        )
+        .bind(&at)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let job_dir = paths::job_dir(&workspace, "job_src");
+        std::fs::create_dir_all(&job_dir).unwrap();
+        crate::continuation::save(
+            &job_dir,
+            &crate::continuation::Checkpoint {
+                session: "sess-1".into(),
+                agent_kind: "opencode".into(),
+                turns: 0,
+                missing_rounds: 0,
+                protocol_rounds: 0,
+                eligible: true,
+                diagnostic: agents::Diagnosis::stopped(agents::StopReason::ProcessExit),
+            },
+        )
+        .await
+        .unwrap();
+
+        let cfg = crate::config::Config {
+            data_root: root.join("data"),
+            workspace_root: root.join("workspace"),
+            worktree_root: root.join("worktrees"),
+            log_root: root.join("log"),
+            web_dist: root.join("web"),
+            bind: "127.0.0.1".into(),
+            port: 0,
+            port_explicit: false,
+            job_timeout: std::time::Duration::ZERO,
+            stall_timeout: std::time::Duration::ZERO,
+        };
+        let (notify, _rx) = tokio::sync::mpsc::channel(8);
+        let state = AppState::new(pool.clone(), cfg, crate::events::EventBus::new(), notify);
+        let verdict = Verdict {
+            category: "quota".into(),
+            retry_after_seconds: Some(18000),
+        }
+        .verified();
+
+        try_auto_resume(&state, &event("429 quota"), Some(&source), &verdict, "job_ai")
+            .await
+            .unwrap();
+
+        let status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = 'tsk'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, STATUS_QUEUED);
+        let reason: String = sqlx::query_scalar("SELECT waiting_reason FROM tasks WHERE id = 'tsk'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(reason.contains("限流冷却至"), "{reason}");
+        let job: Option<String> =
+            sqlx::query_scalar("SELECT job_id FROM retry_requests WHERE task_id = 'tsk'")
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert_eq!(job.as_deref(), Some("job_src"));
+        let project_status: String =
+            sqlx::query_scalar("SELECT status FROM projects WHERE id = 'prj'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(project_status, STATUS_RUNNING);
+
+        // 人已裁决（存在别的续期请求）时，补判不得覆盖。
+        sqlx::query(
+            "INSERT INTO jobs (id, project_id, task_id, role, agent_id, status, attempt, prompt, created_at) \
+             VALUES ('job_human', 'prj', 'tsk', 'executor', 'agt_src', 'failed', 1, '', ?)",
+        )
+        .bind(&at)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE retry_requests SET job_id = 'job_human' WHERE task_id = 'tsk'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(state);
+        let (notify2, _rx2) = tokio::sync::mpsc::channel(8);
+        let state = AppState::new(
+            pool.clone(),
+            crate::config::Config {
+                data_root: root.join("data"),
+                workspace_root: root.join("workspace"),
+                worktree_root: root.join("worktrees"),
+                log_root: root.join("log"),
+                web_dist: root.join("web"),
+                bind: "127.0.0.1".into(),
+                port: 0,
+                port_explicit: false,
+                job_timeout: std::time::Duration::ZERO,
+                stall_timeout: std::time::Duration::ZERO,
+            },
+            crate::events::EventBus::new(),
+            notify2,
+        );
+        try_auto_resume(&state, &event("429 quota"), Some(&source), &verdict, "job_ai_2")
+            .await
+            .unwrap();
+        let job: String = sqlx::query_scalar("SELECT job_id FROM retry_requests WHERE task_id = 'tsk'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(job, "job_human", "补判不得覆盖人工决定");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 补判历史的失败：按新流程真实调用一次 Agent，结果写进正式库，与“当时
