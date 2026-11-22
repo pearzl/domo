@@ -346,6 +346,10 @@ pub async fn diagnostic(state: &AppState, job: &JobRow) -> Option<agents::Diagno
 
 /// Pausing does not choose how interrupted work resumes. Keep a resumable
 /// stopped job available for explicit human choice after lifting the pause.
+/// A job already carrying a continuation request has its recovery decided —
+/// the scheduler will resume it after cooldown — so it is not awaiting a human
+/// choice. Treating it as such would leave it blocked on resume: the scheduler
+/// skips blocked tasks and never consumes the queued continuation.
 pub async fn pending_manual(
     state: &AppState,
     project: &ProjectRow,
@@ -369,11 +373,22 @@ pub async fn pending_manual(
     {
         return Ok(false);
     }
-    Ok(
-        load(&paths::job_dir(&PathBuf::from(&project.workspace), &job.id))
-            .await
-            .is_ok_and(|r| r.eligible),
+    if !load(&paths::job_dir(&PathBuf::from(&project.workspace), &job.id))
+        .await
+        .is_ok_and(|r| r.eligible)
+    {
+        return Ok(false);
+    }
+    // An existing continuation request means recovery is already queued.
+    let scheduled: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM retry_requests WHERE job_id = ?) + \
+         (SELECT COUNT(*) FROM project_continuations WHERE job_id = ?)",
     )
+    .bind(&job.id)
+    .bind(&job.id)
+    .fetch_one(&state.db)
+    .await?;
+    Ok(scheduled == 0)
 }
 
 /// 失败带明确恢复时间（限流、带重置时间的额度耗尽）时，工作留在队列里等冷却

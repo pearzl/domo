@@ -134,7 +134,7 @@ def fixture(root, project_job=False, case="continue"):
 
 def main():
     with temp_root("domo-continuation-policy-") as root:
-        for case in (sys.argv[1:] or ["continue", "project", "guide", "plain", "dirty", "auth", "quota", "config", "session", "queued_input", "budget", "force", "force_restart", "force_project_restart", "restart", "stall"]):
+        for case in (sys.argv[1:] or ["continue", "project", "guide", "plain", "dirty", "auth", "quota", "config", "session", "queued_input", "queued_pause", "budget", "force", "force_restart", "force_project_restart", "restart", "stall"]):
             print("continuation case: " + case, flush=True)
             project_job = case in ("project", "force_project_restart")
             server, base, agent, task, job, control = fixture(root / case, project_job, case)
@@ -170,6 +170,29 @@ def main():
                     queued = call("GET", base)
                     assert queued["tasks"][0]["status"] == "queued", queued
                     assert len((control / "calls.jsonl").read_text().splitlines()) == 1
+                    server.stop()
+                    with sqlite3.connect(server.root / "data/domo.db") as db:
+                        db.execute("UPDATE agents SET cooldown_until=NULL WHERE id=?", (agent["id"],))
+                    server.start()
+                elif case == "queued_pause":
+                    # 已有续期排期时，暂停再恢复必须回到 queued 继续等冷却，
+                    # 不能被误判为等待人工裁决而停在 blocked。
+                    server.stop()
+                    with sqlite3.connect(server.root / "data/domo.db") as db:
+                        db.execute("UPDATE agents SET cooldown_until='2099-01-01T00:00:00Z' WHERE id=?", (agent["id"],))
+                    server.start()
+                    call("POST", endpoint + "/continue", {})
+                    queued = call("GET", base)
+                    assert queued["tasks"][0]["status"] == "queued", queued
+                    call("POST", base + "/tasks/" + task["id"] + "/pause", {})
+                    paused = call("GET", base)
+                    assert paused["tasks"][0]["status"] in ("paused", "pausing"), paused
+                    # 暂停到完全静止再恢复，避免 pausing 状态下 resume 被拒。
+                    paused = wait_for(lambda: d if (d := call("GET", base))["tasks"][0]["status"] == "paused" else None, "task paused", 10)
+                    resumed = call("POST", base + "/tasks/" + task["id"] + "/resume", {})
+                    rt = next(t for t in resumed["tasks"] if t["id"] == task["id"])
+                    assert rt["status"] in ("queued", "running"), rt
+                    assert not call("GET", endpoint)["can_continue"], "续期排期消费后不应再可手动继续"
                     server.stop()
                     with sqlite3.connect(server.root / "data/domo.db") as db:
                         db.execute("UPDATE agents SET cooldown_until=NULL WHERE id=?", (agent["id"],))
