@@ -466,7 +466,7 @@ async fn apply_effects(
 }
 
 /// AI 补判要触发自动等待，需与机械闸门同宽：限流档、明确恢复时间、会话仍可
-/// 继续且未用完续期额度。额度类没有恢复时间的补判属于长期不可用，仍交人工。
+/// 继续。续期次数不设上限。额度类没有恢复时间的补判属于长期不可用，仍交人工。
 fn ai_auto_resume_eligible(
     kind: &str,
     retry_after_ms: Option<i64>,
@@ -475,7 +475,6 @@ fn ai_auto_resume_eligible(
     kind == FAILURE_RATE_LIMIT
         && retry_after_ms.is_some_and(|ms| ms > 0)
         && record.eligible
-        && record.turns < crate::continuation::MAX_CONTINUES
         && !record.diagnostic.session_unavailable()
 }
 
@@ -1312,10 +1311,11 @@ mod tests {
             Some(1800_000),
             &checkpoint(true, 0)
         ));
-        assert!(!ai_auto_resume_eligible(
+        // 续期次数不设上限：已续过多轮仍可等待冷却后继续原会话。
+        assert!(ai_auto_resume_eligible(
             FAILURE_RATE_LIMIT,
             Some(1800_000),
-            &checkpoint(true, crate::continuation::MAX_CONTINUES)
+            &checkpoint(true, 99)
         ));
         assert!(!ai_auto_resume_eligible(
             FAILURE_RATE_LIMIT,

@@ -229,16 +229,13 @@ async fn block_missing_contract(
     Ok(())
 }
 
-/// 什么时候把限流失败留在队列里自动等：供应商给出明确恢复时间，且会话还有
-/// 继续额度。其余情况仍交给人选择继续或新会话。
+/// 什么时候把限流失败留在队列里自动等：供应商给出明确恢复时间。
+/// 会话可续没有轮次上限，只要会话仍 eligible，其余情况交给人选择。
 fn auto_resume_eligible(
     kind: crate::domain::FailureKind,
     cooldown_until: Option<&str>,
-    turns: Option<u64>,
 ) -> bool {
-    kind == crate::domain::FailureKind::RateLimit
-        && cooldown_until.is_some()
-        && turns.is_some_and(|turns| turns < crate::continuation::MAX_CONTINUES)
+    kind == crate::domain::FailureKind::RateLimit && cooldown_until.is_some()
 }
 
 #[cfg(test)]
@@ -258,17 +255,14 @@ mod tests {
         assert!(!contract_has_proposal(&serde_json::json!({})));
     }
 
-    /// 有明确恢复时间的限流才留在队列等；缺时间或继续额度用尽都交给人。
+    /// 有明确恢复时间的限流才留在队列等；缺时间交给人。续期次数不影响资格。
     #[test]
     fn rate_limit_with_a_known_recovery_time_waits_in_the_queue() {
         let until = Some("2026-11-13T02:28:39+08:00");
-        assert!(auto_resume_eligible(FailureKind::RateLimit, until, Some(0)));
-        assert!(auto_resume_eligible(FailureKind::RateLimit, until, Some(1)));
-        assert!(!auto_resume_eligible(FailureKind::RateLimit, until, Some(2)));
-        assert!(!auto_resume_eligible(FailureKind::RateLimit, until, None));
-        assert!(!auto_resume_eligible(FailureKind::RateLimit, None, Some(0)));
-        assert!(!auto_resume_eligible(FailureKind::Permanent, until, Some(0)));
-        assert!(!auto_resume_eligible(FailureKind::Protocol, until, Some(0)));
+        assert!(auto_resume_eligible(FailureKind::RateLimit, until));
+        assert!(!auto_resume_eligible(FailureKind::RateLimit, None));
+        assert!(!auto_resume_eligible(FailureKind::Permanent, until));
+        assert!(!auto_resume_eligible(FailureKind::Protocol, until));
     }
 }
 pub(crate) use self::analysis::apply_analysis_plan_locked;
@@ -298,11 +292,6 @@ enum CorrectionKind {
     Missing,
     Protocol,
 }
-/// Automatic recovery and manual continuation share this additional-round cap.
-/// Each automatic recovery starts a fresh run window; protocol correction has
-/// its own bound and does not reset the continuation count.
-const MAX_TIMEOUT_CONTINUATIONS: u64 = crate::continuation::MAX_CONTINUES;
-
 pub async fn execute_job(state: AppState, job_id: String) {
     if let Err(error) = run_job(&state, &job_id).await {
         tracing::error!(job_id, error = %error, "作业执行失败");
@@ -667,10 +656,7 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             }) && crate::delivery::gate(&state.db, &project.id, None)
                 .await?
                 .is_none();
-            if retryable
-                && timeout_continuations < MAX_TIMEOUT_CONTINUATIONS
-                && continuation_allowed(state, &job, &project, task.as_ref()).await?
-            {
+            if retryable && continuation_allowed(state, &job, &project, task.as_ref()).await? {
                 timeout_continuations += 1;
                 let follow_up = format!(
                     "上一轮异常中断。\n{}",
@@ -1186,12 +1172,8 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
         .await?
         {
             // 会话还能继续时，限流不该把任务交给人：留在队列里等冷却到期自动
-            // 继续原会话。继续额度已用尽或没有明确恢复时间，才回到人工选择。
-            let auto_wait = auto_resume_eligible(
-                kind,
-                cooldown_until.as_deref(),
-                record.as_ref().map(|r| r.turns),
-            );
+            // 继续原会话。没有明确恢复时间才回到人工选择；续期次数不设上限。
+            let auto_wait = auto_resume_eligible(kind, cooldown_until.as_deref());
             let queued = match (auto_wait, cooldown_until) {
                 (true, Some(until)) => crate::continuation::queue_auto_resume(
                     state, &job, kind, &until, reason,

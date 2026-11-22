@@ -102,17 +102,23 @@ def main():
                         # 首轮 + 2 轮结果缺失续写，之后协议失败阻塞。
                         assert len((control / "calls").read_text().splitlines()) == 3
                     else:
-                        for turn in range(1 if mode == "resume_failure" else 2):
+                        # 会话续期不设轮次上限：达到旧的 2 轮上限后仍可继续。
+                        turns = 1 if mode == "resume_failure" else 2
+                        for turn in range(turns):
                             wait_for(lambda: call("GET", endpoint)["can_continue"], "settlement completed")
                             call("POST", endpoint + "/continue", {})
                             current(server, base, lambda d: d["tasks"][0]["status"] == "blocked"
                                 and len((control / "calls").read_text().splitlines()) == turn + 2, "resumed failure")
                         view = call("GET", endpoint)
-                        assert not view["can_continue"], view
                         if mode == "resume_failure":
+                            # 会话明确不可恢复，与续期次数无关，仍不能继续。
+                            assert not view["can_continue"], view
                             assert view["diagnostic"]["kind"] == "session_unavailable", view
+                        else:
+                            # turns 已达 2，仍能继续原会话（旧规则在此拒绝）。
+                            assert view["can_continue"], view
                         history = call("GET", endpoint + "/history")
-                        assert len(history["runs"]) == (1 if mode == "resume_failure" else 2), history
+                        assert len(history["runs"]) == (1 if mode == "resume_failure" else turns), history
                         assert len(history["diagnostics"]) >= 2, history
                 else:
                     d = current(server, base, lambda d: bool(d["project"]["report"]), "result settled")

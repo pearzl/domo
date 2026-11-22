@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{agents, domain, models::*, paths, state::AppState};
 
-pub const MAX_CONTINUES: u64 = 2;
+/// Session continuation rounds are not capped: a recoverable interruption can
+/// resume the same session as long as it stays eligible and dispatch is allowed.
+/// Missing-result and protocol-correction rounds keep their separate bounds.
 pub const MAX_MISSING: usize = 2;
 pub const MAX_PROTOCOL: usize = 1;
 
@@ -232,9 +234,6 @@ pub async fn validate(state: &AppState, job: &JobRow) -> Result<Checkpoint> {
         || record.protocol_rounds >= MAX_PROTOCOL
     {
         bail!("上次结果需要新会话或业务处置，不能继续");
-    }
-    if record.turns >= MAX_CONTINUES {
-        bail!("会话继续额度耗尽");
     }
     if agents::job_process_alive(&dir) {
         bail!("原作业进程尚未停止");
