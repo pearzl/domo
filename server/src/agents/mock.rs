@@ -74,6 +74,27 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
                         "kind": "answer",
                         "answer": format!("已核对验收记录与产物，答复如下：{question}")
                     })
+                } else if std::env::var("DOMO_MOCK_SUMMARY_REPLAN").as_deref() == Ok("1") {
+                    // 驳回报告后规划者判断需要改方案：复述目标时故意带措辞差异，
+                    // 用于验证锁定目标强制沿用，不因复述差异把方案判为改目标。
+                    let project_goal = context["project"]["goal"].as_str().unwrap_or_default();
+                    let goal = std::env::var("DOMO_MOCK_SUMMARY_PLAN_GOAL")
+                        .unwrap_or_else(|_| format!("{project_goal}（方案补充说明）"));
+                    serde_json::json!({
+                        "kind": "plan",
+                        "message": "人工意见要求继续完成目标，重写报告不足以解决交付缺口",
+                        "goal": goal,
+                        "constraints": [],
+                        "assumptions": [],
+                        "acceptance": ["项目目标达成"],
+                        "tasks": [{
+                            "key": "T99",
+                            "title": "补齐剩余交付",
+                            "description": "完成目标中尚未实现的工作。",
+                            "acceptance": ["产物存在"],
+                            "deps": []
+                        }]
+                    })
                 } else {
                     mock_summary(&context)
                 }

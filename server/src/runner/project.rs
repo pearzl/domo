@@ -90,19 +90,22 @@ pub(super) async fn handle_report_plan(
     if !replan::ensure_allowed_locked(state, &current).await? {
         return Ok(());
     }
-    let goal = plan
-        .goal
-        .as_deref()
-        .map(str::trim)
-        .filter(|goal| !goal.is_empty())
-        .unwrap_or(current.goal.trim());
-    if current.goal_locked_at.is_some() && goal != current.goal.trim() {
-        anyhow::bail!("报告驳回后的方案不能修改已确认目标");
-    }
+    // 目标已确认后，agent 复述目标时的措辞差异不构成改目标：一律沿用锁定值。
+    // 逐字比对会把每次驳回后的方案都判为非法，项目卡在总结阶段反复派发作业。
+    let goal = if current.goal_locked_at.is_some() {
+        current.goal.trim().to_string()
+    } else {
+        plan.goal
+            .as_deref()
+            .map(str::trim)
+            .filter(|goal| !goal.is_empty())
+            .unwrap_or(current.goal.trim())
+            .to_string()
+    };
     let proposal = AnalysisProposal {
         kind: "plan".into(),
         summary: plan.message.clone(),
-        goal: Some(goal.to_string()),
+        goal: Some(goal),
         assumptions: plan.assumptions.clone(),
         acceptance: plan.acceptance.clone(),
         tasks: plan
