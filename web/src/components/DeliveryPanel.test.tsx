@@ -22,6 +22,24 @@ describe("DeliveryPanel", () => {
     }
     expect(markup).not.toContain("<details open");
   });
+  it("旧格式验收快照没有 criteria 时仍能渲染问题列表", () => {
+    const legacy = {
+      ...detail,
+      delivery: {
+        ...detail.delivery,
+        acceptance: {
+          contract_id: 2,
+          issues: ["全主线尚未交付", "自动驱动未干净复现"],
+          report: "旧格式验收记录",
+          result: "report",
+        },
+      },
+    } as unknown as ProjectDetail;
+    const markup = renderToStaticMarkup(<DeliveryPanel detail={legacy} onSaved={() => {}} />);
+    expect(markup).toContain("全主线尚未交付");
+    expect(markup).toContain("自动驱动未干净复现");
+    expect(markup).toContain("旧格式验收记录");
+  });
   it("归档视图只读", () => {
     const archived = { ...detail, project: { ...detail.project, status: "archived" } };
     const markup = renderToStaticMarkup(<DeliveryPanel detail={archived} onSaved={() => {}} />);

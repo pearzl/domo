@@ -40,9 +40,11 @@ export function DeliveryPanel({ detail, onSaved }: { detail: ProjectDetail; onSa
     {detail.project.report ? <details className="reference-fold"><summary>最新可审查结果</summary><RichContent content={detail.project.report} /></details> : null}
     {delivery.acceptance ? <details className="reference-fold"><summary>项目集成验收 · 契约 #{delivery.acceptance.contract_id ?? "历史未记录"}</summary>
       <p>已检查版本：{delivery.acceptance.artifact_version ?? "普通工作区当前产物"}</p>
-      <ul>{delivery.acceptance.criteria.map((item, index) => <li key={index}>
-        <strong>{item.verdict} · {item.criterion}</strong><p>{item.evidence.join("；")}</p>{item.gap ? <p>风险 / 缺口：{item.gap}</p> : null}
+      <ul>{(delivery.acceptance.criteria ?? []).map((item, index) => <li key={index}>
+        <strong>{item.verdict} · {item.criterion}</strong><p>{(item.evidence ?? []).join("；")}</p>{item.gap ? <p>风险 / 缺口：{item.gap}</p> : null}
       </li>)}</ul>
+      {(delivery.acceptance.issues ?? []).length ? <p>验收问题：{delivery.acceptance.issues!.join("；")}</p> : null}
+      {delivery.acceptance.report ? <RichContent content={delivery.acceptance.report} /> : null}
     </details> : null}
     {detail.project.stage === "completed" ? <details className="reference-fold"><summary>最终交付记录</summary>
       <p>被验收版本：{detail.project.accepted_commit ?? "未记录"}；合入版本：{detail.project.merged_commit ?? "未合入"}</p>

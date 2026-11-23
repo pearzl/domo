@@ -526,7 +526,7 @@ export interface ProjectDetail {
   attention_items: AttentionAction[];
   delivery?: {
     replans?: { generation: number; goal: string; draft: AnalysisProposal | null; state: string; reason: string | null }[];
-    acceptance?: { contract_id?: number; artifact_version?: string | null; criteria: { criterion: string; verdict: string; evidence: string[]; gap: string }[] } | null;
+    acceptance?: { contract_id?: number; artifact_version?: string | null; criteria?: { criterion: string; verdict: string; evidence: string[]; gap: string }[]; issues?: string[]; report?: string; result?: string } | null;
     merge_operation?: { phase: string; base_before: string; project_before: string; error: string | null } | null;
     current_contract_id: number | null;
     contracts: { id: number; goal: string; proposal: AnalysisProposal | null; source: string; created_at: string }[];
