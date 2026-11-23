@@ -79,6 +79,9 @@ pub struct PromptData {
     /// 本轮第几次执行派发，从 1 开始；非执行角色为 0。
     pub round_dispatch: i64,
     pub report_feedback: Option<String>,
+    /// Present only for a report Q&A job: the question to answer without
+    /// modifying the report.
+    pub question: Option<String>,
     pub previous_report: Option<String>,
     pub replan_reason: Option<String>,
     pub replan_source: Option<String>,
@@ -186,7 +189,9 @@ pub struct JobInputs<'a> {
 /// Role, permissions, project inputs and output protocol have one owner and a
 /// stable order, including when a session is resumed or its result is corrected.
 pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
+    let answering_report_question = data.role == JOB_ROLE_SUMMARY && data.question.is_some();
     let body = match data.role.as_str() {
+        _ if answering_report_question => report_question_prompt(data),
         JOB_ROLE_ANALYSIS => analysis_prompt(data),
         JOB_ROLE_EXECUTOR => executor_prompt(data),
         JOB_ROLE_VERIFIER => verifier_prompt(data),
@@ -196,7 +201,9 @@ pub fn render_with_inputs(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> 
         _ => format!("未知作业角色: {}", data.role),
     };
     let mut parts = vec![common_header(data), body];
-    if matches!(data.role.as_str(), JOB_ROLE_ACCEPTANCE | JOB_ROLE_SUMMARY) {
+    if !answering_report_question
+        && matches!(data.role.as_str(), JOB_ROLE_ACCEPTANCE | JOB_ROLE_SUMMARY)
+    {
         parts.push(user_report_rules().to_string());
     }
     if let Some(inputs) = inputs {
@@ -694,6 +701,9 @@ fn shared_context(data: &PromptData, shared: &serde_json::Value) -> String {
 }
 
 fn result_schema(data: &PromptData, inputs: Option<&JobInputs<'_>>) -> String {
+    if data.role == JOB_ROLE_SUMMARY && data.question.is_some() {
+        return "{\"kind\":\"answer\",\"answer\":\"对人工提问的回答\"}".to_string();
+    }
     let schema = match data.role.as_str() {
         JOB_ROLE_ANALYSIS => concat!(
             "{\"kind\":\"questions\",\"summary\":\"必须澄清的原因\",\"questions\":[\"问题\"]}\n",
@@ -1315,6 +1325,21 @@ fn acceptance_prompt(data: &PromptData) -> String {
     )
 }
 
+/// A question is answered by the same session that wrote the report. The
+/// report itself stays frozen so the human judges a stable object.
+fn report_question_prompt(data: &PromptData) -> String {
+    let question = data.question.as_deref().unwrap_or_default().trim();
+    let report = data.previous_report.as_deref().unwrap_or_default().trim();
+    format!(
+        "## 报告问答\n你正在以报告作者的原会话回答人工提问。人工的判断对象必须保持稳定：\n\n\
+         - 只回答问题，不修改项目报告、交付文件或项目状态；\n\
+         - 依据实际验收记录与产物作答，不确定时写明已知事实与缺口；\n\
+         - 有实质问题时提示人走驳回，不在答复中改写报告。\n\n\
+         ### 人工问题\n{question}\n\n\
+         ### 当前项目报告\n{report}\n"
+    )
+}
+
 fn summary_prompt(data: &PromptData) -> String {
     let tasks = task_result_lines(
         &data.summary_tasks,
@@ -1521,6 +1546,7 @@ mod tests {
             round: 1,
             round_dispatch: 1,
             report_feedback: None,
+            question: None,
             previous_report: None,
             replan_reason: None,
             replan_source: None,
@@ -2385,6 +2411,23 @@ mod tests {
         assert!(prompt.contains("产物可以运行"), "缺少项目验收条目内容");
         assert!(prompt.contains("上一版报告正文"), "缺少上一版报告");
         assert!(prompt.contains("不代表当前交付已通过"), "缺少旧稿效力说明");
+    }
+
+    #[test]
+    fn report_question_prompt_freezes_report_and_asks_for_answer() {
+        let mut data = sample_data(JOB_ROLE_SUMMARY);
+        data.question = Some("为什么不继续执行？".into());
+        data.previous_report = Some("当前项目报告正文".into());
+        let prompt = render(&data);
+        assert!(prompt.contains("报告问答"), "缺少问答章节");
+        assert!(prompt.contains("为什么不继续执行？"), "缺少人工问题");
+        assert!(prompt.contains("当前项目报告正文"), "缺少当前报告");
+        assert!(prompt.contains("不修改项目报告"), "缺少报告冻结约束");
+        assert!(
+            prompt.contains("\"kind\":\"answer\""),
+            "结果协议缺少 answer：{prompt}"
+        );
+        assert!(!prompt.contains("\"kind\":\"report\""), "不应要求重写报告");
     }
 
     #[test]

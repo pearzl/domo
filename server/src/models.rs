@@ -36,6 +36,9 @@ pub const REPLAN_SOURCE_ACCEPTANCE: &str = "acceptance";
 /// 项目报告评议中，人工提交的意见以该角色持久化到 messages，
 /// 供多轮重写时进入总结作业的提示词，并作为回溯审计记录。
 pub const REPORT_MESSAGE_ROLE: &str = "review";
+pub const REPORT_ANSWER_ROLE: &str = "assistant";
+/// Summary job marker for a question answered by the report author's session.
+pub const REPORT_QUESTION_FAILURE_KIND: &str = "question_pending";
 
 pub const HUMAN_GATE_MILESTONE: &str = "milestone";
 

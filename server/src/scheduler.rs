@@ -250,7 +250,21 @@ async fn recover(state: &AppState) -> Result<()> {
     .fetch_all(&state.db)
     .await?;
     for project in projects {
+        // A queued report question is an explicit dispatch intent: it may wake
+        // a blocked, report-ready project without changing the report itself.
+        let report_question_pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_continuations pc \
+             JOIN jobs j ON j.id = pc.job_id \
+             WHERE pc.project_id = ? AND j.role = ? AND j.failure_kind = ? AND j.status = ?",
+        )
+        .bind(&project.id)
+        .bind(JOB_ROLE_SUMMARY)
+        .bind(REPORT_QUESTION_FAILURE_KIND)
+        .bind(JOB_STATUS_FAILED)
+        .fetch_one(&state.db)
+        .await?;
         if project.status.as_deref() == Some(STATUS_BLOCKED)
+            && report_question_pending == 0
             && project
                 .blocked_reason
                 .as_deref()
@@ -266,15 +280,17 @@ async fn recover(state: &AppState) -> Result<()> {
             ) {
                 continue;
             }
-            if project.status.as_deref() != Some(STATUS_BLOCKED) {
-                sqlx::query("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?")
-                    .bind(STATUS_BLOCKED)
-                    .bind(now())
-                    .bind(&project.id)
-                    .execute(&state.db)
-                    .await?;
+            if report_question_pending == 0 {
+                if project.status.as_deref() != Some(STATUS_BLOCKED) {
+                    sqlx::query("UPDATE projects SET status = ?, updated_at = ? WHERE id = ?")
+                        .bind(STATUS_BLOCKED)
+                        .bind(now())
+                        .bind(&project.id)
+                        .execute(&state.db)
+                        .await?;
+                }
+                continue;
             }
-            continue;
         }
         if project.stage == STAGE_EXECUTING || project.stage == STAGE_SUMMARIZING {
             let human_gate: i64 = sqlx::query_scalar(
@@ -418,8 +434,16 @@ async fn reconcile(state: &AppState) -> Result<Vec<String>> {
         merge_spawns.push(job);
     }
     let projects = sqlx::query_as::<_, ProjectRow>(
-        "SELECT * FROM projects WHERE status IN ('running', 'pausing') ORDER BY created_at ASC",
+        "SELECT * FROM projects WHERE status IN ('running', 'pausing') \
+         OR (status = 'blocked' AND EXISTS ( \
+             SELECT 1 FROM project_continuations pc JOIN jobs j ON j.id = pc.job_id \
+             WHERE pc.project_id = projects.id AND j.role = ? \
+             AND j.failure_kind = ? AND j.status = ?)) \
+         ORDER BY created_at ASC",
     )
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .bind(JOB_STATUS_FAILED)
     .fetch_all(&state.db)
     .await?;
     let mut spawns = merge_spawns;

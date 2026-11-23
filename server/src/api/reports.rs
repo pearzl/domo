@@ -1,12 +1,17 @@
 //! 项目报告提交、人工评议与验收处置。
 
+use std::path::PathBuf;
+
 use axum::extract::{Path, State};
 use axum::Json;
 use serde_json::{json, Value};
 
-use crate::domain::now;
+use crate::agents;
+use crate::continuation::{self, Checkpoint};
+use crate::domain::{self, now};
 use crate::events::emit;
 use crate::models::*;
+use crate::paths;
 use crate::replan;
 use crate::state::AppState;
 use crate::transitions::{ProjectAction, Transitions};
@@ -43,12 +48,13 @@ pub(super) async fn submit_report(
         }
         let project = current;
         match request.action.as_str() {
-            // 多轮评议：先记录意见，由规划者在下一轮重写时参考。
+            // 提问：由撰写报告的会话回答，只写答复，不改报告也不改项目状态。
             "comment" => {
-                if project.stage != STAGE_SUMMARIZING {
-                    return Err(ApiError::bad("项目不在总结阶段，无法对报告发表意见"));
+                if project.stage != STAGE_SUMMARIZING || project.report.is_none() {
+                    return Err(ApiError::bad("当前没有等待验收的项目报告，无法提问"));
                 }
                 require_opinion(&feedback)?;
+                queue_report_question(&state, &project, &feedback).await?;
                 record_report_opinion(&state, &id, &feedback).await?;
                 event_kind = None;
                 event_message = String::new();
@@ -74,6 +80,7 @@ pub(super) async fn submit_report(
                 } else {
                     event_message = "项目报告已通过，项目完成".into();
                 }
+                close_report_question(&state, &id).await?;
                 let accepted_commit = if project.is_git() {
                     crate::git::commit_of(
                         &std::path::PathBuf::from(&project.repo_path),
@@ -105,6 +112,7 @@ pub(super) async fn submit_report(
                 }
                 require_opinion(&feedback)?;
                 let round = record_report_opinion(&state, &id, &feedback).await?;
+                close_report_question(&state, &id).await?;
                 sqlx::query(
                         "UPDATE projects SET stage = ?, status = CASE WHEN status IN ('pausing', 'paused') \
                          THEN status ELSE ? END, report = NULL, \
@@ -131,6 +139,7 @@ pub(super) async fn submit_report(
                 event_message = format!(
                     "项目报告被要求重新规划（第 {round} 条意见），项目回到项目分析阶段：{feedback}"
                 );
+                close_report_question(&state, &id).await?;
                 replan_reason = Some(feedback.clone());
             }
             _ => {
@@ -208,6 +217,167 @@ pub(super) async fn retry_acceptance(
     Ok(Json(json!({"ok": true})))
 }
 
+/// Queue a summary job that resumes the report author's session to answer one
+/// question. The pending job carries the question in its own directory and is
+/// consumed through `project_continuations`, so only one Q&A can be in flight.
+async fn queue_report_question(
+    state: &AppState,
+    project: &ProjectRow,
+    feedback: &str,
+) -> Result<(), ApiError> {
+    let in_flight: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM project_continuations pc \
+         JOIN jobs j ON j.id = pc.job_id WHERE pc.project_id = ? \
+         AND j.role = ? AND j.failure_kind = ?) \
+         + (SELECT COUNT(*) FROM jobs WHERE project_id = ? AND role = ? \
+         AND failure_kind = ?)",
+    )
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    if in_flight > 0 {
+        return Err(ApiError::conflict(
+            "已有一个报告问答在进行中，请等待答复后再提问",
+        ));
+    }
+    let author: Option<JobRow> = sqlx::query_as(
+        "SELECT * FROM jobs WHERE project_id = ? AND task_id IS NULL \
+         AND role IN (?, ?) AND status = ? ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(JOB_ROLE_ACCEPTANCE)
+    .bind(JOB_STATUS_SUCCEEDED)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    let author = author
+        .ok_or_else(|| ApiError::bad("找不到撰写报告的作业会话，请驳回后重新规划"))?;
+    let agent_id = author
+        .agent_id
+        .as_deref()
+        .ok_or_else(|| ApiError::bad("撰写报告的作业没有关联 Agent，无法回答提问"))?;
+    let agent = crate::db::load_agent(&state.db, agent_id)
+        .await
+        .map_err(|error| ApiError::internal(anyhow::anyhow!("{error}")))?
+        .ok_or_else(|| ApiError::bad("撰写报告的 Agent 已不存在，无法回答提问"))?;
+    // Resume when the author's session is still recoverable; otherwise answer
+    // in a fresh session rather than leaving the question unanswered.
+    let workspace = PathBuf::from(&project.workspace);
+    let author_dir = paths::job_dir(&workspace, &author.id);
+    let session = continuation::load(&author_dir)
+        .await
+        .map(|record| record.session)
+        .unwrap_or_default();
+
+    let job_id = domain::new_id("job");
+    let dir = paths::job_dir(&workspace, &job_id);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    tokio::fs::write(dir.join("question.md"), feedback)
+        .await
+        .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    // A resumed job reads its working directory from its own context.json.
+    if let Ok(context) = tokio::fs::read(author_dir.join("context.json")).await {
+        tokio::fs::write(dir.join("context.json"), context)
+            .await
+            .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    }
+    continuation::save(
+        &dir,
+        &Checkpoint {
+            session,
+            agent_kind: agent.kind.clone(),
+            turns: 0,
+            missing_rounds: 0,
+            protocol_rounds: 0,
+            eligible: true,
+            diagnostic: agents::Diagnosis::stopped(agents::StopReason::ServiceInterrupted),
+        },
+    )
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO jobs (id, project_id, task_id, role, agent_id, status, failure_kind, \
+         attempt, prompt, replan_generation, created_at) VALUES (?, ?, NULL, ?, ?, ?, ?, 1, ?, ?, ?)",
+    )
+    .bind(&job_id)
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(&agent.id)
+    .bind(JOB_STATUS_FAILED)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .bind(feedback)
+    .bind(project.replan_generation)
+    .bind(now())
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    sqlx::query(
+        "INSERT INTO project_continuations(project_id, job_id) VALUES(?, ?) \
+         ON CONFLICT(project_id) DO UPDATE SET job_id = excluded.job_id",
+    )
+    .bind(&project.id)
+    .bind(&job_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    tx.commit().await.map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    Ok(())
+}
+
+/// Accept/reject/replan closes an open question: its answer is no longer useful
+/// once the report is settled.
+pub(super) async fn close_report_question(state: &AppState, project_id: &str) -> Result<(), ApiError> {
+    let job_id: Option<String> = sqlx::query_scalar(
+        "SELECT job_id FROM project_continuations WHERE project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    if let Some(job_id) = job_id {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE id = ? AND role = ? AND failure_kind = ? \
+             AND status = ?",
+        )
+        .bind(&job_id)
+        .bind(JOB_ROLE_SUMMARY)
+        .bind(REPORT_QUESTION_FAILURE_KIND)
+        .bind(JOB_STATUS_FAILED)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+        if pending > 0 {
+            sqlx::query(
+                "UPDATE jobs SET status = ?, failure_kind = 'superseded', finished_at = ? WHERE id = ?",
+            )
+            .bind(JOB_STATUS_CANCELED)
+            .bind(now())
+            .bind(&job_id)
+            .execute(&state.db)
+            .await
+            .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+        }
+        sqlx::query("DELETE FROM project_continuations WHERE project_id = ? AND job_id = ?")
+            .bind(project_id)
+            .bind(&job_id)
+            .execute(&state.db)
+            .await
+            .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
+    }
+    Ok(())
+}
+
 /// 意见不能为空：评议记录必须可回溯，空意见不会产生任何处置。
 pub(super) fn require_opinion(feedback: &str) -> Result<(), ApiError> {
     if feedback.trim().is_empty() {
@@ -230,7 +400,7 @@ pub(super) async fn record_report_opinion(
             .await?;
     crate::runner::insert_message(&state.db, project_id, REPORT_MESSAGE_ROLE, feedback)
         .await
-        .map_err(ApiError::internal)?;
+        .map_err(|error| ApiError::internal(anyhow::Error::from(error)))?;
     emit(
         &state.db,
         &state.bus,
@@ -247,7 +417,7 @@ pub(super) async fn record_report_opinion(
     Ok(existing + 1)
 }
 
-pub(super) fn preview_opinion(feedback: &str) -> String {
+pub(crate) fn preview_opinion(feedback: &str) -> String {
     let first = feedback.lines().next().unwrap_or(feedback);
     let mut text: String = first.chars().take(80).collect();
     if first.chars().count() > 80 {

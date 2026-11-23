@@ -37,8 +37,12 @@ export function projectPageView(
   const activeTasks = tasks.filter((task) => task.status !== "canceled");
   const archived = project.status === "archived";
   const paused = project.status === "paused" || project.status === "pausing";
-  const goalMessages = messages.filter((item) => item.role !== "review");
-  const reviewMessages = messages.filter((item) => item.role === "review");
+  const goalMessages = messages.filter(
+    (item) => item.role !== "review" && item.role !== "assistant",
+  );
+  const reviewMessages = messages.filter(
+    (item) => item.role === "review" || item.role === "assistant",
+  );
   const analysisConversation = analysisThread(goalMessages);
   const canReplan =
     !archived &&

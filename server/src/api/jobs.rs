@@ -35,7 +35,8 @@ pub(crate) async fn mark_job_resumed(
         .bind(job_id).execute(&mut *conn).await?;
     let result = sqlx::query(
         "UPDATE jobs SET status = ?, started_at = NULL, finished_at = NULL, duration_ms = NULL, \
-          failure_kind = NULL, exit_code = NULL, usage_known = 0, \
+          failure_kind = CASE WHEN failure_kind = ? THEN failure_kind ELSE NULL END, \
+          exit_code = NULL, usage_known = 0, \
           input_tokens = NULL, output_tokens = NULL, cache_read_tokens = NULL, \
           cache_write_tokens = NULL, reasoning_tokens = NULL, cost = NULL, resume = 1 \
           WHERE id = ? AND status = ? AND NOT EXISTS (\
@@ -44,6 +45,7 @@ pub(crate) async fn mark_job_resumed(
             AND newer.rowid > jobs.rowid)",
     )
     .bind(JOB_STATUS_RUNNING)
+    .bind(crate::models::REPORT_QUESTION_FAILURE_KIND)
     .bind(job_id)
     .bind(JOB_STATUS_FAILED)
     .execute(&mut *conn)

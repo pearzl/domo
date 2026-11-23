@@ -56,7 +56,28 @@ async fn run_mock(spec: &AgentSpec) -> Result<AgentRun> {
             JOB_ROLE_EXECUTOR => mock_execute(&context, &spec.cwd)?,
             JOB_ROLE_VERIFIER => mock_verify(&context, &spec.cwd)?,
             JOB_ROLE_ACCEPTANCE => mock_project_acceptance(&context, &spec.cwd)?,
-            JOB_ROLE_SUMMARY => mock_summary(&context),
+            JOB_ROLE_SUMMARY => {
+                let job_dir = context
+                    .get("job_dir")
+                    .and_then(|value| value.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| spec.cwd.clone());
+                if job_dir.join("question.md").exists() {
+                    let question = context
+                        .get("messages")
+                        .and_then(|value| value.as_array())
+                        .and_then(|messages| messages.last())
+                        .and_then(|message| message.get("content"))
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("报告提问");
+                    serde_json::json!({
+                        "kind": "answer",
+                        "answer": format!("已核对验收记录与产物，答复如下：{question}")
+                    })
+                } else {
+                    mock_summary(&context)
+                }
+            }
             JOB_ROLE_REPLAN_REVIEW => {
                 let decision = std::env::var("DOMO_MOCK_PLANNER_REPLAN_DECISION")
                     .unwrap_or_else(|_| "plan".into());

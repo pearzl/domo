@@ -45,14 +45,14 @@ export function ProjectReportPanel({
   );
   return (
     <section className="panel">
-      <h2>项目报告{reviewMessages.length > 0 ? `（${reviewMessages.length} 条评议）` : ""}</h2>
+      <h2>项目报告{reviewMessages.length > 0 ? `（${reviewMessages.length} 条问答）` : ""}</h2>
       {reviewMessages.length > 0 ? (
         <details className="report-review-log" open={!!project.report}>
-          <summary>评议记录（{reviewMessages.length}）</summary>
+          <summary>问答记录（{reviewMessages.length}）</summary>
           <div className="messages compact">
             {reviewMessages.map((item) => (
               <div key={item.id} className="message message-user">
-                <div className="message-role">你的意见</div>
+                <div className="message-role">{item.role === "assistant" ? "报告答复" : "你的提问 / 意见"}</div>
                 <RichContent content={item.content} className="message-content" />
               </div>
             ))}

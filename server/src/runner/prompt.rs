@@ -228,6 +228,11 @@ pub(super) async fn build_prompt_data(
             .unwrap_or((1, job.attempt.max(1))),
         _ => (0, 0),
     };
+    let question = tokio::fs::read_to_string(job_dir.join("question.md"))
+        .await
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
     Ok(PromptData {
         role: job.role.clone(),
         project_id: project.id.clone(),
@@ -268,6 +273,7 @@ pub(super) async fn build_prompt_data(
         round,
         round_dispatch,
         report_feedback: project.report_feedback.clone(),
+        question,
         previous_report,
         replan_reason: project.replan_reason.clone(),
         replan_source: project.replan_source.clone(),

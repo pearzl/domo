@@ -8,7 +8,7 @@ use crate::replan;
 use crate::state::AppState;
 use crate::transitions::Transitions;
 
-use super::common::{apply_stale_result, has_active_tasks};
+use super::common::{apply_stale_result, has_active_tasks, insert_message};
 use super::failure::plan_project_failure;
 
 pub(super) async fn handle_report(
@@ -596,6 +596,82 @@ pub(super) async fn handle_acceptance_failure(
         "项目验收",
     )
     .await
+}
+
+/// Record the author's answer as project history. The report and the project
+/// state are deliberately untouched: a question must not become an implicit
+/// rewrite or an implicit acceptance.
+pub(super) async fn handle_report_answer(
+    state: &AppState,
+    project: &ProjectRow,
+    answer: &str,
+) -> Result<()> {
+    let answer = answer.trim();
+    if answer.is_empty() {
+        return Ok(());
+    }
+    let transition = Transitions::lock(state).await;
+    let Some(current) = transition.project_result(project).await? else {
+        return Ok(());
+    };
+    if current.stage != STAGE_SUMMARIZING || current.report.is_none() {
+        return Ok(());
+    }
+    insert_message(&state.db, &project.id, REPORT_ANSWER_ROLE, answer).await?;
+    sqlx::query(
+        "DELETE FROM project_continuations WHERE project_id = ? AND job_id IN \
+         (SELECT id FROM jobs WHERE project_id = ? AND role = ? AND failure_kind = ?)",
+    )
+    .bind(&project.id)
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .execute(&state.db)
+    .await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "report_answered",
+        format!("报告撰写者已答复提问：{}", answer.chars().take(80).collect::<String>()),
+    )
+    .await;
+    Ok(())
+}
+
+/// A failed answer leaves the report intact and frees the single Q&A slot so
+/// the human can ask again or choose another disposition.
+pub(super) async fn handle_report_question_failure(
+    state: &AppState,
+    project: &ProjectRow,
+    job_id: &str,
+    reason: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE jobs SET failure_kind = 'question_failed' WHERE id = ?")
+        .bind(job_id)
+        .execute(&state.db)
+        .await?;
+    sqlx::query(
+        "DELETE FROM project_continuations WHERE project_id = ? AND job_id IN \
+         (SELECT id FROM jobs WHERE project_id = ? AND role = ? AND failure_kind = ?)",
+    )
+    .bind(&project.id)
+    .bind(&project.id)
+    .bind(JOB_ROLE_SUMMARY)
+    .bind(REPORT_QUESTION_FAILURE_KIND)
+    .execute(&state.db)
+    .await?;
+    emit(
+        &state.db,
+        &state.bus,
+        Some(&project.id),
+        None,
+        "report_answer_failed",
+        format!("报告问答未能答复：{}", reason.chars().take(80).collect::<String>()),
+    )
+    .await;
+    Ok(())
 }
 
 pub(super) async fn handle_summary_failure(

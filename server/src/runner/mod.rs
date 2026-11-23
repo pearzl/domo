@@ -273,8 +273,8 @@ pub(crate) use self::executor::cleanup_task_artifacts;
 use self::executor::{handle_executor_failure, handle_executor_success};
 use self::lifecycle::{fail_runtime, finish_job, mark_archived_job, mark_canceled_job};
 use self::project::{
-    handle_acceptance_failure, handle_project_acceptance, handle_report, handle_report_plan,
-    handle_summary_failure,
+    handle_acceptance_failure, handle_project_acceptance, handle_report, handle_report_answer,
+    handle_report_plan, handle_report_question_failure, handle_summary_failure,
 };
 use self::prompt::{build_context, build_prompt_data};
 pub(crate) use self::task_merge::{
@@ -1454,22 +1454,41 @@ async fn run_job(state: &AppState, job_id: &str) -> Result<()> {
             )
             .await
         }
+        (JOB_ROLE_SUMMARY, Some(ParsedResult::ReportAnswer { answer })) => {
+            handle_report_answer(state, &project, &answer).await
+        }
         (JOB_ROLE_SUMMARY, Some(ParsedResult::Report { summary })) => {
-            handle_report(state, &project, summary).await
+            if job_dir.join("question.md").exists() {
+                // An author that answered in prose still answered; never turn
+                // a report Q&A into a report rewrite.
+                handle_report_answer(state, &project, &summary).await
+            } else {
+                handle_report(state, &project, summary).await
+            }
         }
         (JOB_ROLE_SUMMARY, Some(ParsedResult::ReportPlan { plan })) => {
             handle_report_plan(state, &project, plan).await
         }
         (JOB_ROLE_SUMMARY, _) => {
-            let process_failure = agent_failure;
-            handle_summary_failure(
-                state,
-                &project,
-                error.as_deref().unwrap_or("总结失败"),
-                Some(&agent),
-                process_failure,
-            )
-            .await
+            if job_dir.join("question.md").exists() {
+                handle_report_question_failure(
+                    state,
+                    &project,
+                    &job.id,
+                    error.as_deref().unwrap_or("报告问答失败"),
+                )
+                .await
+            } else {
+                let process_failure = agent_failure;
+                handle_summary_failure(
+                    state,
+                    &project,
+                    error.as_deref().unwrap_or("总结失败"),
+                    Some(&agent),
+                    process_failure,
+                )
+                .await
+            }
         }
         _ => Ok(()),
     };

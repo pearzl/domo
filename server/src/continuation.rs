@@ -200,6 +200,8 @@ pub async fn interrupted(state: &AppState, job: &JobRow, stop: agents::StopReaso
 /// Only lifecycle and dispatch authorization are checked here. The stopped
 /// work may have different files, configuration or inputs when it resumes.
 pub async fn validate(state: &AppState, job: &JobRow) -> Result<Checkpoint> {
+    let answering_report_question = job.role == JOB_ROLE_SUMMARY
+        && job.failure_kind.as_deref() == Some(REPORT_QUESTION_FAILURE_KIND);
     if job.status != JOB_STATUS_FAILED
         && !(job.status == JOB_STATUS_CANCELED
             && job.failure_kind.as_deref() == Some("user_stopped"))
@@ -241,7 +243,9 @@ pub async fn validate(state: &AppState, job: &JobRow) -> Result<Checkpoint> {
     let agent = crate::db::load_agent(&state.db, job.agent_id.as_deref().unwrap_or(""))
         .await?
         .ok_or_else(|| anyhow::anyhow!("Agent 不存在"))?;
-    if record.agent_kind != agent.kind || !agents::supports_resume(&agent) {
+    if record.agent_kind != agent.kind
+        || (!answering_report_question && !agents::supports_resume(&agent))
+    {
         bail!("当前适配器无法恢复原会话，请新会话执行");
     }
     let role = if matches!(job.role.as_str(), ROLE_EXECUTOR | ROLE_VERIFIER) {
@@ -289,10 +293,13 @@ pub async fn validate(state: &AppState, job: &JobRow) -> Result<Checkpoint> {
             _ => "",
         };
         if project.stage != stage
-            || project.report.is_some()
-            || false
-            || (job.role == JOB_ROLE_ACCEPTANCE && project.acceptance_passed != 0)
-            || (job.role == JOB_ROLE_SUMMARY && project.acceptance_passed == 0)
+            || (!answering_report_question && project.report.is_some())
+            || (!answering_report_question
+                && job.role == JOB_ROLE_ACCEPTANCE
+                && project.acceptance_passed != 0)
+            || (!answering_report_question
+                && job.role == JOB_ROLE_SUMMARY
+                && project.acceptance_passed == 0)
         {
             bail!("项目阶段不允许继续");
         }

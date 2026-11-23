@@ -108,6 +108,10 @@ pub enum ParsedResult {
     Report {
         summary: String,
     },
+    /// Answer to a human question about the report; must not modify the report.
+    ReportAnswer {
+        answer: String,
+    },
     ReportPlan {
         plan: ProjectPlan,
     },
@@ -502,10 +506,18 @@ fn parse_report_result(value: &Value) -> Result<ParsedResult, String> {
     if let Some(reason) = parse_project_failure(value) {
         return Err(reason);
     }
-    if value.get("kind").and_then(Value::as_str) == Some("plan") {
-        return Ok(ParsedResult::ReportPlan {
-            plan: parse_plan_value(value)?,
-        });
+    match value.get("kind").and_then(Value::as_str) {
+        Some("plan") => {
+            return Ok(ParsedResult::ReportPlan {
+                plan: parse_plan_value(value)?,
+            })
+        }
+        Some("answer") => {
+            let answer = string_field(value, "answer")
+                .ok_or_else(|| "报告问答结果缺少 answer 内容".to_string())?;
+            return Ok(ParsedResult::ReportAnswer { answer });
+        }
+        _ => {}
     }
     let summary = string_field(value, "report")
         .or_else(|| string_field(value, "summary"))
@@ -1504,6 +1516,24 @@ mod tests {
             rate_limit_cooldown("限流，20 分钟后重试").num_seconds(),
             20 * 60
         );
+    }
+
+    #[test]
+    fn report_answer_is_parsed_without_rewriting_the_report() {
+        let parsed = parse_result(
+            JOB_ROLE_SUMMARY,
+            r#"{"kind":"answer","answer":"因为验收条目未闭合"}"#,
+        )
+        .expect("answer result");
+        assert!(matches!(
+            parsed,
+            ParsedResult::ReportAnswer { ref answer } if answer == "因为验收条目未闭合"
+        ));
+        assert!(parse_result(
+            JOB_ROLE_SUMMARY,
+            r#"{"kind":"answer","answer":""}"#
+        )
+        .is_err());
     }
 
     /// The panic itself: no amount must mean "no parsed window", never a panic.
