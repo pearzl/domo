@@ -950,9 +950,10 @@ pub async fn resolve_decision(
         return Err(anyhow!("请选择一个选项或填写回复"));
     };
     let normalized_response = response.filter(|r| !r.trim().is_empty());
+    let normalized_response = normalized_response.map(|r| r.trim().to_string());
     let ts = now();
-    sqlx::query(
-        "UPDATE decisions SET status = 'resolved', chosen_option = ?, chosen_label = ?, user_response = ?, resolved_at = ? WHERE id = ?",
+    let updated = sqlx::query(
+        "UPDATE decisions SET status = 'resolved', chosen_option = ?, chosen_label = ?, user_response = ?, resolved_at = ? WHERE id = ? AND status = 'open'",
     )
     .bind(option_index)
     .bind(&chosen_label)
@@ -961,11 +962,15 @@ pub async fn resolve_decision(
     .bind(decision_id)
     .execute(state.db())
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(anyhow!("该决策已经处理过了"));
+    }
     let project_id = decision.project_id.clone();
     let assistant_conv = ensure_conversation(state, &project_id, "assistant").await?;
-    let result_content = match &normalized_response {
-        Some(r) => r.clone(),
-        None => chosen_label.clone(),
+    let result_content = match (&normalized_response, option_index) {
+        (Some(r), Some(_)) => format!("{}（补充说明：{}）", chosen_label, r),
+        (Some(r), None) => r.clone(),
+        (None, _) => chosen_label.clone(),
     };
     let msg = post_message(
         state,

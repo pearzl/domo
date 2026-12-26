@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Decision } from '../types';
-import { api, errorMessage } from '../api';
+import { api } from '../api';
 import { useToast } from './Toast';
+import { ConfirmDialog } from './ConfirmDialog';
 import { Icon } from './Icon';
 import { Spinner } from './ui';
 import { formatClock, formatDateTime, relativeTime } from '../util';
@@ -60,40 +61,60 @@ export function DecisionCard({ decision, projectId, onResolved, compact }: Decis
   const options = useMemo(() => normalizeOptions(decision.options), [decision.options]);
   const [selected, setSelected] = useState<number | null>(null);
   const [text, setText] = useState('');
-  const [pending, setPending] = useState<'option' | 'text' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<'submit' | null>(null);
+  const [confirming, setConfirming] = useState<{
+    optionIndex: number | null;
+    optionLabel: string;
+    response: string;
+  } | null>(null);
 
   useEffect(() => {
     setSelected(null);
     setText('');
-    setError(null);
     setPending(null);
+    setConfirming(null);
   }, [decision.id]);
 
   const isApproval = decision.kind === 'approval';
   const kindLabel = isApproval ? '审批请求' : '决策请求';
   const open = decision.status !== 'resolved';
 
-  const resolve = async (mode: 'option' | 'text') => {
+  useEffect(() => {
+    if (!open) setConfirming(null);
+  }, [open]);
+
+  const trimmedText = text.trim();
+  const canSubmit = open && (selected !== null || trimmedText.length > 0);
+
+  const openConfirm = () => {
+    if (pending || !canSubmit) return;
+    setConfirming({
+      optionIndex: selected,
+      optionLabel: selected !== null ? options[selected]?.label ?? `选项 ${selected + 1}` : '',
+      response: trimmedText,
+    });
+  };
+
+  const submitResolved = async (payload: { optionIndex: number | null; optionLabel: string; response: string }) => {
     if (pending) return;
-    const body: Record<string, unknown> = {};
-    if (mode === 'option') {
-      if (selected === null) return;
-      body.option_index = selected;
-      if (text.trim()) body.response = text.trim();
-    } else {
-      const resp = text.trim();
-      if (!resp) return;
-      body.response = resp;
-    }
-    setPending(mode);
-    setError(null);
+    setPending('submit');
     try {
-      await api.post(`/projects/${encodeURIComponent(projectId)}/decisions/${encodeURIComponent(decision.id)}/resolve`, body);
-      toast(mode === 'option' ? '已提交你的决定' : '已回复团队');
+      const body: Record<string, unknown> = {};
+      if (payload.optionIndex !== null) body.option_index = payload.optionIndex;
+      if (payload.response) body.response = payload.response;
+      await api.post(
+        `/projects/${encodeURIComponent(projectId)}/decisions/${encodeURIComponent(decision.id)}/resolve`,
+        body,
+      );
+      if (payload.optionIndex !== null && payload.response) {
+        toast('已提交你的决定与补充说明');
+      } else if (payload.optionIndex !== null) {
+        toast('已提交你的决定');
+      } else {
+        toast('已回复团队');
+      }
+      setConfirming(null);
       await onResolved();
-    } catch (e) {
-      setError(errorMessage(e));
     } finally {
       setPending(null);
     }
@@ -189,39 +210,38 @@ export function DecisionCard({ decision, projectId, onResolved, compact }: Decis
       {open ? (
         <div className="decision-controls">
           {options.length > 0 ? (
-            <div className="decision-action-row">
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={selected === null || pending !== null}
-                onClick={() => resolve('option')}
-              >
-                {pending === 'option' ? <Spinner size={14} /> : <Icon name="check" size={15} />}
-                确认决定
-              </button>
-              <span className="decision-action-hint">
-                {selected === null ? '先选择一个方案，或在下方直接回复' : `已选择：${options[selected]?.label ?? ''}`}
-              </span>
+            <div className="decision-action-hint">
+              {selected === null
+                ? '请选择一个方案（可在下方补充说明），或直接在下方输入文字回复'
+                : `已选择：${options[selected]?.label ?? ''}${trimmedText ? ' · 已填写补充说明' : ''}`}
             </div>
           ) : null}
           <div className="decision-response">
             <textarea
               className="textarea"
               rows={2}
-              placeholder="也可以用自然语言回复：补充约束、提出新方案，或告诉团队你希望怎么处理…"
+              placeholder={
+                selected !== null
+                  ? '补充说明（可选）：会与上方所选方案一并提交…'
+                  : '也可以直接输入文字回复：补充约束、提出新方案，或告诉团队你希望怎么处理…'
+              }
               value={text}
               onChange={(e) => setText(e.target.value)}
               disabled={pending !== null}
-              aria-label="用文字回复决策"
+              aria-label="决策补充说明或文字回复"
             />
             <button
               type="button"
-              className="btn btn-secondary"
-              disabled={!text.trim() || pending !== null}
-              onClick={() => resolve('text')}
+              className="btn btn-primary"
+              disabled={!canSubmit || pending !== null}
+              onClick={openConfirm}
             >
-              {pending === 'text' ? <Spinner size={14} /> : <Icon name="message" size={15} />}
-              发送回复
+              {pending === 'submit' ? (
+                <Spinner size={14} />
+              ) : (
+                <Icon name={selected !== null ? 'check' : 'message'} size={15} />
+              )}
+              {selected !== null ? '提交决定' : '发送回复'}
             </button>
           </div>
         </div>
@@ -252,11 +272,36 @@ export function DecisionCard({ decision, projectId, onResolved, compact }: Decis
         </div>
       ) : null}
 
-      {error ? (
-        <div className="inline-error" role="alert">
-          <Icon name="alert" size={15} />
-          <span>{error}</span>
-        </div>
+      {confirming ? (
+        <ConfirmDialog
+          title={`确认提交${kindLabel}结果`}
+          confirmLabel="确认提交"
+          onClose={() => {
+            if (pending === null) setConfirming(null);
+          }}
+          onConfirm={() => submitResolved(confirming)}
+        >
+          <div className="decision-confirm-summary">
+            {confirming.optionIndex !== null ? (
+              <div className="decision-confirm-block">
+                <span className="decision-label">你的选择</span>
+                <div className="decision-confirm-choice">
+                  <Icon name="check-circle" size={15} />
+                  <strong>{confirming.optionLabel}</strong>
+                </div>
+              </div>
+            ) : null}
+            {confirming.response ? (
+              <div className="decision-confirm-block">
+                <span className="decision-label">
+                  {confirming.optionIndex !== null ? '补充说明' : '回复内容'}
+                </span>
+                <div className="decision-confirm-text">{confirming.response}</div>
+              </div>
+            ) : null}
+            <div className="muted small">提交后作为本次{kindLabel}的结论同步给团队，不可再次修改。</div>
+          </div>
+        </ConfirmDialog>
       ) : null}
     </div>
   );

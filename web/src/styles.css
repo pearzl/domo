@@ -3070,6 +3070,29 @@ button.decision-option:hover:not(:disabled) {
   gap: 4px;
 }
 
+.decision-confirm-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.decision-confirm-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.decision-confirm-choice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.decision-confirm-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+}
+
 .decision-response label {
   font-size: 11.5px;
   font-weight: 600;
