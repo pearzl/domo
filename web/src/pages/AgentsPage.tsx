@@ -161,7 +161,7 @@ export function AgentsPage() {
     if (probing[agent.id]) return;
     setProbing((p) => ({ ...p, [agent.id]: true }));
     try {
-      const res = await api.post<{ agent?: AgentProfile }>(`/agents/${encodeURIComponent(agent.id)}/probe`);
+      const res = await api.post<{ agent?: AgentProfile }>(`/agents/${encodeURIComponent(agent.id)}/probe`, { confirm: true });
       const updated = res?.agent;
       if (updated) {
         setAgents((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));

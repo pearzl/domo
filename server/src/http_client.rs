@@ -58,6 +58,16 @@ pub async fn request_json(
     token: Option<&str>,
     body: Option<&Value>,
 ) -> Result<(u16, Value)> {
+    request_json_with_local(method, url, token, None, body).await
+}
+
+pub async fn request_json_with_local(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    local_token: Option<&str>,
+    body: Option<&Value>,
+) -> Result<(u16, Value)> {
     let (hostport, path) = parse_http_url(url)?;
     let body_bytes = body
         .map(|b| serde_json::to_vec(b).unwrap_or_else(|_| b"{}".to_vec()))
@@ -70,6 +80,9 @@ pub async fn request_json(
     );
     if let Some(tok) = token {
         head.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(local) = local_token.filter(|t| !t.trim().is_empty()) {
+        head.push_str(&format!("X-Domo-Token: {local}\r\n"));
     }
     if body.is_some() {
         head.push_str("Content-Type: application/json\r\n");
@@ -118,6 +131,32 @@ pub async fn post_json(url: &str, token: Option<&str>, body: &Value) -> Result<(
 
 pub async fn patch_json(url: &str, token: Option<&str>, body: &Value) -> Result<(u16, Value)> {
     request_json("PATCH", url, token, Some(body)).await
+}
+
+pub async fn get_json_local(
+    url: &str,
+    token: Option<&str>,
+    local_token: Option<&str>,
+) -> Result<(u16, Value)> {
+    request_json_with_local("GET", url, token, local_token, None).await
+}
+
+pub async fn post_json_local(
+    url: &str,
+    token: Option<&str>,
+    local_token: Option<&str>,
+    body: &Value,
+) -> Result<(u16, Value)> {
+    request_json_with_local("POST", url, token, local_token, Some(body)).await
+}
+
+pub async fn patch_json_local(
+    url: &str,
+    token: Option<&str>,
+    local_token: Option<&str>,
+    body: &Value,
+) -> Result<(u16, Value)> {
+    request_json_with_local("PATCH", url, token, local_token, Some(body)).await
 }
 
 /// Helper for callers that expect a successful JSON payload or an error string.

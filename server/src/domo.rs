@@ -553,7 +553,10 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
     } else {
         models.first().cloned().unwrap_or_default()
     };
-    let mcp_env = vec![("DOMO_API_URL".to_string(), api_url)];
+    let mcp_env = vec![
+        ("DOMO_API_URL".to_string(), api_url),
+        ("DOMO_LOCAL_TOKEN".to_string(), state.inner.local_token.clone()),
+    ];
     let spec = TurnSpec {
         program: profile.command.clone(),
         args: profile_args,

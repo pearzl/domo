@@ -1,8 +1,9 @@
 use std::convert::Infallible;
 use std::time::Duration;
 
-use axum::extract::{Path as AxPath, State};
-use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::extract::{Path as AxPath, Request, State};
+use axum::http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -76,6 +77,7 @@ pub fn ok(value: Value) -> ApiResult {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/session", get(session_token))
         .route("/api/events", get(sse_events))
         // Agents
         .route("/api/agents", get(agents::list_agents).post(agents::create_agent))
@@ -162,6 +164,66 @@ pub fn router() -> Router<AppState> {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true }))
+}
+
+async fn session_token(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "token": state.inner.local_token }))
+}
+
+/// 是否为允许的本机页面来源（localhost / 127.0.0.1 / ::1，任意端口）。
+pub fn is_local_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    let rest = match trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
+        Some(r) => r,
+        None => return false,
+    };
+    let host = if rest.starts_with('[') {
+        match rest.find(']') {
+            Some(end) => &rest[..=end],
+            None => return false,
+        }
+    } else {
+        rest.split(&['/', ':'][..]).next().unwrap_or("")
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// 保护本机 API：
+/// - 带 Origin 的请求必须来自本机页面来源；
+/// - 公共写接口（POST/PATCH/PUT/DELETE，成员内部 API 除外）必须携带启动时随机生成的 X-Domo-Token；
+/// - /api/member/* 继续由成员 Bearer 令牌鉴权，不要求 X-Domo-Token。
+pub async fn local_api_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+    if let Some(origin) = req.headers().get("origin") {
+        let origin_str = origin.to_str().unwrap_or("");
+        if !is_local_origin(origin_str) {
+            return json_error(StatusCode::FORBIDDEN, "拒绝非本机来源的 API 请求");
+        }
+    }
+    let method = req.method();
+    let safe = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let is_member_api = path.starts_with("/api/member/");
+    if !safe && !is_member_api {
+        let provided = req
+            .headers()
+            .get("x-domo-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if provided.is_empty() || provided != state.inner.local_token {
+            return json_error(StatusCode::UNAUTHORIZED, "缺少或无效的本地会话令牌，请刷新页面后重试");
+        }
+    }
+    next.run(req).await
 }
 
 async fn sse_events(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

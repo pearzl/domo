@@ -44,22 +44,53 @@ function extractError(parsed: unknown, status: number): string {
   return `请求失败（${status}）`;
 }
 
+let sessionToken: string | null = null;
+let sessionTokenPromise: Promise<string | null> | null = null;
+
+async function ensureSessionToken(force = false): Promise<string | null> {
+  if (sessionToken && !force) return sessionToken;
+  if (sessionTokenPromise && !force) return sessionTokenPromise;
+  sessionTokenPromise = (async () => {
+    try {
+      const res = await fetch('/api/session', { headers: { Accept: 'application/json' } });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { token?: unknown };
+      sessionToken = typeof data?.token === 'string' && data.token ? data.token : null;
+      return sessionToken;
+    } catch {
+      return null;
+    } finally {
+      sessionTokenPromise = null;
+    }
+  })();
+  return sessionTokenPromise;
+}
+
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  const headers: Record<string, string> = { Accept: 'application/json' };
+  // 兼容调用方传 "/agents" 或 "/api/agents" 两种写法
+  const clean = path.startsWith('/api/') ? path.slice(4) : path === '/api' ? '' : path;
+  const full = clean.startsWith('/') ? `/api${clean}` : `/api/${clean}`;
   let payload: string | undefined;
-  if (body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-    payload = JSON.stringify(body);
-  }
+  if (body !== undefined) payload = JSON.stringify(body);
 
   let res: Response;
-  try {
-    // 兼容调用方传 "/agents" 或 "/api/agents" 两种写法
-    const clean = path.startsWith('/api/') ? path.slice(4) : path === '/api' ? '' : path;
-    const full = clean.startsWith('/') ? `/api${clean}` : `/api/${clean}`;
-    res = await fetch(full, { method, headers, body: payload, signal });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') throw err;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const token = await ensureSessionToken(attempt > 0);
+    if (token) headers['X-Domo-Token'] = token;
+    try {
+      res = await fetch(full, { method, headers, body: payload, signal });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      throw new ApiError('无法连接本地服务，请确认 DOMO 服务已启动', 0, null);
+    }
+    if (res.status === 401 && attempt === 0) {
+      continue;
+    }
+    break;
+  }
+  if (!res!) {
     throw new ApiError('无法连接本地服务，请确认 DOMO 服务已启动', 0, null);
   }
 

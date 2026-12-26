@@ -1117,7 +1117,28 @@ fn is_opencode_profile(profile: &AgentProfile) -> bool {
             .unwrap_or(false)
 }
 
+fn is_discovered_profile(profile: &AgentProfile) -> bool {
+    if profile.is_builtin {
+        return true;
+    }
+    let caps = profile.capabilities.as_object();
+    let auto = caps
+        .and_then(|c| c.get("auto_discovered"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let preset = caps
+        .and_then(|c| c.get("preset_key"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    auto || preset
+}
+
 fn needs_probe(profile: &AgentProfile) -> bool {
+    // 手动添加的自定义 Agent 不在启动时自动执行探测命令，避免未确认即运行任意命令。
+    if !is_discovered_profile(profile) {
+        return false;
+    }
     let models_empty = profile
         .models
         .as_array()

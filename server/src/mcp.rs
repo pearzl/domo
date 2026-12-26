@@ -554,6 +554,7 @@ fn global_tool_defs() -> Vec<Value> {
 
 struct GlobalEnv {
     base_url: String,
+    local_token: String,
 }
 
 impl GlobalEnv {
@@ -562,10 +563,21 @@ impl GlobalEnv {
             .unwrap_or_default()
             .trim_end_matches('/')
             .to_string();
-        Self { base_url }
+        let local_token = std::env::var("DOMO_LOCAL_TOKEN").unwrap_or_default();
+        Self {
+            base_url,
+            local_token,
+        }
     }
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+    fn local(&self) -> Option<&str> {
+        if self.local_token.is_empty() {
+            None
+        } else {
+            Some(self.local_token.as_str())
+        }
     }
 }
 
@@ -597,10 +609,11 @@ fn mcp_err(message: impl Into<String>) -> Value {
     })
 }
 
-async fn fetch_team_detail(api: &str, team_id: &str) -> Result<Value, String> {
-    let (status, value) = http_client::get_json(&format!("{api}/api/teams/{team_id}"), None)
-        .await
-        .map_err(|e| format!("获取团队失败：{e:#}"))?;
+async fn fetch_team_detail(api: &str, local_token: Option<&str>, team_id: &str) -> Result<Value, String> {
+    let (status, value) =
+        http_client::get_json_local(&format!("{api}/api/teams/{team_id}"), None, local_token)
+            .await
+            .map_err(|e| format!("获取团队失败：{e:#}"))?;
     if !(200..300).contains(&status) {
         return Err(api_error_text(status, &value));
     }
@@ -649,7 +662,13 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
                 body.insert("roles".to_string(), Value::Array(roles.clone()));
             }
             Ok(parse_patch_response(
-                http_client::post_json(&env.url("/api/teams"), None, &Value::Object(body)).await,
+                http_client::post_json_local(
+                    &env.url("/api/teams"),
+                    None,
+                    env.local(),
+                    &Value::Object(body),
+                )
+                .await,
             ))
         }
         "domo_update_team" => {
@@ -664,9 +683,10 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
                 body.insert("roles".to_string(), Value::Array(roles.clone()));
             }
             Ok(parse_patch_response(
-                http_client::patch_json(
+                http_client::patch_json_local(
                     &env.url(&format!("/api/teams/{team_id}")),
                     None,
+                    env.local(),
                     &Value::Object(body),
                 )
                 .await,
@@ -675,7 +695,7 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
         "domo_add_team_role" => {
             let team_id = arg_str(args, "team_id").ok_or_else(|| "缺少 team_id".to_string())?;
             let name = arg_str(args, "name").ok_or_else(|| "缺少角色名称 name".to_string())?;
-            let detail = match fetch_team_detail(api, &team_id).await {
+            let detail = match fetch_team_detail(api, env.local(), &team_id).await {
                 Ok(v) => v,
                 Err(e) => return Ok(mcp_err(e)),
             };
@@ -717,9 +737,10 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
                 json!(arg_str(args, "note").unwrap_or_else(|| format!("Domo 添加角色「{name}」"))),
             );
             Ok(parse_patch_response(
-                http_client::patch_json(
+                http_client::patch_json_local(
                     &env.url(&format!("/api/teams/{team_id}")),
                     None,
+                    env.local(),
                     &Value::Object(body),
                 )
                 .await,
@@ -732,7 +753,7 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
             if role_key.is_none() && role_id.is_none() {
                 return Err("需要提供 role_key 或 role_id".to_string());
             }
-            let detail = match fetch_team_detail(api, &team_id).await {
+            let detail = match fetch_team_detail(api, env.local(), &team_id).await {
                 Ok(v) => v,
                 Err(e) => return Ok(mcp_err(e)),
             };
@@ -791,9 +812,10 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
                 json!(arg_str(args, "note").unwrap_or_else(|| format!("Domo 更新角色「{target}」"))),
             );
             Ok(parse_patch_response(
-                http_client::patch_json(
+                http_client::patch_json_local(
                     &env.url(&format!("/api/teams/{team_id}")),
                     None,
+                    env.local(),
                     &Value::Object(body),
                 )
                 .await,

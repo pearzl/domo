@@ -14,8 +14,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use axum::http::HeaderValue;
+use axum::middleware;
 use axum::Router;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::state::AppState;
@@ -84,10 +86,22 @@ async fn main() -> Result<()> {
     let web_dist = find_web_dist();
     let static_service = ServeDir::new(&web_dist).not_found_service(ServeFile::new(web_dist.join("index.html")));
 
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            api::is_local_origin(origin.to_str().unwrap_or(""))
+        }))
+        .allow_methods(Any)
+        .allow_headers([
+            axum::http::header::ACCEPT,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderName::from_static("x-domo-token"),
+        ]);
     let app = Router::new()
         .merge(api::router())
-        .with_state(state)
-        .layer(CorsLayer::new().allow_origin(Any).allow_methods(Any).allow_headers(Any))
+        .with_state(state.clone())
+        .layer(middleware::from_fn_with_state(state, api::local_api_guard))
+        .layer(cors)
         .fallback_service(static_service);
 
     tracing::info!("DOMO 已启动: {base_url}  (数据目录: {})", data_dir.display());

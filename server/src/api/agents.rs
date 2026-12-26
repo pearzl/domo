@@ -247,8 +247,40 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>)
     ok(json!({ "ok": true }))
 }
 
-pub async fn probe_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let _existing = fetch_agent(&state, &id).await?;
+#[derive(Debug, Deserialize, Default)]
+pub struct ProbeInput {
+    #[serde(default)]
+    pub confirm: Option<bool>,
+}
+
+fn is_discovered_profile(profile: &AgentProfile) -> bool {
+    if profile.is_builtin {
+        return true;
+    }
+    let caps = profile.capabilities.as_object();
+    let auto = caps
+        .and_then(|c| c.get("auto_discovered"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let preset = caps
+        .and_then(|c| c.get("preset_key"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    auto || preset
+}
+
+pub async fn probe_agent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ProbeInput>,
+) -> ApiResult {
+    let existing = fetch_agent(&state, &id).await?;
+    if !is_discovered_profile(&existing) && input.confirm != Some(true) {
+        return Err(ApiError::bad(
+            "该 Agent 为手动配置，探测会执行其启动命令；请在页面点击「检测」确认，或传入 confirm=true 后重试",
+        ));
+    }
     let cwd = state.inner.data_dir.clone();
     let agent = crate::discovery::probe_and_update(state.db(), &id, &cwd)
         .await
