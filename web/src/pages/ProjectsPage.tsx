@@ -561,8 +561,17 @@ function CreateProjectModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isRecording, confirmDiscard, voice]);
 
+  // 确认框打开期间若录音自然结束进入 pending（或发生异常），自动关闭确认框
+  useEffect(() => {
+    if (!isRecording && confirmDiscard) setConfirmDiscard(false);
+  }, [isRecording, confirmDiscard]);
+
   const performCancelVoice = () => {
-    voice.cancel();
+    if (voice.phase === 'pending') {
+      voice.discard();
+    } else {
+      voice.cancel();
+    }
     setPendingEdited(false);
     setConfirmDiscard(false);
   };
