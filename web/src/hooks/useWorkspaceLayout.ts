@@ -110,6 +110,8 @@ export interface WorkspaceLayoutMetrics {
 
 export interface UseWorkspaceLayoutResult {
   gridRef: React.RefObject<HTMLDivElement | null>;
+  /** 回调 ref：工作台 grid 在 loading 结束后才挂载，挂载时立即测量并挂 ResizeObserver */
+  setGridRef: (node: HTMLDivElement | null) => void;
   layout: WorkspaceLayoutMetrics;
   ratio: number;
   hasCustomRatio: boolean;
@@ -120,6 +122,11 @@ export interface UseWorkspaceLayoutResult {
 
 export function useWorkspaceLayout(): UseWorkspaceLayoutResult {
   const gridRef = useRef<HTMLDivElement | null>(null);
+  const [gridEl, setGridEl] = useState<HTMLDivElement | null>(null);
+  const setGridRef = useCallback((node: HTMLDivElement | null) => {
+    gridRef.current = node;
+    setGridEl(node);
+  }, []);
   const [ratio, setRatio] = useState<number>(() =>
     typeof window === 'undefined' ? WORKSPACE_DEFAULT_RATIO : readStoredWorkspaceRatio(),
   );
@@ -128,8 +135,10 @@ export function useWorkspaceLayout(): UseWorkspaceLayoutResult {
     typeof window === 'undefined' ? 1440 : window.innerWidth,
   );
 
+  // 依赖 gridEl：ProjectWorkspacePage 加载期间不渲染 grid（gridRef 初始为 null），
+  // 改为 callback ref 后 grid 挂载即触发测量并绑定 ResizeObserver，避免宽度一直为 0。
   useLayoutEffect(() => {
-    const el = gridRef.current;
+    const el = gridEl;
     if (!el) return;
     const measure = () => {
       const width = el.clientWidth;
@@ -141,12 +150,13 @@ export function useWorkspaceLayout(): UseWorkspaceLayoutResult {
       ro = new ResizeObserver(measure);
       ro.observe(el);
     }
+    return () => ro?.disconnect();
+  }, [gridEl]);
+
+  useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
     window.addEventListener('resize', onResize);
-    return () => {
-      ro?.disconnect();
-      window.removeEventListener('resize', onResize);
-    };
+    return () => window.removeEventListener('resize', onResize);
   }, []);
 
   const layout = useMemo<WorkspaceLayoutMetrics>(() => {
@@ -220,5 +230,5 @@ export function useWorkspaceLayout(): UseWorkspaceLayoutResult {
 
   const hasCustomRatio = Math.abs(ratio - WORKSPACE_DEFAULT_RATIO) > 0.001;
 
-  return { gridRef, layout, ratio, hasCustomRatio, commitRightPx, nudgeRight, resetLayout };
+  return { gridRef, setGridRef, layout, ratio, hasCustomRatio, commitRightPx, nudgeRight, resetLayout };
 }

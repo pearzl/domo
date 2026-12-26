@@ -81,7 +81,7 @@ function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): Projec
 
 export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
   const toast = useToast();
-  const { gridRef, layout, hasCustomRatio, commitRightPx, nudgeRight, resetLayout } = useWorkspaceLayout();
+  const { gridRef, setGridRef, layout, hasCustomRatio, commitRightPx, nudgeRight, resetLayout } = useWorkspaceLayout();
   const handleResetLayout = () => {
     resetLayout();
     toast('已恢复默认布局');
@@ -371,7 +371,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
       </header>
 
       <div
-        ref={gridRef}
+        ref={setGridRef}
         className={cx('workspace-grid', layout.stacked && 'is-stacked', layout.canDrag && 'is-resizable')}
         style={layout.gridStyle}
       >

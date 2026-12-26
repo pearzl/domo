@@ -1946,9 +1946,16 @@ kbd {
   flex: 1;
   min-height: 0;
   display: grid;
+  /* 兜底为安全两列：未测量完成/不可拖动时不预留 12px 手柄列，避免侧栏落入 12px 列。 */
+  grid-template-columns: minmax(0, 1fr) minmax(420px, 42%);
+  column-gap: 12px;
+  row-gap: 12px;
+}
+
+.workspace-grid.is-resizable {
+  /* 仅 JS 写入 inline 三列（此时 SplitHandle 必渲染）时使用 12px 中间轨道 */
   grid-template-columns: minmax(0, 1fr) 12px minmax(0, 42%);
   column-gap: 0;
-  row-gap: 12px;
 }
 
 .workspace-grid.is-stacked {
