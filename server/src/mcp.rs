@@ -160,16 +160,20 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "domo_update_memory",
-            "description": "记录或更新项目/团队/用户记忆，供后续会话参考。",
+            "description": "新增、更新、替代或归档项目/团队/用户记忆（按 id 可更新/归档；status=active|superseded|archived，superseded_by 指向替代它的新记忆）。记忆只保留长期有效的事实/约束/决策/偏好/协作约定/产物索引，单条建议≤200字（硬上限300字）；测试结论/验收通过/commit 哈希/台账状态等审计信息请写到 QA 报告、产物、台账或活动。新增会返回 hints 查重与审计提示（同 scope/category 已有记忆时建议更新/合并）。角色成员只能写 project 记忆，team/user 记忆需由助理或用户确认后写入。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "scope": {"type": "string", "enum": ["project", "team", "user"], "description": "记忆范围，默认 project"},
+                    "id": {"type": "string", "description": "要更新/归档/替代的记忆 ID；提供时按 id 更新（可只传需修改字段）"},
+                    "scope": {"type": "string", "enum": ["project", "team", "user"], "description": "记忆范围，默认 project（仅新增时生效）"},
                     "category": {"type": "string", "description": "分类，例如 事实、约束、决策、偏好"},
-                    "content": {"type": "string", "description": "记忆内容"},
-                    "source": {"type": "string", "description": "来源说明（可选）"}
-                },
-                "required": ["content"]
+                    "content": {"type": "string", "description": "记忆内容（新增必填；单条硬上限 300 字）"},
+                    "source": {"type": "string", "description": "来源说明（建议新增时填写）"},
+                    "status": {"type": "string", "enum": ["active", "superseded", "archived"], "description": "生命周期状态：active 生效 / superseded 已被替代 / archived 归档"},
+                    "superseded_by": {"type": "string", "description": "status=superseded 时指向替代它的新记忆 ID"},
+                    "archived_at": {"type": "string", "description": "归档时间（可选，默认当前时间）"},
+                    "pinned": {"type": "boolean", "description": "是否置顶/保护不被自动归档（可选）"}
+                }
             }
         }),
     ]
@@ -294,10 +298,15 @@ async fn call_tool(env: &Env, name: &str, args: &Value) -> Result<Value, String>
         }
         "domo_update_memory" => {
             let body = json!({
+                "id": args.get("id"),
                 "scope": args.get("scope"),
                 "category": args.get("category"),
-                "content": args.get("content").and_then(|v| v.as_str()).unwrap_or(""),
+                "content": args.get("content"),
                 "source": args.get("source"),
+                "status": args.get("status"),
+                "superseded_by": args.get("superseded_by"),
+                "archived_at": args.get("archived_at"),
+                "pinned": args.get("pinned"),
             });
             http_client::post_json(&env.url("/api/member/memory"), token, &body).await
         }

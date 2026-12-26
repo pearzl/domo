@@ -236,10 +236,71 @@ pub async fn resolve_project_decision(
 
 #[derive(Debug, Deserialize)]
 pub struct ProjectMemoryInput {
+    pub id: Option<String>,
     pub scope: Option<String>,
     pub category: Option<String>,
     pub content: Option<String>,
     pub source: Option<String>,
+    pub status: Option<String>,
+    pub superseded_by: Option<String>,
+    pub archived_at: Option<String>,
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectMemoryPatch {
+    pub category: Option<String>,
+    pub content: Option<String>,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub superseded_by: Option<String>,
+    pub archived_at: Option<String>,
+    pub pinned: Option<bool>,
+}
+
+async fn apply_project_memory_update(
+    state: &AppState,
+    project_id: &str,
+    mid: &str,
+    patch: collab::MemoryPatch,
+) -> ApiResult {
+    let project = collab::get_project(state, project_id).await?;
+    let existing = collab::get_memory(state, mid)
+        .await
+        .map_err(|_| ApiError::not_found("记忆条目不存在"))?;
+    let allowed = match existing.scope.as_str() {
+        "project" => existing.project_id.as_deref() == Some(project_id),
+        "team" => existing.team_id.as_deref() == Some(project.team_id.as_str()),
+        "user" => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(ApiError::not_found("记忆条目不存在"));
+    }
+    let (memory, hints) = collab::update_memory(state, &existing.id, patch, "我").await?;
+    ok(json!({ "memory": memory, "hints": hints }))
+}
+
+pub async fn update_project_memory(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(String, String)>,
+    Json(input): Json<ProjectMemoryPatch>,
+) -> ApiResult {
+    apply_project_memory_update(
+        &state,
+        &id,
+        &mid,
+        collab::MemoryPatch {
+            category: input.category,
+            content: input.content,
+            source: input.source,
+            status: input.status,
+            superseded_by: input.superseded_by,
+            archived_at: input.archived_at,
+            pinned: input.pinned,
+        },
+    )
+    .await
 }
 
 pub async fn create_project_memory(
@@ -247,6 +308,19 @@ pub async fn create_project_memory(
     Path(id): Path<String>,
     Json(input): Json<ProjectMemoryInput>,
 ) -> ApiResult {
+    if let Some(mid) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mid = mid.to_string();
+        let patch = collab::MemoryPatch {
+            category: input.category,
+            content: input.content,
+            source: input.source,
+            status: input.status,
+            superseded_by: input.superseded_by,
+            archived_at: input.archived_at,
+            pinned: input.pinned,
+        };
+        return apply_project_memory_update(&state, &id, &mid, patch).await;
+    }
     let _project = collab::get_project(&state, &id).await?;
     let content = input.content.unwrap_or_default().trim().to_string();
     if content.is_empty() {
@@ -265,9 +339,11 @@ pub async fn create_project_memory(
         .source
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "用户手动添加".to_string());
-    let memory = collab::add_memory(&state, Some(&id), &scope, &category, &content, &source, "我").await?;
+    let (memory, hints) =
+        collab::add_memory_with_hints(&state, Some(&id), &scope, &category, &content, &source, "我")
+            .await?;
     state.broadcast(Some(&id), "memory", json!({ "memory_id": memory.id }));
-    ok(json!({ "memory": memory }))
+    ok(json!({ "memory": memory, "hints": hints }))
 }
 
 #[derive(Debug, Deserialize)]

@@ -405,10 +405,15 @@ pub async fn member_report(
 
 #[derive(Debug, Deserialize)]
 pub struct MemoryInput {
+    pub id: Option<String>,
     pub scope: Option<String>,
     pub category: Option<String>,
     pub content: Option<String>,
     pub source: Option<String>,
+    pub status: Option<String>,
+    pub superseded_by: Option<String>,
+    pub archived_at: Option<String>,
+    pub pinned: Option<bool>,
 }
 
 pub async fn member_memory(
@@ -417,15 +422,52 @@ pub async fn member_memory(
     Json(input): Json<MemoryInput>,
 ) -> ApiResult {
     let me = auth_member(&state, &headers).await?;
+    // 按 id 更新/归档/替代
+    if let Some(id) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let existing = collab::get_memory(&state, id)
+            .await
+            .map_err(|_| ApiError::not_found("记忆条目不存在"))?;
+        if existing.scope == "project" {
+            if existing.project_id.as_deref() != Some(me.project_id.as_str()) {
+                return Err(ApiError::forbidden("无权修改其他项目的记忆"));
+            }
+        } else if me.kind != "assistant" {
+            return Err(ApiError::forbidden(
+                "角色成员只能修改本项目记忆；团队/用户记忆需由助理或用户确认后处理",
+            ));
+        }
+        if let Some(scope) = input.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if scope != existing.scope {
+                return Err(ApiError::bad("不支持在更新记忆时修改作用域"));
+            }
+        }
+        let patch = collab::MemoryPatch {
+            category: input.category,
+            content: input.content,
+            source: input.source,
+            status: input.status,
+            superseded_by: input.superseded_by,
+            archived_at: input.archived_at,
+            pinned: input.pinned,
+        };
+        let (memory, hints) = collab::update_memory(&state, &existing.id, patch, &me.name).await?;
+        return ok(json!({ "memory": memory, "hints": hints }));
+    }
+    let scope = match input.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("project") | None => "project",
+        Some("team") => "team",
+        Some("user") => "user",
+        Some(other) => return Err(ApiError::bad(format!("未知的记忆范围：{other}"))),
+    };
+    if scope != "project" && me.kind != "assistant" {
+        return Err(ApiError::forbidden(
+            "成员令牌仅允许写入 project 记忆；team/user 记忆需由助理或用户确认后写入",
+        ));
+    }
     let content = input.content.unwrap_or_default().trim().to_string();
     if content.is_empty() {
         return Err(ApiError::bad("记忆内容不能为空"));
     }
-    let scope = match input.scope.as_deref() {
-        Some("team") => "team",
-        Some("user") => "user",
-        _ => "project",
-    };
     let category = input
         .category
         .filter(|c| !c.trim().is_empty())
@@ -434,7 +476,7 @@ pub async fn member_memory(
         .source
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "协作记录".to_string());
-    let memory = collab::add_memory(
+    let (memory, hints) = collab::add_memory_with_hints(
         &state,
         Some(&me.project_id),
         scope,
@@ -444,5 +486,5 @@ pub async fn member_memory(
         &me.name,
     )
     .await?;
-    ok(json!({ "memory": memory }))
+    ok(json!({ "memory": memory, "hints": hints }))
 }

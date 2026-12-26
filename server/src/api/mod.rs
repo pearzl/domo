@@ -6,7 +6,7 @@ use axum::http::{header::AUTHORIZATION, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
 use serde_json::{json, Value};
@@ -45,6 +45,12 @@ impl ApiError {
     pub fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
+            message: message.into(),
+        }
+    }
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: message.into(),
         }
     }
@@ -146,6 +152,10 @@ pub fn router() -> Router<AppState> {
             post(project_items::resolve_project_decision),
         )
         .route("/api/projects/{id}/memories", post(project_items::create_project_memory))
+        .route(
+            "/api/projects/{id}/memories/{mid}",
+            patch(project_items::update_project_memory),
+        )
         // Internal member API (Bearer member token)
         .route("/api/member/state", get(member::member_state))
         .route("/api/member/project", get(member::member_project))

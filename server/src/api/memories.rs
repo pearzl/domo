@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::{ok, ApiError, ApiResult};
 use crate::collab;
-use crate::models::{new_id, now, Memory};
+use crate::models::Memory;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -13,6 +13,8 @@ pub struct MemoryQuery {
     pub scope: Option<String>,
     pub project_id: Option<String>,
     pub team_id: Option<String>,
+    pub status: Option<String>,
+    pub include_archived: Option<bool>,
 }
 
 async fn fetch_memory(state: &AppState, id: &str) -> Result<Memory, ApiError> {
@@ -27,7 +29,7 @@ pub async fn list_memories(
     State(state): State<AppState>,
     Query(query): Query<MemoryQuery>,
 ) -> ApiResult {
-    let memories: Vec<Memory> = match query.scope.as_deref() {
+    let mut memories: Vec<Memory> = match query.scope.as_deref() {
         Some("user") => {
             sqlx::query_as::<_, Memory>(
                 "SELECT * FROM memories WHERE scope = 'user' ORDER BY updated_at DESC",
@@ -84,6 +86,16 @@ pub async fn list_memories(
             }
         }
     };
+    let status_filter = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(status) = status_filter {
+        memories.retain(|m| m.status == status);
+    } else if query.include_archived == Some(false) {
+        memories.retain(|m| m.status == "active");
+    }
     ok(json!({ "memories": memories }))
 }
 
@@ -114,9 +126,10 @@ pub async fn create_memory(
         .source
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "手动添加".to_string());
-    let memory = match scope.as_str() {
+    let (memory, hints) = match scope.as_str() {
         "user" => {
-            collab::add_memory(&state, None, "user", &category, &content, &source, "我").await?
+            collab::add_memory_with_hints(&state, None, "user", &category, &content, &source, "我")
+                .await?
         }
         "team" => {
             let team_id = if let Some(tid) = input.team_id.filter(|t| !t.trim().is_empty()) {
@@ -129,50 +142,40 @@ pub async fn create_memory(
             let Some(team_id) = team_id else {
                 return Err(ApiError::bad("团队记忆需要指定团队"));
             };
-            let id = new_id("mem");
-            let ts = now();
-            sqlx::query(
-                "INSERT INTO memories (id, team_id, scope, category, content, source, updated_by, created_at, updated_at) VALUES (?, ?, 'team', ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(&team_id)
-            .bind(&category)
-            .bind(&content)
-            .bind(&source)
-            .bind("我")
-            .bind(&ts)
-            .bind(&ts)
-            .execute(state.db())
-            .await?;
-            collab::emit_event(
-                &state,
-                None,
-                None,
-                "memory.updated",
-                &format!("更新团队记忆「{}」", category),
-                json!({ "memory_id": id, "scope": "team", "team_id": team_id }),
-            )
-            .await;
-            fetch_memory(&state, &id).await?
+            collab::add_team_memory_with_hints(&state, &team_id, &category, &content, &source, "我")
+                .await?
         }
         "project" => {
             let pid = input
                 .project_id
                 .as_deref()
                 .ok_or_else(|| ApiError::bad("项目记忆需要指定项目"))?;
-            collab::add_memory(&state, Some(pid), "project", &category, &content, &source, "我")
-                .await?
+            collab::add_memory_with_hints(
+                &state,
+                Some(pid),
+                "project",
+                &category,
+                &content,
+                &source,
+                "我",
+            )
+            .await?
         }
         _ => return Err(ApiError::bad("未知的记忆范围")),
     };
     state.broadcast(memory.project_id.as_deref(), "memory", json!({ "memory_id": memory.id }));
-    ok(json!({ "memory": memory }))
+    ok(json!({ "memory": memory, "hints": hints }))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MemoryPatch {
     pub category: Option<String>,
     pub content: Option<String>,
+    pub source: Option<String>,
+    pub status: Option<String>,
+    pub superseded_by: Option<String>,
+    pub archived_at: Option<String>,
+    pub pinned: Option<bool>,
 }
 
 pub async fn update_memory(
@@ -181,28 +184,17 @@ pub async fn update_memory(
     Json(input): Json<MemoryPatch>,
 ) -> ApiResult {
     let existing = fetch_memory(&state, &id).await?;
-    let category = match input.category {
-        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
-        Some(_) => return Err(ApiError::bad("分类不能为空")),
-        None => existing.category.clone(),
+    let patch = collab::MemoryPatch {
+        category: input.category,
+        content: input.content,
+        source: input.source,
+        status: input.status,
+        superseded_by: input.superseded_by,
+        archived_at: input.archived_at,
+        pinned: input.pinned,
     };
-    let content = match input.content {
-        Some(c) if !c.trim().is_empty() => c.trim().to_string(),
-        Some(_) => return Err(ApiError::bad("内容不能为空")),
-        None => existing.content.clone(),
-    };
-    let ts = now();
-    sqlx::query("UPDATE memories SET category = ?, content = ?, updated_at = ?, updated_by = '我' WHERE id = ?")
-        .bind(&category)
-        .bind(&content)
-        .bind(&ts)
-        .bind(&id)
-        .execute(state.db())
-        .await?;
-    let memory = fetch_memory(&state, &id).await?;
-    let pid = memory.project_id.clone();
-    state.broadcast(pid.as_deref(), "memory", json!({ "memory_id": id }));
-    ok(json!({ "memory": memory }))
+    let (memory, hints) = collab::update_memory(&state, &existing.id, patch, "我").await?;
+    ok(json!({ "memory": memory, "hints": hints }))
 }
 
 pub async fn delete_memory(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
