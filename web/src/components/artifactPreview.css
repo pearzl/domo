@@ -1,0 +1,74 @@
+/* 实施-14 产物预览增强：Markdown / 图片 / 视频 */
+
+.artifact-stage-markdown {
+  overflow: auto;
+  padding: 18px 22px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  line-height: 1.75;
+}
+
+.artifact-stage-markdown .md {
+  max-width: 920px;
+  margin: 0 auto;
+}
+
+.artifact-stage-media {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 260px;
+  padding: 16px;
+  overflow: auto;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.artifact-image {
+  max-width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 6px 22px rgba(15, 23, 42, 0.12);
+}
+
+.artifact-video {
+  max-width: 100%;
+  max-height: 70vh;
+  border-radius: 8px;
+  background: #000;
+}
+
+.artifact-media-failure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 520px;
+  padding: 18px;
+  text-align: center;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.artifact-media-failure-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: var(--c-warn-soft);
+  color: var(--c-warn);
+}
+
+.artifact-preview-hint {
+  color: var(--ink-3);
+  font-size: 12px;
+}

@@ -4,7 +4,10 @@ import { api, errorMessage } from '../api';
 import { Modal } from './Modal';
 import { Icon } from './Icon';
 import { Chip, ErrorBanner, Spinner } from './ui';
-import { artifactKindMeta, copyText, cx, formatDateTime, formatSize, isHtmlArtifact } from '../util';
+import { Markdown } from './Markdown';
+import { artifactKindMeta, copyText, cx, formatDateTime, formatSize } from '../util';
+import { artifactPreviewKind, artifactRawUrl } from '../artifactPreview';
+import './artifactPreview.css';
 
 export interface ArtifactPreviewModalProps {
   projectId: string;
@@ -19,21 +22,32 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
   const [copied, setCopied] = useState(false);
+  const [mediaLoading, setMediaLoading] = useState(false);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaAttempt, setMediaAttempt] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setMediaError(null);
+    setMediaAttempt(0);
     try {
       const res = await api.get<ArtifactContent>(
         `/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(artifactId)}/content`,
       );
       setData(res || null);
+      const nextKind = (res?.kind || fallback?.kind || 'file').toLowerCase();
+      const nextPath = res?.path ?? fallback?.path ?? '';
+      const preview = artifactPreviewKind(nextKind, nextPath);
+      setMediaLoading(preview === 'image' || preview === 'video');
+      setMode('preview');
     } catch (e) {
       setError(errorMessage(e));
+      setMediaLoading(false);
     } finally {
       setLoading(false);
     }
-  }, [projectId, artifactId]);
+  }, [projectId, artifactId, fallback?.kind, fallback?.path]);
 
   useEffect(() => {
     void load();
@@ -46,9 +60,17 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
   const description = fallback?.description || '';
   const content = data?.content;
   const hasContent = typeof content === 'string' && content.length > 0;
-  const html = isHtmlArtifact(kind, path);
+  const previewKind = artifactPreviewKind(kind, path);
+  const html = previewKind === 'html';
+  const markdown = previewKind === 'markdown';
+  const image = previewKind === 'image';
+  const video = previewKind === 'video';
   const kindMeta = artifactKindMeta(kind);
   const updateTime = fallback?.updated_at;
+  const rawUrl = artifactRawUrl(projectId, artifactId) + (mediaAttempt > 0 ? `?retry=${mediaAttempt}` : '');
+  const unsupportedContent =
+    typeof content === 'string' &&
+    (content.includes('二进制文件') || content.includes('文件较大') || content.includes('非文本文件'));
 
   const handleCopyPath = async () => {
     if (!path) return;
@@ -57,6 +79,12 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     }
+  };
+
+  const retryMedia = () => {
+    setMediaError(null);
+    setMediaLoading(true);
+    setMediaAttempt((n) => n + 1);
   };
 
   return (
@@ -93,7 +121,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
         </div>
         <div className="artifact-toolbar-right">
           {updateTime ? <span className="muted small">更新于 {formatDateTime(updateTime)}</span> : null}
-          {html && hasContent ? (
+          {(html || markdown) && hasContent ? (
             <div className="segmented" role="tablist" aria-label="预览模式">
               <button
                 type="button"
@@ -127,16 +155,100 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
         <div className="artifact-stage artifact-stage-center">
           <ErrorBanner message={error} onRetry={() => void load()} />
         </div>
-      ) : html && hasContent && mode === 'preview' ? (
-        <div className="artifact-stage artifact-stage-html">
-          <iframe
-            className="artifact-iframe"
-            title={title}
-            srcDoc={content || ''}
-            sandbox="allow-scripts allow-same-origin"
-          />
+      ) : image && path ? (
+        <div className="artifact-stage artifact-stage-media">
+          {mediaError ? (
+            <div className="artifact-media-failure" role="alert">
+              <div className="artifact-media-failure-icon">
+                <Icon name="alert" size={20} />
+              </div>
+              <div>{mediaError}</div>
+              <div className="artifact-preview-hint">
+                文件路径：<code>{path}</code>
+              </div>
+              <button type="button" className="btn btn-sm btn-secondary" onClick={retryMedia}>
+                <Icon name="refresh" size={13} /> 重试加载
+              </button>
+            </div>
+          ) : (
+            <>
+              <img
+                className="artifact-image"
+                src={rawUrl}
+                alt={title}
+                onLoad={() => setMediaLoading(false)}
+                onError={() => {
+                  setMediaLoading(false);
+                  setMediaError(
+                    '无法加载图片预览：文件可能不存在、过大或格式不受支持。请确认文件仍在项目工作区内，或复制路径在工作区中查看。',
+                  );
+                }}
+              />
+              {mediaLoading ? (
+                <div className="artifact-preview-hint" role="status">
+                  正在加载图片预览…
+                </div>
+              ) : null}
+            </>
+          )}
         </div>
-      ) : hasContent ? (
+      ) : video && path ? (
+        <div className="artifact-stage artifact-stage-media">
+          {mediaError ? (
+            <div className="artifact-media-failure" role="alert">
+              <div className="artifact-media-failure-icon">
+                <Icon name="alert" size={20} />
+              </div>
+              <div>{mediaError}</div>
+              <div className="artifact-preview-hint">
+                文件路径：<code>{path}</code>
+              </div>
+              <button type="button" className="btn btn-sm btn-secondary" onClick={retryMedia}>
+                <Icon name="refresh" size={13} /> 重试加载
+              </button>
+            </div>
+          ) : (
+            <>
+              <video
+                className="artifact-video"
+                src={rawUrl}
+                controls
+                preload="metadata"
+                onLoadedMetadata={() => setMediaLoading(false)}
+                onCanPlay={() => setMediaLoading(false)}
+                onError={() => {
+                  setMediaLoading(false);
+                  setMediaError(
+                    '无法加载视频预览：文件可能不存在、过大、格式不受支持或浏览器不支持该编码。请确认文件仍在项目工作区内，或复制路径在工作区中查看。',
+                  );
+                }}
+              >
+                当前浏览器不支持视频播放。
+              </video>
+              {mediaLoading ? (
+                <div className="artifact-preview-hint" role="status">
+                  正在加载视频预览…
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : (html || markdown) && hasContent && mode === 'preview' ? (
+        html ? (
+          <div className="artifact-stage artifact-stage-html">
+            <iframe
+              className="artifact-iframe"
+              title={title}
+              srcDoc={content || ''}
+              sandbox="allow-scripts allow-same-origin"
+            />
+          </div>
+        ) : (
+          <div className="artifact-stage artifact-stage-markdown">
+            <Markdown text={content} />
+          </div>
+        )
+      ) : hasContent && !unsupportedContent ? (
         <div className="artifact-stage artifact-stage-code">
           <pre className="artifact-pre">{content}</pre>
         </div>
@@ -146,14 +258,21 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
             <div className="artifact-empty-icon">
               <Icon name="file" size={24} />
             </div>
-            <div className="artifact-empty-title">没有可预览的文本内容</div>
+            <div className="artifact-empty-title">
+              {unsupportedContent ? '该文件暂不支持在线预览' : image || video ? '该产物未关联可预览文件' : '没有可预览的文本内容'}
+            </div>
             <div className="artifact-empty-hint">
               {url ? (
                 <a className="btn btn-primary" href={url} target="_blank" rel="noreferrer noopener">
                   <Icon name="external" size={15} /> 打开链接
                 </a>
               ) : path ? (
-                <>文件位于项目工作区：<code>{path}</code></>
+                <>
+                  {unsupportedContent
+                    ? '当前支持 Markdown、HTML、图片与视频在线预览；其他格式请复制工作区路径后在本地打开。'
+                    : '文件位于项目工作区：'}
+                  <code>{path}</code>
+                </>
               ) : (
                 '该产物可能是二进制文件或外部资源，请在工作区中查看。'
               )}

@@ -1,5 +1,6 @@
 mod agents;
 mod api;
+mod artifact_raw;
 mod collab;
 mod db;
 mod discovery;

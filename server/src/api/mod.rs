@@ -177,6 +177,10 @@ pub fn router() -> Router<AppState> {
             get(project_items::artifact_content),
         )
         .route(
+            "/api/projects/{id}/artifacts/{aid}/raw",
+            get(crate::artifact_raw::artifact_raw),
+        )
+        .route(
             "/api/projects/{id}/decisions/{did}/resolve",
             post(project_items::resolve_project_decision),
         )
