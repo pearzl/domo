@@ -149,21 +149,88 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn pause_project_for_budget(
+    state: &AppState,
+    project: &Project,
+    decision: &Decision,
+) -> anyhow::Result<()> {
+    let ts = now();
+    let updated = sqlx::query(
+        "UPDATE projects SET status = 'paused', updated_at = ?, last_activity_at = ? WHERE id = ? AND status = 'active'",
+    )
+    .bind(&ts)
+    .bind(&ts)
+    .bind(&project.id)
+    .execute(state.db())
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(());
+    }
+    sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)")
+        .bind(format!("budget_paused:{}", project.id))
+        .bind(&decision.id)
+        .execute(state.db())
+        .await?;
+    collab::emit_event(
+        state,
+        Some(&project.id),
+        None,
+        "budget.paused",
+        "预算已达到上限，项目已暂停等待；调整预算上限后将自动恢复并继续处理等待中的消息",
+        json!({ "decision_id": decision.id, "budget_used_usd": project.budget_used_usd, "budget_limit_usd": project.budget_limit_usd }),
+    )
+    .await;
+    if let Ok(conv) = collab::ensure_conversation(state, &project.id, "assistant").await {
+        let _ = collab::post_message(
+            state,
+            collab::NewMessage {
+                project_id: project.id.clone(),
+                conversation_id: conv.id,
+                sender_type: "system".to_string(),
+                sender_member_id: None,
+                sender_name: Some("系统".to_string()),
+                kind: "chat".to_string(),
+                title: Some("预算已达到上限，项目已暂停等待".to_string()),
+                content: "你选择了「暂停并等待」。项目已暂停，不再开始新的成员轮次，也不会重复弹出预算审批卡片；等待中的消息已保留。请在项目设置中调整预算上限（高于已用额度）或点击「继续」并补充预算后运行，项目会自动恢复并继续处理等待中的消息。".to_string(),
+                mentions: None,
+                refs: None,
+                allow_triggers: false,
+            },
+        )
+        .await;
+    }
+    state.broadcast(
+        Some(&project.id),
+        "project",
+        json!({ "project_id": project.id, "status": "paused", "reason": "budget" }),
+    );
+    Ok(())
+}
+
 async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<bool> {
     if project.budget_limit_usd <= 0.0 || project.budget_used_usd < project.budget_limit_usd {
         return Ok(true);
     }
+
+    // 同项目任意 open 预算审批都视为预算阻塞，避免重复创建审批卡片。
+    let open_budget_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM decisions WHERE project_id = ? AND kind = 'approval' AND title LIKE '预算%' AND status = 'open'",
+    )
+    .bind(&project.id)
+    .fetch_one(state.db())
+    .await?;
+    if open_budget_count > 0 {
+        return Ok(false);
+    }
+
     let latest: Option<Decision> = sqlx::query_as::<_, Decision>(
-        "SELECT * FROM decisions WHERE project_id = ? AND kind = 'approval' AND title LIKE '预算%' ORDER BY created_at DESC LIMIT 1",
+        "SELECT * FROM decisions WHERE project_id = ? AND kind = 'approval' AND title LIKE '预算%' ORDER BY created_at DESC, rowid DESC LIMIT 1",
     )
     .bind(&project.id)
     .fetch_optional(state.db())
     .await?;
 
     if let Some(decision) = latest {
-        if decision.status == "open" {
-            return Ok(false);
-        }
         let key = format!("budget_applied:{}", decision.id);
         let applied: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
@@ -186,6 +253,10 @@ async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<boo
                     .bind(&project.id)
                     .execute(state.db())
                     .await?;
+                sqlx::query("DELETE FROM settings WHERE key = ?")
+                    .bind(format!("budget_paused:{}", project.id))
+                    .execute(state.db())
+                    .await?;
                 collab::emit_event(
                     state,
                     Some(&project.id),
@@ -198,8 +269,16 @@ async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<boo
                 state.broadcast(Some(&project.id), "project", json!({ "budget_limit_usd": new_limit }));
                 return Ok(true);
             }
+            pause_project_for_budget(state, project, &decision).await?;
             return Ok(false);
         }
+        if decision.chosen_option != Some(0) {
+            // 已处理的拒绝/暂停审批直接保持预算暂停态，不重复创建审批卡片。
+            pause_project_for_budget(state, project, &decision).await?;
+            return Ok(false);
+        }
+        // 已批准但预算仍然超过上限（例如用户随后调低预算上限）：不再新卡，等待调整预算。
+        return Ok(false);
     }
 
     let assistant = match collab::assistant_member(state, &project.id).await {
@@ -212,9 +291,9 @@ async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<boo
     );
     let options = json!([
         { "label": "追加预算并继续", "impact": "将预算上限翻倍（至少增加到当前已用额度 + $1），团队继续推进剩余工作" },
-        { "label": "暂停并等待", "impact": "项目不再开始新的工作，直到你手动调整预算上限" }
+        { "label": "暂停并等待", "impact": "项目进入预算暂停状态并保留等待中的消息，不再自动重复弹出审批卡片；调整预算上限后自动恢复运行" }
     ]);
-    let _ = collab::request_decision(
+    if let Err(error) = collab::request_decision(
         state,
         &assistant.id,
         "approval",
@@ -223,7 +302,10 @@ async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<boo
         options,
         "建议先查看当前进展与产物，再决定是否追加预算。",
     )
-    .await;
+    .await
+    {
+        tracing::warn!("创建预算审批失败: {error:#}");
+    }
     Ok(false)
 }
 

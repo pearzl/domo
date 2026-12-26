@@ -381,8 +381,63 @@ pub async fn update_project(
     .bind(&id)
     .execute(state.db())
     .await?;
+    let paused_marker: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM settings WHERE key = ?",
+    )
+    .bind(format!("budget_paused:{id}"))
+    .fetch_optional(state.db())
+    .await?;
+    let budget_ok = budget_limit <= 0.0 || existing.budget_used_usd < budget_limit;
+    if existing.status == "paused" && paused_marker.is_some() && budget_ok {
+        let ts = now();
+        sqlx::query("UPDATE projects SET status = 'active', updated_at = ?, last_activity_at = ? WHERE id = ?")
+            .bind(&ts)
+            .bind(&ts)
+            .bind(&id)
+            .execute(state.db())
+            .await?;
+        sqlx::query("DELETE FROM settings WHERE key = ?")
+            .bind(format!("budget_paused:{id}"))
+            .execute(state.db())
+            .await?;
+        collab::emit_event(
+            &state,
+            Some(&id),
+            None,
+            "budget.resumed",
+            &format!(
+                "预算上限已调整为 {}，项目自动恢复运行并继续处理等待中的消息",
+                if budget_limit <= 0.0 {
+                    "不设上限".to_string()
+                } else {
+                    format!("${:.2}", budget_limit)
+                }
+            ),
+            json!({ "budget_limit_usd": budget_limit, "budget_used_usd": existing.budget_used_usd }),
+        )
+        .await;
+        if let Ok(conv) = collab::ensure_conversation(&state, &id, "assistant").await {
+            let _ = collab::post_message(
+                &state,
+                collab::NewMessage {
+                    project_id: id.clone(),
+                    conversation_id: conv.id,
+                    sender_type: "system".to_string(),
+                    sender_member_id: None,
+                    sender_name: Some("系统".to_string()),
+                    kind: "chat".to_string(),
+                    title: Some("预算上限已调整，项目已恢复运行".to_string()),
+                    content: "预算上限已调整到高于已用额度（或不设上限），项目已自动恢复运行，等待中的消息会继续处理。".to_string(),
+                    mentions: None,
+                    refs: None,
+                    allow_triggers: false,
+                },
+            )
+            .await;
+        }
+    }
     let project = collab::get_project(&state, &id).await?;
-    state.broadcast(Some(&id), "project", json!({ "project_id": id }));
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "status": project.status }));
     state.notify_scheduler();
     ok(json!({ "project": decorate_project(&state, &project).await }))
 }
@@ -480,6 +535,15 @@ pub async fn resume_project(State(state): State<AppState>, Path(id): Path<String
     if project.status == "archived" {
         return Err(ApiError::bad("项目已归档，无法恢复"));
     }
+    if project.budget_limit_usd > 0.0 && project.budget_used_usd >= project.budget_limit_usd {
+        return Err(ApiError::bad(
+            "项目预算已达到上限，请先调整预算上限（高于已用额度或不设上限）或处理预算审批后再恢复运行",
+        ));
+    }
+    sqlx::query("DELETE FROM settings WHERE key = ?")
+        .bind(format!("budget_paused:{id}"))
+        .execute(state.db())
+        .await?;
     sqlx::query("UPDATE projects SET status = 'active', updated_at = ?, last_activity_at = ? WHERE id = ?")
         .bind(now())
         .bind(now())

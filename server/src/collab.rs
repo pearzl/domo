@@ -227,7 +227,11 @@ pub async fn enqueue_inbox(
     let Some((project_status, member_status)) = statuses else {
         return Ok(false);
     };
-    if project_status != "active" || member_status == "paused" || member_status == "stopped" {
+    // 暂停中的项目仍可把消息/触发保留在 pending inbox 中，待恢复（或调整预算自动恢复）后继续处理；归档项目不再入队。
+    if (project_status != "active" && project_status != "paused")
+        || member_status == "paused"
+        || member_status == "stopped"
+    {
         return Ok(false);
     }
     if let Some(source_id) = source_message_id {
