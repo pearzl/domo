@@ -23,6 +23,8 @@ import { DecisionsTab } from '../components/DecisionsTab';
 import { MemoriesTab } from '../components/MemoriesTab';
 import { ActivityTab } from '../components/ActivityTab';
 import { ArtifactPreviewModal } from '../components/ArtifactPreviewModal';
+import { SplitHandle } from '../components/SplitHandle';
+import { useWorkspaceLayout } from '../hooks/useWorkspaceLayout';
 import { cx, displayStatusOf, formatDateTime, navigate, relativeTime } from '../util';
 
 const TABS: Array<{ key: WorkspaceTab['key']; label: string; icon: string }> = [
@@ -79,6 +81,11 @@ function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): Projec
 
 export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
   const toast = useToast();
+  const { gridRef, layout, hasCustomRatio, commitRightPx, nudgeRight, resetLayout } = useWorkspaceLayout();
+  const handleResetLayout = () => {
+    resetLayout();
+    toast('已恢复默认布局');
+  };
   const [bundle, setBundle] = useState<ProjectBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -255,7 +262,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
   const previewArtifact = previewId ? bundle.artifacts.find((a) => String(a.id) === String(previewId)) : undefined;
 
   return (
-    <div className="page workspace-page">
+    <div className={cx('page workspace-page', layout.stacked && 'is-stacked')}>
       <header className="workspace-head">
         <div className="workspace-head-top">
           <a className="back-link" href="#/projects">
@@ -344,6 +351,17 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 归档
               </button>
             ) : null}
+            {layout.canDrag && hasCustomRatio ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm ws-reset-layout-btn"
+                onClick={handleResetLayout}
+                title="恢复默认布局（左 58% / 右 42%）"
+              >
+                <Icon name="refresh" size={14} />
+                恢复默认布局
+              </button>
+            ) : null}
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSettingsOpen(true)}>
               <Icon name="settings" size={14} />
               设置
@@ -352,7 +370,11 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
         </div>
       </header>
 
-      <div className="workspace-grid">
+      <div
+        ref={gridRef}
+        className={cx('workspace-grid', layout.stacked && 'is-stacked', layout.canDrag && 'is-resizable')}
+        style={layout.gridStyle}
+      >
         <AssistantChat
           bundle={bundle}
           onRefetch={refetch}
@@ -360,6 +382,17 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
           liveActive={liveActive}
           onOpenDecisions={() => setTab('decisions')}
         />
+
+        {layout.canDrag ? (
+          <SplitHandle
+            gridRef={gridRef}
+            width={layout.width}
+            rightPx={layout.rightPx}
+            onCommitRight={commitRightPx}
+            onNudge={nudgeRight}
+            onReset={handleResetLayout}
+          />
+        ) : null}
 
         <aside className="side-panel card" aria-label="项目空间侧边面板">
           <div className="side-tabs" role="tablist" aria-label="项目空间视图">
