@@ -394,6 +394,10 @@ pub struct Memory {
     pub content: String,
     pub source: String,
     pub updated_by: String,
+    pub status: String,
+    pub superseded_by: Option<String>,
+    pub archived_at: Option<String>,
+    pub pinned: bool,
     pub created_at: String,
     pub updated_at: String,
 }

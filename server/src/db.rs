@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -111,7 +111,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "memories",
         &[
             "id", "project_id", "team_id", "scope", "category", "content", "source",
-            "updated_by", "created_at", "updated_at",
+            "updated_by", "created_at", "updated_at", "status", "superseded_by",
+            "archived_at", "pinned",
         ],
     ),
     (
@@ -222,6 +223,12 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             if *table == "agent_profiles" {
                 // protocol 列由 migrate 增量补齐，属于可兼容旧 v0.2 库的字段。
                 missing.retain(|column| *column != "protocol");
+            }
+            if *table == "memories" && version < 3 {
+                // v0.2 → v0.3 增量迁移会补齐记忆治理新列，旧库校验阶段不视为不兼容。
+                missing.retain(|column| {
+                    !matches!(*column, "status" | "superseded_by" | "archived_at" | "pinned")
+                });
             }
             if !missing.is_empty() {
                 return Err(anyhow!(
@@ -452,6 +459,10 @@ CREATE TABLE IF NOT EXISTS memories (
   content TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT '',
   updated_by TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active',
+  superseded_by TEXT,
+  archived_at TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -524,6 +535,33 @@ CREATE TABLE IF NOT EXISTS domo_messages (
             .execute(pool)
             .await?;
     }
+    // v0.2 → v0.3 兼容旧数据库：memories 增量补齐记忆治理字段，旧数据默认 active。
+    let memory_columns: [(&str, &str); 4] = [
+        ("status", "TEXT NOT NULL DEFAULT 'active'"),
+        ("superseded_by", "TEXT"),
+        ("archived_at", "TEXT"),
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ];
+    for (column, ddl) in memory_columns {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('memories') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+        if exists == 0 {
+            sqlx::query(&format!("ALTER TABLE memories ADD COLUMN {column} {ddl}"))
+                .execute(pool)
+                .await?;
+        }
+    }
+    sqlx::raw_sql(
+        "UPDATE memories SET status = 'active', pinned = 0 WHERE status IS NULL OR trim(status) = '' OR pinned IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_memories_scope_status ON memories(scope, status);",
+    )
+    .execute(pool)
+    .await?;
     sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
         .execute(pool)
         .await?;
