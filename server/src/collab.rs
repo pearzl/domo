@@ -2111,6 +2111,124 @@ pub async fn read_workspace_preview(workspace: &str, path: &str) -> Result<Strin
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedPrice {
+    pub input_rate_usd_per_m: f64,
+    pub output_rate_usd_per_m: f64,
+    pub price_version: String,
+    pub rule_id: Option<String>,
+}
+
+/// 解析当前生效价格：模型精确覆盖优先，其次默认规则，最后内置 $3/$15 兜底。
+/// 写入 usage 前解析并保存快照；修改价格表只影响之后的记录。
+pub async fn resolve_price(state: &AppState, model: &str) -> ResolvedPrice {
+    let model_trim = model.trim();
+    let mut rule: Option<PriceRule> = None;
+    if !model_trim.is_empty() {
+        rule = sqlx::query_as::<_, PriceRule>("SELECT * FROM price_rules WHERE model = ? LIMIT 1")
+            .bind(model_trim)
+            .fetch_optional(state.db())
+            .await
+            .ok()
+            .flatten();
+    }
+    if rule.is_none() {
+        rule = sqlx::query_as::<_, PriceRule>(
+            "SELECT * FROM price_rules WHERE model = '' LIMIT 1",
+        )
+        .fetch_optional(state.db())
+        .await
+        .ok()
+        .flatten();
+    }
+    match rule {
+        Some(r) if r.input_price_per_m.is_finite() && r.output_price_per_m.is_finite() => ResolvedPrice {
+            input_rate_usd_per_m: r.input_price_per_m.max(0.0),
+            output_rate_usd_per_m: r.output_price_per_m.max(0.0),
+            price_version: format!("rule:{}", r.id),
+            rule_id: Some(r.id),
+        },
+        _ => ResolvedPrice {
+            input_rate_usd_per_m: 3.0,
+            output_rate_usd_per_m: 15.0,
+            price_version: "builtin_fixed_3_15".to_string(),
+            rule_id: None,
+        },
+    }
+}
+
+/// token 估算统一口径：字符数 / 4（至少 1）；历史数据不重算。
+pub fn estimate_usage_tokens(char_count: usize) -> i64 {
+    ((char_count / 4).max(1)) as i64
+}
+
+pub struct UsageWrite<'a> {
+    pub project_id: &'a str,
+    pub member_id: Option<&'a str>,
+    pub member_name: &'a str,
+    pub model: &'a str,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub source: &'a str,
+    pub agent_profile_id: Option<&'a str>,
+    pub agent_name: &'a str,
+    pub role_key: &'a str,
+    pub project_name_snapshot: &'a str,
+    pub status: &'a str,
+    pub duration_ms: i64,
+    pub meta: Value,
+}
+
+pub struct UsageWritten {
+    pub id: String,
+    pub cost_usd: f64,
+    pub input_rate_usd_per_m: f64,
+    pub output_rate_usd_per_m: f64,
+    pub price_version: String,
+}
+
+/// 写入一条 usage 记录并保存来源/Agent/费率/状态快照；不修改项目预算，由调用方按项目语义累加。
+pub async fn write_usage(state: &AppState, input: UsageWrite<'_>) -> Result<UsageWritten> {
+    let price = resolve_price(state, input.model).await;
+    let cost_usd = input.input_tokens as f64 * price.input_rate_usd_per_m / 1_000_000.0
+        + input.output_tokens as f64 * price.output_rate_usd_per_m / 1_000_000.0;
+    let id = new_id("use");
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO usage (id, project_id, member_id, member_name, model, input_tokens, output_tokens, cost_usd, source, agent_profile_id, agent_name, role_key, project_name_snapshot, input_rate_usd_per_m, output_rate_usd_per_m, price_version, status, duration_ms, meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(input.project_id)
+    .bind(input.member_id)
+    .bind(input.member_name)
+    .bind(input.model)
+    .bind(input.input_tokens)
+    .bind(input.output_tokens)
+    .bind(cost_usd)
+    .bind(input.source)
+    .bind(input.agent_profile_id)
+    .bind(input.agent_name)
+    .bind(input.role_key)
+    .bind(input.project_name_snapshot)
+    .bind(price.input_rate_usd_per_m)
+    .bind(price.output_rate_usd_per_m)
+    .bind(&price.price_version)
+    .bind(input.status)
+    .bind(input.duration_ms)
+    .bind(json_text(&input.meta))
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    Ok(UsageWritten {
+        id,
+        cost_usd,
+        input_rate_usd_per_m: price.input_rate_usd_per_m,
+        output_rate_usd_per_m: price.output_rate_usd_per_m,
+        price_version: price.price_version,
+    })
+}
+
 pub async fn get_usage_summary(state: &AppState, project_id: &str) -> Result<Value> {
     let rows: Vec<(String, i64, i64, f64)> = sqlx::query_as(
         "SELECT COALESCE(member_name, '未知'), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM usage WHERE project_id = ? GROUP BY member_name ORDER BY 4 DESC",

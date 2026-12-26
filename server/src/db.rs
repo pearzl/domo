@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -126,7 +126,26 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "usage",
         &[
             "id", "project_id", "member_id", "member_name", "model", "input_tokens",
-            "output_tokens", "cost_usd", "created_at",
+            "output_tokens", "cost_usd", "source", "agent_profile_id", "agent_name",
+            "role_key", "project_name_snapshot", "input_rate_usd_per_m",
+            "output_rate_usd_per_m", "price_version", "status", "duration_ms", "meta",
+            "created_at",
+        ],
+    ),
+    (
+        "quotas",
+        &[
+            "id", "kind", "name", "agent_profile_id", "project_id", "token_limit",
+            "cost_limit_usd", "period_type", "reset_day", "period_start",
+            "warning_threshold", "subscription_cost_usd", "note", "enabled", "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "price_rules",
+        &[
+            "id", "model", "input_price_per_m", "output_price_per_m", "created_at",
+            "updated_at",
         ],
     ),
     (
@@ -196,10 +215,12 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             ));
         }
         let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+        let migratable_new_tables: &[&str] = &["quotas", "price_rules"];
         let missing_tables: Vec<&str> = REQUIRED_SCHEMA
             .iter()
             .map(|(table, _)| *table)
             .filter(|table| !existing_set.contains(table))
+            .filter(|table| !(version < 4 && migratable_new_tables.contains(table)))
             .collect();
         if !missing_tables.is_empty() {
             return Err(anyhow!(
@@ -209,6 +230,10 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             ));
         }
         for (table, required) in REQUIRED_SCHEMA {
+            // v0.2/v0.3 旧库允许缺少 v4 新增表（quotas/price_rules），由 migrate 创建。
+            if !existing_set.contains(*table) {
+                continue;
+            }
             let columns: Vec<String> = sqlx::query_scalar(&format!(
                 "SELECT name FROM pragma_table_info('{table}')"
             ))
@@ -228,6 +253,25 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
                 // v0.2 → v0.3 增量迁移会补齐记忆治理新列，旧库校验阶段不视为不兼容。
                 missing.retain(|column| {
                     !matches!(*column, "status" | "superseded_by" | "archived_at" | "pinned")
+                });
+            }
+            if *table == "usage" && version < 4 {
+                // v0.3 → v0.4 增量迁移会补齐用量快照/来源/价格字段，旧库校验阶段不视为不兼容。
+                missing.retain(|column| {
+                    !matches!(
+                        *column,
+                        "source"
+                            | "agent_profile_id"
+                            | "agent_name"
+                            | "role_key"
+                            | "project_name_snapshot"
+                            | "input_rate_usd_per_m"
+                            | "output_rate_usd_per_m"
+                            | "price_version"
+                            | "status"
+                            | "duration_ms"
+                            | "meta"
+                    )
                 });
             }
             if !missing.is_empty() {
@@ -489,9 +533,53 @@ CREATE TABLE IF NOT EXISTS usage (
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
   cost_usd REAL NOT NULL DEFAULT 0,
+  source TEXT NOT NULL DEFAULT 'project',
+  agent_profile_id TEXT,
+  agent_name TEXT NOT NULL DEFAULT '',
+  role_key TEXT NOT NULL DEFAULT '',
+  project_name_snapshot TEXT NOT NULL DEFAULT '',
+  input_rate_usd_per_m REAL,
+  output_rate_usd_per_m REAL,
+  price_version TEXT NOT NULL DEFAULT 'legacy_fixed_3_15',
+  status TEXT NOT NULL DEFAULT 'ok',
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_usage_project ON usage(project_id);
+
+CREATE TABLE IF NOT EXISTS quotas (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  agent_profile_id TEXT,
+  project_id TEXT,
+  token_limit INTEGER NOT NULL DEFAULT 0,
+  cost_limit_usd REAL NOT NULL DEFAULT 0,
+  period_type TEXT NOT NULL DEFAULT 'monthly',
+  reset_day INTEGER NOT NULL DEFAULT 1,
+  period_start TEXT,
+  warning_threshold INTEGER NOT NULL DEFAULT 80,
+  subscription_cost_usd REAL,
+  note TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quotas_kind ON quotas(kind, enabled);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_quotas_active_scope
+  ON quotas(kind, COALESCE(agent_profile_id, ''), COALESCE(project_id, ''))
+  WHERE enabled = 1;
+
+CREATE TABLE IF NOT EXISTS price_rules (
+  id TEXT PRIMARY KEY,
+  model TEXT NOT NULL DEFAULT '',
+  input_price_per_m REAL NOT NULL,
+  output_price_per_m REAL NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_price_rules_model ON price_rules(model);
 
 CREATE TABLE IF NOT EXISTS inbox (
   id TEXT PRIMARY KEY,
@@ -560,6 +648,51 @@ CREATE TABLE IF NOT EXISTS domo_messages (
         "UPDATE memories SET status = 'active', pinned = 0 WHERE status IS NULL OR trim(status) = '' OR pinned IS NULL;
          CREATE INDEX IF NOT EXISTS idx_memories_scope_status ON memories(scope, status);",
     )
+    .execute(pool)
+    .await?;
+    // v0.3 → v0.4 兼容旧数据库：usage 增量补齐来源/Agent 快照/费率快照/状态/耗时/meta 字段。
+    // 旧记录不重写 tokens/cost/时间，仅通过列默认值归为 source='project'、price_version='legacy_fixed_3_15'。
+    let usage_columns: [(&str, &str); 11] = [
+        ("source", "TEXT NOT NULL DEFAULT 'project'"),
+        ("agent_profile_id", "TEXT"),
+        ("agent_name", "TEXT NOT NULL DEFAULT ''"),
+        ("role_key", "TEXT NOT NULL DEFAULT ''"),
+        ("project_name_snapshot", "TEXT NOT NULL DEFAULT ''"),
+        ("input_rate_usd_per_m", "REAL"),
+        ("output_rate_usd_per_m", "REAL"),
+        ("price_version", "TEXT NOT NULL DEFAULT 'legacy_fixed_3_15'"),
+        ("status", "TEXT NOT NULL DEFAULT 'ok'"),
+        ("duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("meta", "TEXT NOT NULL DEFAULT '{}'"),
+    ];
+    for (column, ddl) in usage_columns {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('usage') WHERE name = ?",
+        )
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+        if exists == 0 {
+            sqlx::query(&format!("ALTER TABLE usage ADD COLUMN {column} {ddl}"))
+                .execute(pool)
+                .await?;
+        }
+    }
+    sqlx::raw_sql(
+        "CREATE INDEX IF NOT EXISTS idx_usage_created_at ON usage(created_at);
+         CREATE INDEX IF NOT EXISTS idx_usage_project_created ON usage(project_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_usage_agent_created ON usage(agent_profile_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_usage_source_created ON usage(source, created_at);",
+    )
+    .execute(pool)
+    .await?;
+    let ts = now();
+    sqlx::query(
+        "INSERT OR IGNORE INTO price_rules (id, model, input_price_per_m, output_price_per_m, created_at, updated_at) VALUES ('price_default', '', 3.0, 15.0, ?, ?)",
+    )
+    .bind(&ts)
+    .bind(&ts)
     .execute(pool)
     .await?;
     sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))

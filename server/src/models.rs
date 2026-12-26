@@ -429,7 +429,7 @@ impl FromRow<'_, SqliteRow> for Event {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Usage {
     pub id: String,
     pub project_id: String,
@@ -439,7 +439,75 @@ pub struct Usage {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cost_usd: f64,
+    pub source: String,
+    pub agent_profile_id: Option<String>,
+    pub agent_name: String,
+    pub role_key: String,
+    pub project_name_snapshot: String,
+    pub input_rate_usd_per_m: Option<f64>,
+    pub output_rate_usd_per_m: Option<f64>,
+    pub price_version: String,
+    pub status: String,
+    pub duration_ms: i64,
+    pub meta: Value,
     pub created_at: String,
+}
+
+impl FromRow<'_, SqliteRow> for Usage {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            project_id: row.try_get("project_id")?,
+            member_id: row.try_get("member_id")?,
+            member_name: row.try_get("member_name")?,
+            model: row.try_get("model")?,
+            input_tokens: row.try_get("input_tokens")?,
+            output_tokens: row.try_get("output_tokens")?,
+            cost_usd: row.try_get("cost_usd")?,
+            source: row.try_get("source")?,
+            agent_profile_id: row.try_get("agent_profile_id")?,
+            agent_name: row.try_get("agent_name")?,
+            role_key: row.try_get("role_key")?,
+            project_name_snapshot: row.try_get("project_name_snapshot")?,
+            input_rate_usd_per_m: row.try_get("input_rate_usd_per_m")?,
+            output_rate_usd_per_m: row.try_get("output_rate_usd_per_m")?,
+            price_version: row.try_get("price_version")?,
+            status: row.try_get("status")?,
+            duration_ms: row.try_get("duration_ms")?,
+            meta: j(row, "meta")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Quota {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub agent_profile_id: Option<String>,
+    pub project_id: Option<String>,
+    pub token_limit: i64,
+    pub cost_limit_usd: f64,
+    pub period_type: String,
+    pub reset_day: i64,
+    pub period_start: Option<String>,
+    pub warning_threshold: i64,
+    pub subscription_cost_usd: Option<f64>,
+    pub note: String,
+    pub enabled: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PriceRule {
+    pub id: String,
+    pub model: String,
+    pub input_price_per_m: f64,
+    pub output_price_per_m: f64,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
