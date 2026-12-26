@@ -30,6 +30,39 @@ const REPORT_META: Record<string, { label: string; icon: string; tone: string }>
   decision_result: { label: '决定已记录', icon: 'check-circle', tone: 'ok' },
 };
 
+const ASSISTANT_ROLE = '团队助理';
+
+const ROLE_KEY_LABEL: Record<string, string> = {
+  assistant: '团队助理',
+  product: '产品经理',
+  product_manager: '产品经理',
+  pm: '产品经理',
+  design: '设计师',
+  designer: '设计师',
+  ux: '设计师',
+  dev: '研发工程师',
+  developer: '研发工程师',
+  engineer: '研发工程师',
+  qa: '测试工程师',
+  test: '测试工程师',
+  tester: '测试工程师',
+  ops: '运营',
+  operation: '运营',
+  operator: '运营',
+};
+
+function memberRoleLabel(member?: Member): string {
+  if (!member) return '';
+  if (member.kind === 'assistant') {
+    const title = (member.title || '').trim();
+    return title && title !== ASSISTANT_ROLE ? `${ASSISTANT_ROLE} · ${title}` : ASSISTANT_ROLE;
+  }
+  const title = (member.title || '').trim();
+  if (title) return title;
+  const key = (member.role_key || '').trim();
+  return key ? ROLE_KEY_LABEL[key.toLowerCase()] || key : '';
+}
+
 interface ArtifactChipsProps {
   ids: string[];
   artifacts: Artifact[];
@@ -135,14 +168,7 @@ export function MessageItem({
   const senderType = message.sender_type || 'member';
   const roleClass = senderType === 'user' ? 'user' : senderType === 'system' ? 'system' : member?.kind === 'assistant' ? 'assistant' : 'member';
   const displayName = senderType === 'user' ? '你' : senderType === 'system' ? '系统' : member?.name || message.sender_name || '成员';
-  const roleLabel =
-    senderType === 'member' || (!senderType && member)
-      ? member?.kind === 'assistant'
-        ? member?.title
-          ? `团队助理 · ${member.title}`
-          : '团队助理'
-        : member?.title || ''
-      : '';
+  const roleLabel = senderType === 'member' || (!senderType && member) ? memberRoleLabel(member) : '';
 
   const refs: Record<string, unknown> =
     message.refs && typeof message.refs === 'object' && !Array.isArray(message.refs)
@@ -188,12 +214,19 @@ export function MessageItem({
     );
   };
 
+  const clockLabel = formatClock(message.created_at);
+  const fullTimeLabel = formatDateTime(message.created_at);
+  const speakerAria = `${displayName}${roleLabel ? `（${roleLabel}）` : ''} ${clockLabel} 发言`;
+  const roleChipClass = roleClass === 'assistant' ? 'msg-role msg-role-assistant' : 'msg-role msg-role-member';
+
   const head = (
     <div className="msg-head">
-      <span className="msg-name">{displayName}</span>
-      {roleLabel ? <span className="msg-role">{roleLabel}</span> : null}
-      <span className="msg-time" title={formatDateTime(message.created_at)}>
-        {formatClock(message.created_at)}
+      <span className="msg-identity">
+        <span className="msg-name">{displayName}</span>
+        {roleLabel ? <span className={roleChipClass}>{roleLabel}</span> : null}
+      </span>
+      <span className="msg-time" title={fullTimeLabel}>
+        {clockLabel}
       </span>
     </div>
   );
@@ -202,11 +235,16 @@ export function MessageItem({
   if (!isDecision && !isReport && !isArtifact) {
     if (roleClass === 'system') {
       return (
-        <div className={cx('msg-system', compact && 'is-compact')}>
+        <div
+          className={cx('msg-system', compact && 'is-compact')}
+          role="note"
+          aria-label={`系统提示 ${clockLabel}`}
+        >
+          <span className="msg-system-badge">系统</span>
           <Icon name="info" size={13} />
           <span className="msg-system-text">{content || message.title || ''}</span>
-          <span className="msg-time" title={formatDateTime(message.created_at)}>
-            {formatClock(message.created_at)}
+          <span className="msg-time" title={fullTimeLabel}>
+            {clockLabel}
           </span>
         </div>
       );
@@ -221,7 +259,11 @@ export function MessageItem({
       </div>
     );
     return (
-      <div className={cx('msg', `msg-${roleClass}`, compact && 'msg-compact')}>
+      <div
+        className={cx('msg', `msg-${roleClass}`, compact && 'msg-compact')}
+        role="article"
+        aria-label={speakerAria}
+      >
         {roleClass !== 'user' ? <Avatar name={displayName} size={compact ? 26 : 32} assistant={roleClass === 'assistant'} /> : null}
         <div className="msg-body">
           {head}
@@ -297,7 +339,11 @@ export function MessageItem({
 
   if (roleClass === 'system') {
     return (
-      <div className={cx('msg', 'msg-system-rich', 'msg-rich', compact && 'msg-compact')}>
+      <div
+        className={cx('msg', 'msg-system-rich', 'msg-rich', compact && 'msg-compact')}
+        role="article"
+        aria-label={`系统 ${clockLabel} 消息`}
+      >
         <div className="msg-body">
           {head}
           {card}
@@ -307,7 +353,11 @@ export function MessageItem({
   }
 
   return (
-    <div className={cx('msg', `msg-${roleClass}`, 'msg-rich', compact && 'msg-compact')}>
+    <div
+      className={cx('msg', `msg-${roleClass}`, 'msg-rich', compact && 'msg-compact')}
+      role="article"
+      aria-label={speakerAria}
+    >
       {roleClass !== 'user' ? <Avatar name={displayName} size={compact ? 26 : 32} assistant={roleClass === 'assistant'} /> : null}
       <div className="msg-body">
         {head}

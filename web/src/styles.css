@@ -2429,23 +2429,45 @@ body.workspace-resizing .split-handle {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px 6px;
   padding: 0 3px;
   font-size: 11.5px;
   color: var(--ink-3);
 }
 
+.msg-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .msg-name {
   font-weight: 700;
   color: var(--ink-2);
+  white-space: nowrap;
 }
 
 .msg-role {
-  padding: 0 5px;
-  border-radius: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
   background: var(--surface-3);
   font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
   color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.msg-role-assistant {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.msg-role-member {
+  background: var(--surface-3);
+  color: var(--ink-2);
 }
 
 .msg-time {
@@ -2455,12 +2477,16 @@ body.workspace-resizing .split-handle {
 }
 
 .msg-body {
-  max-width: 100%;
+  max-width: min(92%, 760px);
   min-width: 0;
 }
 
 .msg-assistant .msg-body {
-  max-width: 92%;
+  max-width: min(92%, 760px);
+}
+
+.msg-assistant .msg-name {
+  color: var(--primary);
 }
 
 .msg-user {
@@ -2472,7 +2498,11 @@ body.workspace-resizing .split-handle {
 }
 
 .msg-user .msg-body {
-  max-width: 86%;
+  max-width: min(86%, 640px);
+}
+
+.msg-user .msg-name {
+  color: var(--primary);
 }
 
 .msg-bubble {
@@ -2497,7 +2527,8 @@ body.workspace-resizing .split-handle {
 }
 
 .msg-assistant .msg-bubble {
-  background: var(--surface);
+  background: linear-gradient(180deg, #fbfaff 0%, #ffffff 100%);
+  border-color: rgba(79, 70, 229, 0.16);
 }
 
 .msg-bubble-title {
@@ -2522,7 +2553,7 @@ body.workspace-resizing .split-handle {
 
 .msg-rich .msg-body {
   width: 100%;
-  max-width: 100%;
+  max-width: min(96%, 820px);
 }
 
 .msg-compact .msg-bubble {
@@ -2541,10 +2572,11 @@ body.workspace-resizing .split-handle {
   flex-wrap: wrap;
   gap: 5px;
   align-self: center;
-  max-width: 92%;
-  padding: 3px 10px;
+  max-width: min(92%, 760px);
+  padding: 4px 10px;
   border-radius: 999px;
-  background: var(--surface-3);
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
   color: var(--ink-3);
   font-size: 11.5px;
   text-align: center;
@@ -2554,6 +2586,18 @@ body.workspace-resizing .split-handle {
 .msg-system.is-compact {
   padding: 2px 8px;
   font-size: 11px;
+}
+
+.msg-system-badge {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.6;
 }
 
 .msg-system-text {
@@ -2673,10 +2717,13 @@ body.workspace-resizing .split-handle {
 /* 富文本卡片：报告 / 交付 / 进度 / 结论 */
 
 .report-card {
+  --report-accent: var(--primary);
+  --collapse-fade-to: #ffffff;
   padding: 12px 14px;
   border-radius: var(--radius);
   background: var(--surface);
   border: 1px solid var(--line);
+  border-left: 3px solid var(--report-accent);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
 }
@@ -2698,16 +2745,29 @@ body.workspace-resizing .split-handle {
   background: var(--surface-3);
 }
 
+.report-icon.tone-info {
+  background: var(--c-info-soft);
+}
+.report-icon.tone-primary {
+  background: var(--c-primary-soft);
+}
+.report-icon.tone-violet {
+  background: var(--c-violet-soft);
+}
+.report-icon.tone-ok {
+  background: var(--c-ok-soft);
+}
+
 .report-kind {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: var(--ink-3);
+  color: var(--report-accent, var(--ink-3));
 }
 
 .report-title {
   font-size: 14px;
-  font-weight: 750;
+  font-weight: 650;
   margin-bottom: 5px;
   line-height: 1.4;
 }
@@ -2728,22 +2788,30 @@ body.workspace-resizing .split-handle {
 }
 
 .report-delivery {
-  border-color: rgba(14, 138, 95, 0.25);
-  background: linear-gradient(180deg, #f7fdfa 0%, #ffffff 100%);
+  --report-accent: var(--c-violet);
+  border-color: rgba(124, 58, 237, 0.22);
+  border-left-color: var(--report-accent);
+  background: linear-gradient(180deg, #faf8ff 0%, #ffffff 100%);
 }
 
 .report-progress {
+  --report-accent: var(--c-info);
   border-color: rgba(37, 99, 235, 0.18);
+  border-left-color: var(--report-accent);
   background: linear-gradient(180deg, #f7faff 0%, #ffffff 100%);
 }
 
 .report-decision_result {
-  border-color: rgba(124, 58, 237, 0.2);
-  background: linear-gradient(180deg, #fbf8ff 0%, #ffffff 100%);
+  --report-accent: var(--c-ok);
+  border-color: rgba(14, 138, 95, 0.24);
+  border-left-color: var(--report-accent);
+  background: linear-gradient(180deg, #f5fcf9 0%, #ffffff 100%);
 }
 
 .report-report {
-  border-color: var(--line);
+  --report-accent: var(--primary);
+  border-color: rgba(79, 70, 229, 0.18);
+  border-left-color: var(--report-accent);
 }
 
 /* 产物卡片 / 引用芯片 */
@@ -3395,6 +3463,8 @@ button.decision-option:hover:not(:disabled) {
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm);
+  container-type: inline-size;
+  container-name: side-panel;
 }
 
 .side-tabs {
@@ -6196,6 +6266,77 @@ button.decision-option:hover:not(:disabled) {
 }
 
 /* ---------------------------------- 响应式 --------------------------------- */
+
+/* 右栏容器宽度联动：<430px 标签两行；<460px 讨论切上下结构 */
+
+@container side-panel (max-width: 429.98px) {
+  .side-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0 1px;
+    padding: 5px 5px 0;
+    overflow-x: visible;
+  }
+
+  .side-tab {
+    justify-content: center;
+    min-width: 0;
+    height: 34px;
+    padding: 0 5px;
+    font-size: 12px;
+  }
+}
+
+@container side-panel (max-width: 459.98px) {
+  .discussions-tab {
+    flex-direction: column;
+  }
+
+  .conv-list {
+    flex: 0 0 auto;
+    width: 100%;
+    max-height: 150px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .conv-list-scroll {
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0 8px 6px;
+  }
+
+  .conv-group {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 0;
+  }
+
+  .conv-group-label {
+    display: none;
+  }
+
+  .conv-item {
+    width: auto;
+    max-width: 150px;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .conv-item.is-thread {
+    padding-left: 8px;
+  }
+
+  .conv-list-foot {
+    display: none;
+  }
+
+  .conv-main {
+    min-height: 0;
+  }
+}
 
 @media (max-width: 1240px) {
   .page {
