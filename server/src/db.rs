@@ -1,13 +1,242 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::models::{new_id, now};
+
+/// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
+const LEGACY_TABLES: &[&str] = &[
+    "agents",
+    "project_agents",
+    "task_agents",
+    "default_team",
+    "tasks",
+    "jobs",
+    "replan_cleanup",
+];
+
+/// 当前版本全部表及其必需字段（agent_profiles.protocol 为可增量迁移字段）。
+const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
+    (
+        "agent_profiles",
+        &[
+            "id", "name", "description", "command", "args", "env", "default_model", "models",
+            "status", "status_message", "capabilities", "last_checked_at", "is_builtin",
+            "protocol", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "teams",
+        &[
+            "id", "name", "description", "conventions", "knowledge", "revision", "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "team_roles",
+        &[
+            "id", "team_id", "role_key", "kind", "name", "title", "description",
+            "responsibilities", "working_style", "agent_profile_id", "model", "skills", "mcp",
+            "knowledge", "sort_order",
+        ],
+    ),
+    (
+        "team_revisions",
+        &["id", "team_id", "revision", "snapshot", "note", "created_at"],
+    ),
+    (
+        "projects",
+        &[
+            "id", "name", "goal", "background", "expected_outcome", "constraints",
+            "workspace_path", "baseline_branch", "status", "delivery_submitted", "team_id",
+            "team_name", "team_revision", "team_snapshot", "guardrails", "budget_limit_usd",
+            "budget_used_usd", "created_at", "updated_at", "last_activity_at",
+        ],
+    ),
+    (
+        "project_members",
+        &[
+            "id", "project_id", "team_role_id", "role_key", "kind", "name", "title",
+            "description", "responsibilities", "working_style", "agent_profile_id", "model",
+            "skills", "mcp", "knowledge", "status", "current_work", "session_id", "token",
+            "sort_order", "last_active_at", "created_at", "current_depth",
+        ],
+    ),
+    (
+        "conversations",
+        &[
+            "id", "project_id", "kind", "title", "parent_id", "member_a_id", "member_b_id",
+            "created_by", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "messages",
+        &[
+            "id", "project_id", "conversation_id", "sender_type", "sender_member_id",
+            "sender_name", "kind", "title", "content", "refs", "mentions", "created_at",
+        ],
+    ),
+    (
+        "work_items",
+        &[
+            "id", "project_id", "title", "description", "status", "owner_member_id", "priority",
+            "note", "created_by", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "artifacts",
+        &[
+            "id", "project_id", "member_id", "title", "kind", "path", "description", "content",
+            "url", "version", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "decisions",
+        &[
+            "id", "project_id", "created_by_member_id", "created_by_name", "kind", "title",
+            "background", "options", "recommendation", "status", "chosen_option",
+            "chosen_label", "user_response", "resolved_at", "created_at",
+        ],
+    ),
+    (
+        "memories",
+        &[
+            "id", "project_id", "team_id", "scope", "category", "content", "source",
+            "updated_by", "created_at", "updated_at",
+        ],
+    ),
+    (
+        "events",
+        &[
+            "id", "project_id", "member_id", "member_name", "event_type", "summary", "data",
+            "created_at",
+        ],
+    ),
+    (
+        "usage",
+        &[
+            "id", "project_id", "member_id", "member_name", "model", "input_tokens",
+            "output_tokens", "cost_usd", "created_at",
+        ],
+    ),
+    (
+        "inbox",
+        &[
+            "id", "project_id", "member_id", "trigger_type", "source_message_id",
+            "conversation_id", "payload", "status", "depth", "created_at",
+        ],
+    ),
+    ("settings", &["key", "value"]),
+    (
+        "domo_messages",
+        &["id", "role", "content", "draft", "meta", "created_at"],
+    ),
+];
+
+/// 在打开/写入任何数据前，以只读方式校验既有数据库是否与当前版本兼容。
+/// - 全新的空库（或不存在的文件）直接通过；
+/// - 旧版 v0.1 库、表/字段不完整、或版本高于当前程序时，返回中文错误并保持原库不做任何修改。
+pub async fn validate_schema_path(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|e| {
+            anyhow!(
+                "无法读取现有数据库：{}\n原因：{e}\n请确认数据库文件未被其他程序占用，或使用新的 DOMO_DATA_DIR（例如设置 DOMO_DATA_DIR=./data-v02）重新启动。",
+                path.display()
+            )
+        })?;
+    let checked: Result<()> = async {
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .fetch_all(&pool)
+        .await?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+        if version > SCHEMA_VERSION {
+            return Err(anyhow!(
+                "数据库版本较新（schema v{version}），当前程序仅支持 v{SCHEMA_VERSION}，为避免损坏数据已停止启动。\n请升级 DOMO 程序，或备份后使用新的 DOMO_DATA_DIR。\n数据库路径：{}",
+                path.display()
+            ));
+        }
+        let legacy: Vec<&str> = LEGACY_TABLES
+            .iter()
+            .copied()
+            .filter(|t| existing.iter().any(|name| name == t))
+            .collect();
+        if !legacy.is_empty() {
+            return Err(anyhow!(
+                "检测到旧版（v0.1）数据库结构（特征表：{}）。\n当前版本使用全新的数据库表结构，无法直接复用该数据目录；为避免破坏旧数据，DOMO 已停止启动且未修改该数据库。\n请先备份旧数据目录，然后使用新的 DOMO_DATA_DIR（例如设置 DOMO_DATA_DIR=./data-v02）重新启动。\n数据库路径：{}",
+                legacy.join("、"),
+                path.display()
+            ));
+        }
+        let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
+        let missing_tables: Vec<&str> = REQUIRED_SCHEMA
+            .iter()
+            .map(|(table, _)| *table)
+            .filter(|table| !existing_set.contains(table))
+            .collect();
+        if !missing_tables.is_empty() {
+            return Err(anyhow!(
+                "现有数据库结构与当前版本不兼容：缺少数据表（{}）。\n为避免破坏旧数据，DOMO 已停止启动且未修改该数据库。\n请先备份旧数据目录，然后使用新的 DOMO_DATA_DIR（例如设置 DOMO_DATA_DIR=./data-v02）重新启动。\n数据库路径：{}",
+                missing_tables.join("、"),
+                path.display()
+            ));
+        }
+        for (table, required) in REQUIRED_SCHEMA {
+            let columns: Vec<String> = sqlx::query_scalar(&format!(
+                "SELECT name FROM pragma_table_info('{table}')"
+            ))
+            .fetch_all(&pool)
+            .await?;
+            let have: HashSet<&str> = columns.iter().map(String::as_str).collect();
+            let mut missing: Vec<&str> = required
+                .iter()
+                .copied()
+                .filter(|column| !have.contains(column))
+                .collect();
+            if *table == "agent_profiles" {
+                // protocol 列由 migrate 增量补齐，属于可兼容旧 v0.2 库的字段。
+                missing.retain(|column| *column != "protocol");
+            }
+            if !missing.is_empty() {
+                return Err(anyhow!(
+                    "现有数据库结构与当前版本不兼容：表 {table} 缺少字段（{}）。\n为避免破坏旧数据，DOMO 已停止启动且未修改该数据库。\n请先备份旧数据目录，然后使用新的 DOMO_DATA_DIR（例如设置 DOMO_DATA_DIR=./data-v02）重新启动。\n数据库路径：{}",
+                    missing.join("、"),
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    checked
+}
 
 pub async fn init_pool(path: &Path) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::new()
@@ -292,10 +521,13 @@ CREATE TABLE IF NOT EXISTS domo_messages (
     .unwrap_or(0)
         > 0;
     if !has_protocol {
-        let _ = sqlx::query("ALTER TABLE agent_profiles ADD COLUMN protocol TEXT NOT NULL DEFAULT 'acp'")
+        sqlx::query("ALTER TABLE agent_profiles ADD COLUMN protocol TEXT NOT NULL DEFAULT 'acp'")
             .execute(pool)
-            .await;
+            .await?;
     }
+    sqlx::raw_sql(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

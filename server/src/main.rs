@@ -52,6 +52,10 @@ async fn main() -> Result<()> {
     };
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("domo.sqlite");
+    if let Err(error) = db::validate_schema_path(&db_path).await {
+        eprintln!("DOMO 启动失败：{error}\n数据目录：{}", data_dir.display());
+        return Err(error);
+    }
     let db = db::init_pool(&db_path).await?;
     db::migrate(&db).await?;
     // SQLite 执行 ALTER TABLE 后重置连接池，避免旧 schema 缓存导致 sqlx 解码异常。
