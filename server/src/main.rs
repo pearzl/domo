@@ -53,8 +53,8 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let db_path = data_dir.join("domo.sqlite");
     if let Err(error) = db::validate_schema_path(&db_path).await {
-        eprintln!("DOMO 启动失败：{error}\n数据目录：{}", data_dir.display());
-        return Err(error);
+        eprintln!("DOMO 启动失败：{error}");
+        std::process::exit(1);
     }
     let db = db::init_pool(&db_path).await?;
     db::migrate(&db).await?;
