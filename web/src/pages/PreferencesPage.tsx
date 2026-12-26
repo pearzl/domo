@@ -5,6 +5,8 @@ import { api, errorMessage } from '../api';
 import { useToast } from '../components/Toast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Icon } from '../components/Icon';
+import { isSpeechSupported } from '../hooks/useSpeech';
+import { useAutoListenPref } from '../voicePrefs';
 import {
   Chip,
   EmptyState,
@@ -25,6 +27,8 @@ const CATEGORY_SUGGESTIONS = ['沟通偏好', '技术偏好', '把关风格', '�
 
 export function PreferencesPage() {
   const toast = useToast();
+  const [autoListen, setAutoListen] = useAutoListenPref();
+  const speechSupported = useMemo(() => isSpeechSupported(), []);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [teams, setTeams] = useState<TeamWithRoles[]>([]);
   const [loading, setLoading] = useState(true);
@@ -266,6 +270,50 @@ export function PreferencesPage() {
 
       <div className="prefs-layout">
         <div className="prefs-main">
+          <section className="card voice-settings-card" aria-label="语音输入设置">
+            <div className="prefs-section-head">
+              <h3 className="pref-section-title">
+                <Icon name="mic" size={16} /> 语音输入
+              </h3>
+              <span className="muted small">仅保存在本机浏览器</span>
+            </div>
+            <label
+              className={`voice-setting-row ${!speechSupported ? 'is-disabled' : ''}`}
+              htmlFor="pref-voice-auto-listen"
+            >
+              <span className="voice-setting-info">
+                <span className="voice-setting-title">聚焦输入框时自动开始收音</span>
+                <span className="muted small">
+                  开启后，点击/聚焦 Domo 对话输入框或新建项目的 Domo 语音填写区会自动开始收音；识别结果仍需你确认后才会发送或填写。
+                </span>
+              </span>
+              <input
+                id="pref-voice-auto-listen"
+                type="checkbox"
+                role="switch"
+                className="voice-setting-switch"
+                checked={autoListen}
+                onChange={(e) => setAutoListen(e.target.checked)}
+                disabled={!speechSupported}
+                aria-describedby="pref-voice-auto-listen-hint"
+              />
+            </label>
+            <div className="voice-setting-notes" id="pref-voice-auto-listen-hint">
+              <span>
+                <Icon name="shield" size={13} /> 结束录音后必须确认才会发送/填写（不可关闭）。
+              </span>
+              {speechSupported ? (
+                <span>
+                  <Icon name="info" size={13} /> 继续使用浏览器原生语音识别；麦克风权限由浏览器管理，首次录音时会请求授权。
+                </span>
+              ) : (
+                <span className="voice-setting-warn">
+                  <Icon name="alert" size={13} /> 当前浏览器不支持语音识别，可直接输入文字；推荐使用 Chrome / Edge。
+                </span>
+              )}
+            </div>
+          </section>
+
           <form className="pref-add card" onSubmit={submitAdd}>
             <div className="pref-add-head">
               <h3 className="pref-section-title">

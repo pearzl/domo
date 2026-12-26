@@ -5,6 +5,7 @@ import { DomoAvatar } from '../components/DomoAvatar';
 import { Icon } from '../components/Icon';
 import { ErrorBanner, LoadingBlock, Spinner } from '../components/ui';
 import { useSpeechRecognition } from '../hooks/useSpeech';
+import { useAutoListenPref } from '../voicePrefs';
 import { DOMO_PROJECT_DRAFT_KEY, draftSummary } from '../domo';
 import type {
   AgentProfile,
@@ -35,13 +36,24 @@ export function DomoPage() {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [pendingEdited, setPendingEdited] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [teams, setTeams] = useState<TeamWithRoles[]>([]);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [projects, setProjects] = useState<ProjectCard[]>([]);
+  const [autoListen] = useAutoListenPref();
   const sendingRef = useRef(false);
   const messagesRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const composingRef = useRef(false);
   const clearTimerRef = useRef<number | null>(null);
+
+  const voice = useSpeechRecognition({
+    lang: 'zh-CN',
+    disabled: sending,
+    onTranscript: (text) => setInput(text),
+  });
 
   const loadSide = useCallback(async () => {
     const [teamsRes, projectsRes, agentsRes] = await Promise.all([
@@ -111,9 +123,9 @@ export function DomoPage() {
   }, []);
 
   const send = useCallback(
-    async (raw: string) => {
+    async (raw: string): Promise<boolean> => {
       const text = raw.trim();
-      if (!text || sendingRef.current) return;
+      if (!text || sendingRef.current) return false;
       sendingRef.current = true;
       setSending(true);
       setSendError(null);
@@ -151,10 +163,12 @@ export function DomoPage() {
           return [...rest, userMessage, assistant];
         });
         void loadSide();
+        return true;
       } catch (e) {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setInput(text);
         setSendError(errorMessage(e));
+        return false;
       } finally {
         sendingRef.current = false;
         setSending(false);
@@ -163,24 +177,91 @@ export function DomoPage() {
     [loadSide],
   );
 
-  const speech = useSpeechRecognition({
-    lang: 'zh-CN',
-    onTranscript: (text) => setInput(text),
-    onDone: (text) => {
-      const clean = text.trim();
-      if (!clean) return;
-      setInput(clean);
-      void send(clean);
-    },
-  });
+  const isRecording =
+    voice.phase === 'starting' || voice.phase === 'listening' || voice.phase === 'processing';
+  const isPending = voice.phase === 'pending';
 
-  const onSubmitClick = () => {
-    if (speech.listening) speech.stop();
-    else void send(input);
+  useEffect(() => {
+    if (voice.phase === 'pending') setPendingEdited(false);
+  }, [voice.phase]);
+
+  // Esc 在收音/整理阶段取消并丢弃（录音中失焦不自动中断；Esc 全局生效）
+  useEffect(() => {
+    if (!isRecording) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        voice.cancel();
+        setPendingEdited(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isRecording, voice]);
+
+  const startManualVoice = () => {
+    if (!voice.supported || sending) return;
+    if (voice.phase === 'starting' || voice.phase === 'listening') {
+      voice.finish();
+      return;
+    }
+    if (voice.phase === 'processing' || isPending) return;
+    voice.start({ baseText: input });
+  };
+
+  const onTextareaFocus = () => {
+    if (composingRef.current) return;
+    if (!autoListen || sending || !voice.supported || voice.autoBlocked) return;
+    if (voice.phase !== 'idle') return;
+    // 仅空输入框聚焦时自动收音，避免覆盖已有文字
+    if (input.length > 0) return;
+    voice.startAuto({ baseText: '' });
+  };
+
+  const cancelVoice = () => {
+    if (!isRecording) return;
+    voice.cancel();
+    setPendingEdited(false);
+  };
+
+  const discardVoice = () => {
+    if (!isPending) return;
+    voice.discard();
+    setPendingEdited(false);
+  };
+
+  const restartVoice = () => {
+    if (!isPending) return;
+    voice.restart();
+    setPendingEdited(false);
+  };
+
+  const confirmVoice = async () => {
+    if (!isPending || sending) return;
+    const text = input.trim();
+    if (!text) return;
+    const ok = await send(text);
+    if (ok) {
+      voice.reset();
+      setPendingEdited(false);
+    }
   };
 
   const onTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.nativeEvent.isComposing || composingRef.current) return;
+    if (isRecording) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (voice.phase === 'starting' || voice.phase === 'listening') voice.finish();
+      }
+      return;
+    }
+    if (isPending) {
+      // 暂存态 Enter 不发送；Shift+Enter 仍可换行
+      if (e.key === 'Enter' && !e.shiftKey) e.preventDefault();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void send(input);
     }
@@ -224,7 +305,7 @@ export function DomoPage() {
   return (
     <div className="page domo-page">
       <div className="domo-hero">
-        <DomoAvatar size={68} active={sending || speech.listening} listening={speech.listening} />
+        <DomoAvatar size={68} active={sending || isRecording} listening={isRecording} />
         <div className="domo-hero-text">
           <div className="page-eyebrow">全局个人助理</div>
           <h1 className="page-title domo-title">
@@ -268,7 +349,7 @@ export function DomoPage() {
                       key={text}
                       type="button"
                       className="domo-suggestion"
-                      disabled={sending}
+                      disabled={sending || isRecording || isPending}
                       onClick={() => {
                         setInput(text);
                         void send(text);
@@ -280,8 +361,8 @@ export function DomoPage() {
                   ))}
                 </div>
                 <p className="domo-welcome-hint">
-                  {speech.supported
-                    ? '点击下方麦克风直接说话，Domo 会听懂并回复你。'
+                  {voice.supported
+                    ? '点击下方麦克风直接说话，或聚焦空输入框自动开始收音；录音结束需确认后才会发送。'
                     : '当前浏览器不支持语音识别，可以直接打字；推荐使用 Chrome 或 Edge 体验语音输入。'}
                 </p>
               </div>
@@ -356,54 +437,162 @@ export function DomoPage() {
               <ErrorBanner message={sendError} onClose={() => setSendError(null)} />
             </div>
           ) : null}
-          {speech.error ? (
+          {voice.error ? (
             <div className="domo-composer-error">
-              <ErrorBanner message={speech.error} onClose={speech.clearError} />
+              <ErrorBanner
+                message={voice.error}
+                onClose={voice.clearError}
+                onRetry={() => voice.start({ baseText: input })}
+              />
+            </div>
+          ) : null}
+          {voice.notice ? (
+            <div className="domo-voice-notice" role="status" aria-live="polite">
+              <Icon name="info" size={14} />
+              <span>{voice.notice}</span>
+              <button type="button" className="icon-btn icon-btn-sm" onClick={voice.dismissNotice} title="关闭提示">
+                <Icon name="x" size={13} />
+              </button>
             </div>
           ) : null}
 
-          <div className={cx('domo-composer', speech.listening && 'is-listening')}>
+          <div
+            ref={composerRef}
+            className={cx('domo-composer', isRecording && 'is-listening', isPending && 'is-pending')}
+          >
             <button
               type="button"
-              className={cx('voice-btn', speech.listening && 'is-listening')}
-              onClick={speech.toggle}
-              disabled={sending}
-              title={speech.supported ? (speech.listening ? '停止语音输入' : '语音输入') : '当前浏览器不支持语音识别'}
-              aria-label={speech.listening ? '停止语音输入' : '语音输入'}
-              aria-pressed={speech.listening}
+              className={cx('voice-btn', isRecording && 'is-listening')}
+              onClick={startManualVoice}
+              disabled={sending || !voice.supported || isPending || voice.phase === 'processing'}
+              title={
+                !voice.supported
+                  ? '当前浏览器不支持语音识别'
+                  : isRecording
+                    ? '完成收音'
+                    : isPending
+                      ? '请先处理暂存的语音转写'
+                      : '语音输入'
+              }
+              aria-label={isRecording ? '完成收音' : '语音输入'}
+              aria-pressed={isRecording}
             >
-              <Icon name={speech.listening ? 'stop' : 'mic'} size={18} />
+              <Icon name={isRecording ? 'stop' : 'mic'} size={18} />
             </button>
             <textarea
+              ref={textareaRef}
               className="domo-composer-input"
               value={input}
-              onChange={(e) => setInput(e.target.value)}
+              onChange={(e) => {
+                setInput(e.target.value);
+                if (isPending) setPendingEdited(true);
+              }}
               onKeyDown={onTextareaKeyDown}
-              readOnly={speech.listening}
-              rows={1}
+              onFocus={onTextareaFocus}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                composingRef.current = false;
+                setInput(e.currentTarget.value);
+                if (isPending) setPendingEdited(true);
+              }}
+              readOnly={isRecording || sending}
+              rows={isPending ? 2 : 1}
               placeholder={
-                speech.listening
-                  ? '正在聆听…说完后点击停止，Domo 会自动回复'
-                  : '和 Domo 说点什么，例如：帮我看看团队配置，或我想新建一个项目…'
+                isRecording
+                  ? voice.phase === 'starting'
+                    ? '正在开启麦克风…'
+                    : voice.phase === 'processing'
+                      ? '正在整理语音…'
+                      : '正在聆听…说完后点「完成收音」；录音中不会发送'
+                  : isPending
+                    ? '语音转写草稿，可编辑；确认后才会发送给 Domo…'
+                    : autoListen && voice.supported && !voice.autoBlocked
+                      ? '和 Domo 说点什么…（聚焦空输入框会自动开始收音，也可直接输入文字）'
+                      : '和 Domo 说点什么，例如：帮我看看团队配置，或我想新建一个项目…'
               }
             />
-            <button
-              type="button"
-              className="btn btn-primary domo-send-btn"
-              onClick={onSubmitClick}
-              disabled={sending || (!speech.listening && !input.trim())}
-              title={speech.listening ? '结束语音并发送' : '发送'}
-            >
-              {sending ? <Spinner size={15} /> : <Icon name={speech.listening ? 'check' : 'send'} size={16} />}
-              <span>{speech.listening ? '说完了' : '发送'}</span>
-            </button>
+            {!isRecording && !isPending ? (
+              <button
+                type="button"
+                className="btn btn-primary domo-send-btn"
+                onClick={() => void send(input)}
+                disabled={sending || !input.trim()}
+                title="发送"
+              >
+                {sending ? <Spinner size={15} /> : <Icon name="send" size={16} />}
+                <span>发送</span>
+              </button>
+            ) : null}
           </div>
+
+          {isRecording ? (
+            <div className="domo-voice-actions" role="status" aria-live="polite">
+              <span className="domo-voice-status">
+                {voice.phase === 'starting'
+                  ? '正在请求麦克风权限…'
+                  : voice.phase === 'processing'
+                    ? '正在整理语音…'
+                    : `正在聆听… 说完后点「完成收音」${voice.transcript ? ` · ${voice.transcript}` : ''}`}
+              </span>
+              <div className="domo-voice-buttons">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={cancelVoice}>
+                  <Icon name="x" size={14} /> 取消并丢弃
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={voice.finish}
+                  disabled={voice.phase === 'processing'}
+                >
+                  {voice.phase === 'processing' ? <Spinner size={13} /> : <Icon name="check" size={14} />}
+                  完成收音
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          {isPending ? (
+            <div className="domo-voice-actions is-pending" role="status" aria-live="polite">
+              <span className="domo-voice-tag">
+                <Icon name="mic" size={13} />
+                {pendingEdited ? '已编辑 · 待确认' : '语音转写 · 尚未发送'}
+              </span>
+              <div className="domo-voice-buttons">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={discardVoice} disabled={sending}>
+                  取消并丢弃
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={restartVoice} disabled={sending}>
+                  重新录制
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={() => void confirmVoice()}
+                  disabled={sending || !input.trim()}
+                >
+                  {sending ? <Spinner size={13} /> : <Icon name="check" size={14} />}
+                  确认发送
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="domo-composer-hint">
-            {speech.listening
-              ? '正在听你说…点击麦克风或「说完了」结束，Domo 会自动理解并回复。'
-              : speech.supported
-                ? '支持语音输入（中文）。Enter 发送，Shift+Enter 换行。'
-                : '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）。'}
+            {voice.phase === 'starting'
+              ? '正在开启麦克风…可点击「取消并丢弃」中止；可在偏好设置关闭自动收音。'
+              : voice.phase === 'listening'
+                ? '录音中不会发送；可随时取消并丢弃（Esc 同效）。'
+                : voice.phase === 'processing'
+                  ? '正在整理语音…'
+                  : isPending
+                    ? '请检查转写内容，确认后才会发送给 Domo；可直接修改文字，Enter 不会发送。可在偏好设置关闭自动收音。'
+                    : voice.supported
+                      ? autoListen && !voice.autoBlocked
+                        ? '聚焦空输入框会自动开始收音（可在偏好设置关闭）；Enter 发送，Shift+Enter 换行。'
+                        : '支持语音输入（中文），当前聚焦自动收音未开启；Enter 发送，Shift+Enter 换行。'
+                      : '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）。'}
           </div>
         </section>
 
