@@ -1,10 +1,16 @@
 import { useMemo, useState } from 'react';
 import type { EventItem, ProjectCard, UsageSummary } from '../types';
 import { useToast } from './Toast';
-import { Chip, EmptyState } from './ui';
+import { EmptyState } from './ui';
 import { Icon } from './Icon';
 import {
+  matchesEventFilter,
+  presentEvent,
+  type EventFilter,
+} from '../eventPresentation';
+import {
   copyText,
+  cx,
   formatDateTime,
   formatMoney,
   formatTokens,
@@ -18,23 +24,34 @@ export interface ActivityTabProps {
   events: EventItem[];
 }
 
-const EVENT_TONE: Record<string, string> = {
-  error: 'danger',
-  failed: 'danger',
-  decision: 'warn',
-  approval: 'warn',
-  delivery: 'violet',
-  artifact: 'teal',
-  message: 'info',
-  member: 'info',
-  usage: 'primary',
-};
+const FILTERS: Array<{ key: EventFilter; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'attention', label: '仅需我关注' },
+  { key: 'abnormal', label: '仅异常' },
+];
 
 export function ActivityTab({ project, usage, events }: ActivityTabProps) {
   const toast = useToast();
   const [copiedPath, setCopiedPath] = useState(false);
+  const [filter, setFilter] = useState<EventFilter>('all');
 
   const sortedEvents = useMemo(() => sortByTimeDesc(events, (e) => e.created_at), [events]);
+  const presentedEvents = useMemo(
+    () => sortedEvents.map((event) => ({ event, presentation: presentEvent(event) })),
+    [sortedEvents],
+  );
+  const filterCounts = useMemo(
+    () => ({
+      all: presentedEvents.length,
+      attention: presentedEvents.filter(({ presentation }) => matchesEventFilter(presentation, 'attention')).length,
+      abnormal: presentedEvents.filter(({ presentation }) => matchesEventFilter(presentation, 'abnormal')).length,
+    }),
+    [presentedEvents],
+  );
+  const filteredEvents = useMemo(
+    () => presentedEvents.filter(({ presentation }) => matchesEventFilter(presentation, filter)),
+    [presentedEvents, filter],
+  );
   const byMember = Array.isArray(usage.by_member) ? usage.by_member : [];
 
   const copyPath = async () => {
@@ -128,7 +145,12 @@ export function ActivityTab({ project, usage, events }: ActivityTabProps) {
             {project.workspace_path || '（未设置工作区路径）'}
           </code>
           {project.workspace_path ? (
-            <button type="button" className="icon-btn icon-btn-sm" onClick={() => void copyPath()} title="复制工作区路径">
+            <button
+              type="button"
+              className="icon-btn icon-btn-sm"
+              onClick={() => void copyPath()}
+              title="复制工作区路径"
+            >
               <Icon name={copiedPath ? 'check' : 'copy'} size={14} />
             </button>
           ) : null}
@@ -143,28 +165,56 @@ export function ActivityTab({ project, usage, events }: ActivityTabProps) {
           </h4>
           <span className="muted small">共 {sortedEvents.length} 条 · 最新在前</span>
         </div>
+        <div className="activity-filters" role="group" aria-label="活动记录筛选">
+          {FILTERS.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={cx('activity-filter', filter === item.key && 'is-active')}
+              aria-pressed={filter === item.key}
+              onClick={() => setFilter(item.key)}
+            >
+              {item.label} {filterCounts[item.key]}
+            </button>
+          ))}
+        </div>
         {sortedEvents.length === 0 ? (
-          <EmptyState compact icon="activity" title="还没有活动记录" hint="团队开始工作后，消息、工具调用、文件变更与决策都会记录在这里。" />
+          <EmptyState
+            compact
+            icon="activity"
+            title="还没有活动记录"
+            hint="团队开始工作后，消息、工具调用、文件变更与决策都会记录在这里。"
+          />
+        ) : filteredEvents.length === 0 ? (
+          <div className="activity-filter-empty">当前筛选下暂无活动记录。</div>
         ) : (
           <ol className="timeline">
-            {sortedEvents.map((ev) => {
-              const tone = EVENT_TONE[ev.event_type] || 'neutral';
-              return (
-                <li key={ev.id} className="timeline-item">
-                  <span className={`timeline-dot tone-${tone}`} />
-                  <div className="timeline-content">
-                    <div className="timeline-summary">{ev.summary || ev.event_type || '事件'}</div>
-                    <div className="timeline-meta">
-                      {ev.event_type ? <Chip tone={tone}>{ev.event_type}</Chip> : null}
-                      {ev.member_name ? <span className="timeline-member">{ev.member_name}</span> : null}
-                      <span className="timeline-time" title={formatDateTime(ev.created_at)}>
-                        {relativeTime(ev.created_at)}
+            {filteredEvents.map(({ event: ev, presentation }) => (
+              <li
+                key={ev.id}
+                className={cx(
+                  'timeline-item',
+                  presentation.needsAttention && 'is-attention',
+                  presentation.isAbnormal && 'is-abnormal',
+                )}
+              >
+                <span className={`timeline-dot tone-${presentation.tone}`} />
+                <div className="timeline-content">
+                  <div className="timeline-summary">{presentation.title}</div>
+                  <div className="timeline-meta">
+                    {ev.member_name ? <span className="timeline-member">{ev.member_name}</span> : null}
+                    <span className="timeline-time" title={formatDateTime(ev.created_at)}>
+                      {relativeTime(ev.created_at)}
+                    </span>
+                    {presentation.rawType ? (
+                      <span className="timeline-event-type" title="事件类型（内部标识）">
+                        {presentation.rawType}
                       </span>
-                    </div>
+                    ) : null}
                   </div>
-                </li>
-              );
-            })}
+                </div>
+              </li>
+            ))}
           </ol>
         )}
       </section>
