@@ -15,6 +15,7 @@ __pycache__/
 /data/
 /.domo/
 /server/.domo/
+/domo-output/
 *.db
 *.db-wal
 *.db-shm

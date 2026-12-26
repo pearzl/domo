@@ -1,0 +1,255 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
+import type { ProjectBundle } from '../types';
+import { api, errorMessage } from '../api';
+import { MessageItem } from './MessageItem';
+import { Avatar, EmptyState, Spinner, numOrZero } from './ui';
+import { Icon } from './Icon';
+import { cx, sortByTimeAsc } from '../util';
+
+export interface AssistantChatProps {
+  bundle: ProjectBundle;
+  onRefetch: () => Promise<void>;
+  onOpenArtifact: (artifactId: string) => void;
+  liveActive: boolean;
+  onOpenDecisions: () => void;
+}
+
+const SUGGESTIONS = [
+  '请汇报当前进展和下一步计划',
+  '目前有哪些需要我拍板的事项？',
+  '请总结一下已经产出的成果',
+];
+
+export function AssistantChat({
+  bundle,
+  onRefetch,
+  onOpenArtifact,
+  liveActive,
+  onOpenDecisions,
+}: AssistantChatProps) {
+  const { project, conversations, messages, members, decisions, artifacts } = bundle;
+  const archived = project.status === 'archived' || project.display_status === 'archived';
+  const paused = project.status === 'paused' || project.display_status === 'paused';
+
+  const assistantConv = useMemo(() => conversations.find((c) => c.kind === 'assistant'), [conversations]);
+  const assistantMember = useMemo(() => members.find((m) => m.kind === 'assistant'), [members]);
+  const assistantName = assistantMember?.name || project.assistant_name || '团队助理';
+
+  const chatMessages = useMemo(() => {
+    if (!assistantConv) return [];
+    const list = messages.filter((m) => String(m.conversation_id) === String(assistantConv.id));
+    return sortByTimeAsc(list, (m) => m.created_at);
+  }, [assistantConv, messages]);
+
+  const openDecisionCount = useMemo(() => {
+    const fromList = decisions.filter((d) => d.status !== 'resolved').length;
+    return fromList || numOrZero(project.open_decisions);
+  }, [decisions, project.open_decisions]);
+
+  const workingMembers = useMemo(() => members.filter((m) => m.status === 'working'), [members]);
+  const pendingInbox = numOrZero(project.pending_inbox);
+  const showWorking = workingMembers.length > 0 || pendingInbox > 0 || liveActive;
+
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  const didInitialScroll = useRef(false);
+
+  const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
+  const convId = assistantConv?.id || '';
+
+  useEffect(() => {
+    didInitialScroll.current = false;
+  }, [convId]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const behavior: ScrollBehavior = didInitialScroll.current ? 'smooth' : 'auto';
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    didInitialScroll.current = true;
+  }, [convId, lastId, chatMessages.length, showWorking]);
+
+  // 自适应输入框高度
+  useEffect(() => {
+    const ta = taRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = `${Math.min(ta.scrollHeight, 150)}px`;
+  }, [text]);
+
+  useEffect(() => {
+    if (error) setError(null);
+    // 仅在切换会话时清空旧错误
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId]);
+
+  const send = async () => {
+    const content = text.trim();
+    if (!content || sending || archived) return;
+    setSending(true);
+    setError(null);
+    try {
+      await api.post(`/projects/${encodeURIComponent(project.id)}/messages`, { content });
+      setText('');
+      await onRefetch();
+      window.setTimeout(() => taRef.current?.focus(), 30);
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.nativeEvent.isComposing) return;
+      e.preventDefault();
+      void send();
+    }
+  };
+
+  return (
+    <section className="chat-card" aria-label="与团队助理的对话">
+      <header className="chat-head">
+        <div className="chat-head-left">
+          <Avatar name={assistantName} size={38} assistant />
+          <div className="chat-head-text">
+            <h2 className="chat-title">与{assistantName}的对话</h2>
+            <p className="chat-subtitle">团队助理 · 交代目标、调整方向，或静候团队进展汇报</p>
+          </div>
+        </div>
+        <div className="chat-head-right">
+          {openDecisionCount > 0 ? (
+            <button type="button" className="pending-pill" onClick={onOpenDecisions} title="查看需要你拍板的事项">
+              <span className="pending-dot" />
+              {openDecisionCount} 项待你决定
+              <Icon name="chevron-right" size={13} />
+            </button>
+          ) : (
+            <span className="live-pill" title="SSE 实时同步与自动刷新已开启">
+              <span className="live-dot" />
+              实时同步中
+            </span>
+          )}
+        </div>
+      </header>
+
+      <div className="chat-messages" ref={scrollRef}>
+        {chatMessages.length === 0 ? (
+          <div className="chat-empty">
+            <EmptyState
+              icon="message"
+              title="还没有对话"
+              hint={
+                archived
+                  ? '这个项目没有留下与团队助理的对话记录。'
+                  : `向${assistantName}说明目标、补充约束，或者问问当前进展。助理会把任务分派给合适的角色，并在需要你拍板时回来找你。`
+              }
+            />
+            {!archived ? (
+              <div className="chat-suggestions">
+                {SUGGESTIONS.map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    className="suggestion-chip"
+                    onClick={() => {
+                      setText(s);
+                      taRef.current?.focus();
+                    }}
+                  >
+                    {s}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="msg-list">
+            {chatMessages.map((m) => (
+              <MessageItem
+                key={m.id}
+                message={m}
+                projectId={project.id}
+                members={members}
+                decisions={decisions}
+                artifacts={artifacts}
+                onOpenArtifact={onOpenArtifact}
+                onRefetch={onRefetch}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      <footer className="chat-foot">
+        {showWorking && !archived ? (
+          <div className="chat-working" role="status" aria-live="polite">
+            <span className="typing-dots" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
+            <span className="chat-working-text">
+              {workingMembers.length > 0
+                ? `${workingMembers.map((m) => m.name).slice(0, 3).join('、')} 正在处理…`
+                : '成员正在处理…'}
+            </span>
+            {pendingInbox > 0 ? <span className="chat-working-sub">待处理 {pendingInbox} 项</span> : null}
+          </div>
+        ) : null}
+
+        {error ? (
+          <div className="inline-error chat-error" role="alert">
+            <Icon name="alert" size={15} />
+            <span>{error}</span>
+          </div>
+        ) : null}
+
+        {archived ? (
+          <div className="chat-archived-note">
+            <Icon name="archive" size={16} />
+            项目已归档，对话与空间内容为只读状态。如需继续推进，可点击顶部「恢复项目」。
+          </div>
+        ) : (
+          <>
+            <div className={cx('chat-composer', sending && 'is-sending')}>
+              <textarea
+                ref={taRef}
+                className="chat-input"
+                rows={1}
+                placeholder={paused ? '项目已暂停，你仍可以留言，团队将在继续后处理…' : `给${assistantName}发消息，Enter 发送，Shift + Enter 换行`}
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                onKeyDown={onKeyDown}
+                disabled={sending}
+                aria-label="发送给团队助理的消息"
+              />
+              <button
+                type="button"
+                className="btn btn-primary chat-send"
+                onClick={() => void send()}
+                disabled={sending || !text.trim()}
+              >
+                {sending ? <Spinner size={14} /> : <Icon name="send" size={15} />}
+                发送
+              </button>
+            </div>
+            <div className="chat-hint-row">
+              <span>
+                {paused
+                  ? '项目当前已暂停，助理可能不会立即响应；点击顶部「继续」恢复运行。'
+                  : '你的消息会直接发送给团队助理，不会打断正在执行的成员。'}
+              </span>
+              <span className="chat-kbd">Enter 发送 · Shift + Enter 换行</span>
+            </div>
+          </>
+        )}
+      </footer>
+    </section>
+  );
+}

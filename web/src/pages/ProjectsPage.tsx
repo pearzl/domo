@@ -1,463 +1,896 @@
-import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
-import type { ProjectSummary } from "../types";
-import { api, errorMessage } from "../api";
-import { SkeletonLines } from "../components/Skeleton";
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { FormEvent, KeyboardEvent } from 'react';
+import type { DomoChatResponse, ProjectCard, ProjectDraft, TeamWithRoles } from '../types';
+import { api, errorMessage } from '../api';
+import { useToast } from '../components/Toast';
+import { Modal } from '../components/Modal';
+import { Icon } from '../components/Icon';
+import { DirectoryPicker } from '../components/DirectoryPicker';
+import { DomoAvatar } from '../components/DomoAvatar';
+import { useSpeechRecognition } from '../hooks/useSpeech';
+import { clearStoredDraft, readStoredDraft, resolveDraftTeamId } from '../domo';
 import {
-  Badge,
-  EmptySteps,
-  ErrorBox,
-  Icon,
+  Avatar,
+  BudgetBar,
+  Chip,
+  EmptyState,
+  ErrorBanner,
+  LoadingBlock,
   PageHeader,
-  Progress,
-  StageBadge,
-  StatusBadge,
-  formatTime,
-  projectStatusLabel,
-  stageLabel,
-} from "../ui";
+  Spinner,
+  StatusChip,
+  numOrZero,
+} from '../components/ui';
 import {
-  EMPTY_PROJECT_FILTERS,
-  PROJECT_ATTENTION_LABELS,
-  PROJECT_STAGES,
-  PROJECT_STATUSES,
-  countProjectAttention,
-  countProjectStage,
-  countProjectStatus,
-  filterProjects,
-  isProjectFilterActive,
-  resetProjectFilters,
-  searchProjects,
-  toggleProjectAttention,
-  toggleProjectStage,
-  toggleProjectStatus,
-} from "../projectFilter";
-import type { ProjectFilters, ProjectSort, ProjectStageFilter, ProjectStatusFilter } from "../projectFilter";
+  cx,
+  displayStatusOf,
+  formatDateTime,
+  navigate,
+  parseTime,
+  relativeTime,
+} from '../util';
 
-export function ProjectsPage({ onOpen }: { onOpen: (id: string) => void }) {
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+export function ProjectsPage() {
+  const [projects, setProjects] = useState<ProjectCard[]>([]);
+  const [teams, setTeams] = useState<TeamWithRoles[]>([]);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState("");
-  const [formError, setFormError] = useState("");
-  const [showForm, setShowForm] = useState(false);
-  const [name, setName] = useState("");
-  const [goal, setGoal] = useState("");
-  const [repoPath, setRepoPath] = useState("");
-  const [baseBranch, setBaseBranch] = useState("");
-  const [workspaceType, setWorkspaceType] = useState<"git" | "plain">("git");
-  const [confirmMode, setConfirmMode] = useState<"manual" | "auto">("manual");
-  const [creating, setCreating] = useState(false);
-  const [filters, setFilters] = useState<ProjectFilters>(EMPTY_PROJECT_FILTERS);
-  const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<ProjectSort>("updated");
+  const [error, setError] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [draft, setDraft] = useState<ProjectDraft | null>(null);
 
-  async function refresh(showLoading = false) {
-    if (showLoading) setLoading(true);
+  const loadProjects = useCallback(async (silent: boolean) => {
     try {
-      setProjects(await api.listProjects());
-      setLoadError("");
-    } catch (err) {
-      setLoadError(errorMessage(err));
+      const res = await api.get<{ projects?: ProjectCard[] }>('/api/projects');
+      setProjects(Array.isArray(res?.projects) ? res.projects : []);
+      setError(null);
+    } catch (e) {
+      setError(errorMessage(e));
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
-  }
-
-  useEffect(() => {
-    void refresh(true);
-    const timer = window.setInterval(() => void refresh(), 5000);
-    return () => window.clearInterval(timer);
   }, []);
 
-  const visibleProjects = useMemo(
-    () => searchProjects(filterProjects(projects, filters), query, sort),
-    [projects, filters, query, sort],
-  );
-
-  const summaryCards: {
-    label: string;
-    value: number;
-    hint: string;
-    icon?: "projects" | "attention";
-    tone?: "info" | "success";
-    filters: ProjectFilters;
-    attention?: boolean;
-  }[] = [
-    { label: "全部项目", value: projects.length, hint: "查看工作空间", icon: "projects", filters: EMPTY_PROJECT_FILTERS },
-    { label: "运行中", value: countProjectStatus(projects, "running"), hint: "正在推进的项目", tone: "info", filters: { ...EMPTY_PROJECT_FILTERS, statuses: ["running"] } },
-    { label: "待我处理的项目", value: countProjectAttention(projects), hint: "确认、验收与决策", icon: "attention", attention: true, filters: { ...EMPTY_PROJECT_FILTERS, attentionOnly: true } },
-    { label: "已完成", value: countProjectStage(projects, "completed"), hint: "查看交付结果", tone: "success", filters: { ...EMPTY_PROJECT_FILTERS, stages: ["completed"] } },
-  ];
-
-  function summarySelected(candidate: ProjectFilters) {
-    return !query.trim() && filters.attentionOnly === candidate.attentionOnly
-      && filters.stages.length === candidate.stages.length
-      && filters.statuses.length === candidate.statuses.length
-      && candidate.stages.every(stage => filters.stages.includes(stage))
-      && candidate.statuses.every(status => filters.statuses.includes(status));
-  }
-
-  function clearFilters() {
-    setFilters(resetProjectFilters());
-    setQuery("");
-  }
-
-  async function handleCreate(event: FormEvent) {
-    event.preventDefault();
-    setCreating(true);
-    setFormError("");
+  const loadTeams = useCallback(async () => {
     try {
-      const detail = await api.createProject({
-        name: name.trim(),
-        repo_path: repoPath.trim(),
-        goal: goal.trim() || undefined,
-        workspace_type: workspaceType,
-        confirm_mode: confirmMode,
-        base_branch:
-          workspaceType === "git" ? baseBranch.trim() || undefined : undefined,
-      });
-      setName("");
-      setGoal("");
-      setRepoPath("");
-      setBaseBranch("");
-      setShowForm(false);
-      onOpen(detail.project.id);
-    } catch (err) {
-      setFormError(errorMessage(err));
-    } finally {
-      setCreating(false);
+      const res = await api.get<{ teams?: TeamWithRoles[] }>('/api/teams');
+      setTeams(Array.isArray(res?.teams) ? res.teams : []);
+    } catch {
+      // 团队列表加载失败不阻塞项目列表；新建弹窗内会再次提示
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    void loadProjects(false);
+    void loadTeams();
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !createOpen) void loadProjects(true);
+    }, 5000);
+    const onFocus = () => {
+      if (!createOpen) void loadProjects(true);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [loadProjects, loadTeams, createOpen]);
+
+  const { active, archived, stats } = useMemo(() => {
+    const byActivity = (a: ProjectCard, b: ProjectCard) => {
+      const ta = parseTime(a.last_activity_at || a.updated_at);
+      const tb = parseTime(b.last_activity_at || b.updated_at);
+      return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+    };
+    const act: ProjectCard[] = [];
+    const arc: ProjectCard[] = [];
+    for (const p of projects) {
+      if (displayStatusOf(p) === 'archived') arc.push(p);
+      else act.push(p);
+    }
+    act.sort(byActivity);
+    arc.sort(byActivity);
+    return {
+      active: act,
+      archived: arc,
+      stats: {
+        active: act.filter((p) => displayStatusOf(p) !== 'paused').length,
+        waiting: act.reduce((sum, p) => sum + numOrZero(p.open_decisions), 0),
+        delivered: act.filter((p) => displayStatusOf(p) === 'delivered').length,
+        archived: arc.length,
+      },
+    };
+  }, [projects]);
+
+  // 从 Domo 页面点击「去创建项目」后，读取草稿并自动打开新建项目弹窗
+  useEffect(() => {
+    const stored = readStoredDraft();
+    if (!stored) return;
+    clearStoredDraft();
+    setDraft(stored);
+    void loadTeams();
+    setCreateOpen(true);
+  }, [loadTeams]);
+
+  const openCreate = () => {
+    setDraft(null);
+    void loadTeams();
+    setCreateOpen(true);
+  };
 
   return (
-    <div className="page">
-      <PageHeader icon="projects" eyebrow="工作空间 / 项目总览" title="项目"
-        description="从目标到交付，掌握每个项目的进展与下一步。"
-        guide="每个项目在独立工作区中推进。Git 工作区使用 worktree 与交付分支，普通工作区在本地目录中串行推进。任务是可独立验收的工作单元；作业是一次 Agent 调用记录。"
-        actions={<button className="primary" disabled={creating} aria-expanded={showForm} aria-controls={showForm ? "create-project" : undefined} onClick={() => setShowForm((value) => !value)}>
-          {!showForm ? <Icon name="plus" /> : null}
-          {showForm ? "取消" : "新建项目"}
-        </button>}
+    <div className="page projects-page">
+      <PageHeader
+        eyebrow="工作台"
+        title="项目"
+        subtitle="每个项目由一支 AI 团队执行。向团队助理交代目标与边界，团队会自主拆解、协作并交付成果。"
+        actions={
+          <>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                void loadProjects(false);
+                void loadTeams();
+              }}
+              title="刷新项目列表"
+            >
+              <Icon name="refresh" size={15} />
+              刷新
+            </button>
+            <button type="button" className="btn btn-primary" onClick={openCreate}>
+              <Icon name="plus" size={16} />
+              新建项目
+            </button>
+          </>
+        }
       />
 
-      {loadError ? (
-        <ErrorBox
-          message={loadError}
-          onRetry={() => void refresh(true)}
-          retrying={loading}
-        />
-      ) : null}
+      <div className="stat-strip">
+        <div className="stat-card">
+          <div className="stat-icon tone-primary">
+            <Icon name="folder" size={18} />
+          </div>
+          <div>
+            <div className="stat-value">{stats.active}</div>
+            <div className="stat-label">进行中的项目</div>
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className={cx('stat-icon', stats.waiting > 0 ? 'tone-warn' : 'tone-neutral')}>
+            <Icon name="zap" size={18} />
+          </div>
+          <div>
+            <div className="stat-value">{stats.waiting}</div>
+            <div className="stat-label">等待你拍板的事项</div>
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-icon tone-violet">
+            <Icon name="box" size={18} />
+          </div>
+          <div>
+            <div className="stat-value">{stats.delivered}</div>
+            <div className="stat-label">已交付待验收</div>
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-icon tone-neutral">
+            <Icon name="archive" size={18} />
+          </div>
+          <div>
+            <div className="stat-value">{stats.archived}</div>
+            <div className="stat-label">已归档</div>
+          </div>
+        </div>
+      </div>
 
-      {showForm ? (
-        <form className="panel form" id="create-project" onSubmit={handleCreate}>
-          <div><h2>新建项目</h2><p className="subtitle">选择工作区，描述你希望交付的结果。</p></div>
-          {formError ? <ErrorBox message={formError} /> : null}
-          <fieldset className="form-fields" disabled={creating}>
-          <div className="form-grid">
-            <label>
-              <span>项目名称</span>
-              <input
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-                placeholder="例如：完善用户登录"
-                required
-                autoFocus
-              />
-            </label>
-            <label>
-              <span>工作区类型</span>
-              <select
-                value={workspaceType}
-                onChange={(event) =>
-                  setWorkspaceType(event.target.value as "git" | "plain")
-                }
-              >
-                <option value="git">Git 工作区</option>
-                <option value="plain">普通工作区</option>
-              </select>
-            </label>
-            <label>
-              <span>{workspaceType === "git" ? "Git 仓库路径" : "本地目录"}</span>
-              <input
-                value={repoPath}
-                onChange={(event) => setRepoPath(event.target.value)}
-                placeholder={
-                  workspaceType === "git"
-                    ? "C:\\repos\\demo 或 ~/repos/demo"
-                    : "C:\\docs\\delivery 或 ~/delivery（不存在时自动创建）"
-                }
-                required
-              />
-            </label>
-            {workspaceType === "git" ? (
-              <label>
-              <span>base 分支（选填）</span>
-                <input
-                  value={baseBranch}
-                  onChange={(event) => setBaseBranch(event.target.value)}
-                  placeholder="main"
-                />
-                <small>留空使用仓库当前分支</small>
-              </label>
-            ) : null}
-            <label>
-              <span>方案确认方式</span>
-              <select
-                value={confirmMode}
-                onChange={(event) =>
-                  setConfirmMode(event.target.value as "manual" | "auto")
-                }
-              >
-                <option value="manual">人工确认（默认）</option>
-                <option value="auto">自动确认</option>
-              </select>
-            </label>
-            <label className="form-wide">
-              <span>项目目标（可稍后补充）</span>
-              <textarea
-                value={goal}
-                onChange={(event) => setGoal(event.target.value)}
-                rows={3}
-                placeholder="说明要达成的结果、范围和验收预期；留空时项目保持阻塞等待输入。"
-              />
-            </label>
-          </div>
-          </fieldset>
-          <div className="form-actions">
-            <button className="primary" type="submit" disabled={creating || !name.trim() || !repoPath.trim()}>
-              {creating ? "创建中…" : "创建项目"}
-            </button>
-            <button className="secondary" type="button" disabled={creating} onClick={() => setShowForm(false)}>取消</button>
-          </div>
-        </form>
-      ) : null}
-
-      {!loading && projects.length > 0 ? (
-        <>
-          <div className="portfolio-summary" role="group" aria-label="项目总览与快捷筛选">
-            {summaryCards.map(card => (
-              <button key={card.label} type="button"
-                className={card.attention && card.value > 0 ? "summary-attention" : undefined}
-                aria-pressed={summarySelected(card.filters)}
-                onClick={() => { setQuery(""); setFilters(card.filters); }}
-              >
-                <span className="summary-label">
-                  {card.icon ? <Icon name={card.icon} /> : <span className={`summary-dot summary-dot-${card.tone}`} aria-hidden="true" />}
-                  {card.label}
-                </span>
-                <strong>{card.value}</strong>
-                <span className="summary-hint">{card.hint}</span>
-              </button>
-            ))}
-          </div>
-          <section className="panel project-browser" aria-label="查找项目">
-            <div className="project-search-row">
-              <label className="search-field">
-                <span className="sr-only">搜索项目</span>
-                <Icon name="search" />
-                <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索名称、目标或工作区…" />
-              </label>
-              <label className="sort-field"><span className="sr-only">项目排序</span><select value={sort} onChange={(event) => setSort(event.target.value as ProjectSort)}><option value="updated">最近更新</option><option value="name">名称排序</option></select></label>
-            </div>
-            <FilterBar
-              projects={projects}
-              filters={filters}
-              onReset={clearFilters}
-              onToggleAttention={() => setFilters((current) => toggleProjectAttention(current))}
-              onToggleStage={(stage) => setFilters((current) => toggleProjectStage(current, stage))}
-              onToggleStatus={(status) => setFilters((current) => toggleProjectStatus(current, status))}
-            />
-            <div className="project-results" role="status">显示 {visibleProjects.length} / {projects.length} 个项目{query.trim() ? <button className="ghost" onClick={() => setQuery("")}>清除搜索</button> : null}</div>
-          </section>
-        </>
+      {error ? (
+        <div className="page-error">
+          <ErrorBanner message={error} onRetry={() => void loadProjects(false)} />
+        </div>
       ) : null}
 
       {loading ? (
-        <div className="panel">
-          <SkeletonLines label="加载中…" />
+        <LoadingBlock label="正在加载项目…" />
+      ) : projects.length === 0 && !error ? (
+        <div className="empty-panel card">
+          <EmptyState
+            icon="folder"
+            title="还没有项目"
+            hint="创建第一个项目，选择一支团队，向团队助理说明你的目标。团队会像真实的同事一样讨论、查证、产出并请你拍板。"
+            action={
+              <button type="button" className="btn btn-primary" onClick={openCreate}>
+                <Icon name="plus" size={16} /> 新建项目
+              </button>
+            }
+          />
         </div>
-      ) : projects.length === 0 && !loadError ? (
-        <EmptySteps
-          title="还没有项目"
-          hint="按三步开始第一个项目。"
-          steps={[
-            "新建项目：填写项目名称与工作区（Git 仓库或普通目录）。",
-            "输入目标并确认方案：在项目分析里描述目标、边界和验收预期，确认规划者给出的方案。",
-            "跟踪执行与验收：任务按依赖自动推进，报告生成后进行人工验收；Git 项目可按需合入。",
-          ]}
-          action={{ label: "新建项目", onClick: () => setShowForm(true) }}
+      ) : (
+        <>
+          {active.length > 0 ? (
+            <div className="project-grid">
+              {active.map((p) => (
+                <ProjectCardView key={p.id} project={p} />
+              ))}
+            </div>
+          ) : projects.length > 0 ? (
+            <div className="empty-panel card">
+              <EmptyState
+                icon="folder"
+                title="没有进行中的项目"
+                hint="所有项目都已归档。你可以新建项目，或在下方展开已归档项目。"
+                action={
+                  <button type="button" className="btn btn-primary" onClick={openCreate}>
+                    <Icon name="plus" size={16} /> 新建项目
+                  </button>
+                }
+              />
+            </div>
+          ) : null}
+
+          {archived.length > 0 ? (
+            <div className="archived-section">
+              <button
+                type="button"
+                className="archived-toggle"
+                onClick={() => setShowArchived((v) => !v)}
+                aria-expanded={showArchived}
+              >
+                <Icon name={showArchived ? 'chevron-down' : 'chevron-right'} size={16} />
+                <span>已归档项目</span>
+                <span className="archived-count">{archived.length}</span>
+              </button>
+              {showArchived ? (
+                <div className="project-grid project-grid-archived">
+                  {archived.map((p) => (
+                    <ProjectCardView key={p.id} project={p} archived />
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      )}
+
+      {createOpen ? (
+        <CreateProjectModal
+          teams={teams}
+          initialDraft={draft}
+          onClose={() => {
+            setCreateOpen(false);
+            setDraft(null);
+          }}
+          onCreated={(id) => {
+            setCreateOpen(false);
+            setDraft(null);
+            navigate(`/projects/${id}`);
+          }}
         />
-      ) : projects.length === 0 ? null : visibleProjects.length === 0 ? (
-        <div className="empty">
-          <div className="empty-title">没有符合筛选条件的项目</div>
-          <div className="empty-hint">试试其他关键词，或清除筛选条件。</div>
-          <div className="empty-actions">
-            <button className="primary" onClick={clearFilters}>
-              重置筛选
+      ) : null}
+    </div>
+  );
+}
+
+function ProjectCardView({ project: p, archived }: { project: ProjectCard; archived?: boolean }) {
+  const status = displayStatusOf(p);
+  const openDecisions = numOrZero(p.open_decisions);
+  const pendingInbox = numOrZero(p.pending_inbox);
+  const open = () => navigate(`/projects/${p.id}`);
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      open();
+    }
+  };
+  return (
+    <article
+      className={cx('project-card card', archived && 'is-archived')}
+      role="button"
+      tabIndex={0}
+      onClick={open}
+      onKeyDown={onKeyDown}
+      aria-label={`打开项目：${p.name}`}
+    >
+      <div className="project-card-top">
+        <div className="project-card-title-wrap">
+          <h3 className="project-card-title">{p.name || '未命名项目'}</h3>
+          <StatusChip status={status} />
+        </div>
+        <span className="project-card-assistant" title="团队助理">
+          <Avatar name={p.assistant_name} size={24} assistant />
+          <span>{p.assistant_name || '团队助理'}</span>
+        </span>
+      </div>
+
+      <p className="project-card-goal">{p.goal || '（未填写项目目标）'}</p>
+
+      <div className="project-card-meta">
+        <span className="meta-item">
+          <Icon name="users" size={13} />
+          {p.team_name || '未知团队'}
+          <span className="meta-sep">·</span>v{p.team_revision}
+        </span>
+        <span className="meta-item">
+          <Icon name="user" size={13} />
+          {numOrZero(p.member_count)} 位成员
+        </span>
+        <span className="meta-item" title={formatDateTime(p.last_activity_at || p.updated_at)}>
+          <Icon name="clock" size={13} />
+          {relativeTime(p.last_activity_at || p.updated_at)}
+        </span>
+      </div>
+
+      <div className="project-card-budget">
+        <span className="budget-caption">预算</span>
+        <BudgetBar used={p.budget_used_usd} limit={p.budget_limit_usd} />
+      </div>
+
+      <div className="project-card-foot">
+        <div className="project-card-flags">
+          {openDecisions > 0 ? (
+            <Chip tone="warn" dot>
+              等待你拍板 {openDecisions} 项
+            </Chip>
+          ) : null}
+          {pendingInbox > 0 ? (
+            <Chip tone="info" dot>
+              待处理 {pendingInbox} 项
+            </Chip>
+          ) : null}
+          {openDecisions === 0 && pendingInbox === 0 ? <Chip tone="neutral">暂无待办提醒</Chip> : null}
+        </div>
+        <span className="project-open-link">
+          进入工作台 <Icon name="arrow-right" size={14} />
+        </span>
+      </div>
+    </article>
+  );
+}
+
+/* ------------------------------- 新建项目弹窗 ------------------------------- */
+
+function CreateProjectModal({
+  teams,
+  initialDraft,
+  onClose,
+  onCreated,
+}: {
+  teams: TeamWithRoles[];
+  initialDraft?: ProjectDraft | null;
+  onClose: () => void;
+  onCreated: (projectId: string) => void;
+}) {
+  const toast = useToast();
+  const draft0 = initialDraft || {};
+  const draftBudget =
+    draft0.budget_limit_usd !== undefined &&
+    draft0.budget_limit_usd !== null &&
+    String(draft0.budget_limit_usd).trim() !== '' &&
+    Number(draft0.budget_limit_usd) > 0
+      ? String(draft0.budget_limit_usd)
+      : '';
+  const [name, setName] = useState(typeof draft0.name === 'string' ? draft0.name : '');
+  const [goal, setGoal] = useState(typeof draft0.goal === 'string' ? draft0.goal : '');
+  const [background, setBackground] = useState(typeof draft0.background === 'string' ? draft0.background : '');
+  const [expectedOutcome, setExpectedOutcome] = useState(
+    typeof draft0.expected_outcome === 'string' ? draft0.expected_outcome : '',
+  );
+  const [constraints, setConstraints] = useState(typeof draft0.constraints === 'string' ? draft0.constraints : '');
+  const [teamId, setTeamId] = useState<string>(typeof draft0.team_id === 'string' ? draft0.team_id : '');
+  const [workspacePath, setWorkspacePath] = useState(
+    typeof draft0.workspace_path === 'string' ? draft0.workspace_path : '',
+  );
+  const [guardrails, setGuardrails] = useState(typeof draft0.guardrails === 'string' ? draft0.guardrails : '');
+  const [budget, setBudget] = useState(draftBudget);
+  const [initGit, setInitGit] = useState(true);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [voiceText, setVoiceText] = useState('');
+  const [aiFilling, setAiFilling] = useState(false);
+  const [aiReply, setAiReply] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiFilled, setAiFilled] = useState<string[]>([]);
+  const aiFillingRef = useRef(false);
+  const initialTeamNameRef = useRef(typeof draft0.team_name === 'string' ? draft0.team_name : '');
+
+  const selectedTeam = teams.find((t) => t.id === teamId);
+
+  useEffect(() => {
+    if (teams.length === 0) return;
+    if (teamId && teams.some((t) => t.id === teamId)) return;
+    const resolved = resolveDraftTeamId(
+      {
+        team_id: teamId || undefined,
+        team_name: initialTeamNameRef.current || undefined,
+      },
+      teams,
+    );
+    setTeamId(resolved || teams[0].id);
+  }, [teams, teamId]);
+
+  const markEdited = (key: string) => {
+    setAiFilled((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : prev));
+  };
+
+  const askDomo = async (raw?: string) => {
+    const text = (raw ?? voiceText).trim();
+    if (!text || aiFillingRef.current) return;
+    aiFillingRef.current = true;
+    setAiFilling(true);
+    setAiError(null);
+    setAiReply(null);
+    try {
+      const res = await api.post<DomoChatResponse>('/api/domo/chat', {
+        message: text,
+        mode: 'project_form',
+        context: {
+          page: 'projects/create',
+          form: {
+            name,
+            goal,
+            background,
+            expected_outcome: expectedOutcome,
+            constraints,
+            guardrails,
+            budget_limit_usd: budget,
+            team_id: teamId,
+            team_name: selectedTeam?.name || '',
+            workspace_path: workspacePath,
+          },
+        },
+      });
+      setAiReply((res.reply || '').trim() || '已经帮你整理好了。');
+      const d = res.project_draft || {};
+      const filled: string[] = [];
+      const applyText = (key: string, value: unknown, setter: (v: string) => void) => {
+        if (typeof value === 'string' && value.trim()) {
+          setter(value.trim());
+          filled.push(key);
+        }
+      };
+      applyText('name', d.name, setName);
+      applyText('goal', d.goal, setGoal);
+      applyText('background', d.background, setBackground);
+      applyText('expected_outcome', d.expected_outcome, setExpectedOutcome);
+      applyText('constraints', d.constraints, setConstraints);
+      applyText('guardrails', d.guardrails, setGuardrails);
+      if (d.budget_limit_usd !== undefined && d.budget_limit_usd !== null && String(d.budget_limit_usd).trim() !== '') {
+        const n = Number(d.budget_limit_usd);
+        if (Number.isFinite(n) && n > 0) {
+          setBudget(String(n));
+          filled.push('budget_limit_usd');
+        }
+      }
+      const resolvedTeam = resolveDraftTeamId(d, teams);
+      if (resolvedTeam) {
+        setTeamId(resolvedTeam);
+        filled.push('team_id');
+      }
+      if (typeof d.workspace_path === 'string' && d.workspace_path.trim()) {
+        setWorkspacePath(d.workspace_path.trim());
+        filled.push('workspace_path');
+      }
+      setAiFilled(filled);
+      if (filled.length > 0) {
+        toast(`Domo 已帮你填写了 ${filled.length} 项内容`);
+      }
+    } catch (e) {
+      setAiError(errorMessage(e));
+    } finally {
+      aiFillingRef.current = false;
+      setAiFilling(false);
+    }
+  };
+
+  const speech = useSpeechRecognition({
+    lang: 'zh-CN',
+    onTranscript: (text) => setVoiceText(text),
+    onDone: (text) => {
+      const clean = text.trim();
+      if (!clean) return;
+      setVoiceText(clean);
+      void askDomo(clean);
+    },
+  });
+
+  const closeModal = () => {
+    if (!pending && !aiFilling) onClose();
+  };
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (pending) return;
+    if (!name.trim()) {
+      setError('请填写项目名称');
+      return;
+    }
+    if (!goal.trim()) {
+      setError('请填写项目目标：团队助理会围绕目标拆解任务与安排分工');
+      return;
+    }
+    if (!teamId) {
+      setError('请选择一支执行团队；如果还没有团队，请先到「团队与角色」创建');
+      return;
+    }
+    if (!workspacePath.trim()) {
+      setError('请选择项目工作区文件夹：点击「选择文件夹」在本机挑选一个目录');
+      return;
+    }
+    let budgetValue: number | undefined;
+    if (budget.trim()) {
+      const n = Number(budget);
+      if (!Number.isFinite(n) || n <= 0) {
+        setError('预算上限需要是大于 0 的数字（或留空表示不设上限）');
+        return;
+      }
+      budgetValue = n;
+    }
+
+    setPending(true);
+    setError(null);
+    try {
+      const body: Record<string, unknown> = {
+        name: name.trim(),
+        goal: goal.trim(),
+        background: background.trim(),
+        expected_outcome: expectedOutcome.trim(),
+        constraints: constraints.trim(),
+        team_id: teamId,
+        workspace_path: workspacePath.trim(),
+        guardrails: guardrails.trim(),
+        init_git: initGit,
+      };
+      if (budgetValue !== undefined) body.budget_limit_usd = budgetValue;
+
+      const res = await api.post<{ project?: { id?: string; name?: string } }>('/api/projects', body);
+      const id = res?.project?.id;
+      if (!id) {
+        throw new Error('服务端未返回新项目 ID');
+      }
+      toast(`项目「${res.project?.name || name.trim()}」已创建，团队助理开始工作`);
+      onCreated(id);
+    } catch (err) {
+      setError(errorMessage(err));
+      setPending(false);
+    }
+  };
+
+  const filledTag = (key: string) =>
+    aiFilled.includes(key) ? (
+      <span className="ai-filled-tag">
+        <Icon name="sparkles" size={11} /> Domo 已填
+      </span>
+    ) : null;
+
+  return (
+    <Modal
+      title="新建项目"
+      subtitle="说出你的想法让 Domo 帮你填，或者逐项补充：目标、约束、工作区与要服务的团队"
+      size="lg"
+      onClose={() => {
+        if (!pickerOpen && !pending && !aiFilling) onClose();
+      }}
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={closeModal} disabled={pending}>
+            取消
+          </button>
+          <button
+            type="submit"
+            form="create-project-form"
+            className="btn btn-primary"
+            disabled={pending || teams.length === 0 || aiFilling}
+          >
+            {pending ? <Spinner size={14} /> : <Icon name="sparkles" size={15} />}
+            {pending ? '正在创建并唤醒团队…' : '创建项目'}
+          </button>
+        </>
+      }
+    >
+      {teams.length === 0 ? (
+        <div className="inline-notice warn">
+          <Icon name="alert" size={16} />
+          <div>
+            还没有可用于执行项目的团队。请先创建一支团队（至少包含团队助理），再回来新建项目。
+            <div className="inline-notice-action">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigate('/teams/new')}>
+                <Icon name="plus" size={14} /> 去创建团队
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      <div className={cx('domo-fill-panel', speech.listening && 'is-listening', aiFilling && 'is-thinking')}>
+        <div className="domo-fill-head">
+          <DomoAvatar size={40} active={aiFilling || speech.listening} listening={speech.listening} />
+          <div className="domo-fill-text">
+            <div className="domo-fill-title">直接说想法，让 Domo 帮你填写</div>
+            <div className="domo-fill-sub">
+              例如：“做一个官网首页改版项目，目标两周内提升留资转化，用产品迭代小组，预算 5 美元，发布前必须让我确认。”
+            </div>
+          </div>
+        </div>
+        <div className="domo-fill-input-row">
+          <textarea
+            className="textarea domo-fill-input"
+            rows={2}
+            value={voiceText}
+            onChange={(e) => setVoiceText(e.target.value)}
+            readOnly={speech.listening}
+            placeholder={
+              speech.listening
+                ? '正在聆听…说完后点击麦克风停止，Domo 会自动填写下面的表单'
+                : '点击麦克风说出项目想法，或在这里输入想法后点「让 Domo 填写」'
+            }
+          />
+          <div className="domo-fill-actions">
+            <button
+              type="button"
+              className={cx('voice-btn', speech.listening && 'is-listening')}
+              onClick={speech.toggle}
+              disabled={aiFilling || pending}
+              title={
+                speech.supported
+                  ? speech.listening
+                    ? '停止语音输入并让 Domo 填写'
+                    : '开始语音输入'
+                  : '当前浏览器不支持语音识别，可直接输入文字'
+              }
+              aria-label={speech.listening ? '停止语音输入' : '开始语音输入'}
+              aria-pressed={speech.listening}
+            >
+              <Icon name={speech.listening ? 'stop' : 'mic'} size={18} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-ai btn-sm"
+              onClick={() => void askDomo()}
+              disabled={aiFilling || pending || speech.listening || !voiceText.trim()}
+            >
+              {aiFilling ? <Spinner size={14} /> : <Icon name="sparkles" size={14} />}
+              {aiFilling ? 'Domo 正在整理…' : '让 Domo 填写'}
             </button>
           </div>
         </div>
-      ) : (
-        <div className="project-list">{renderProjectCards(visibleProjects, onOpen)}</div>
-      )}
-    </div>
-  );
-}
-
-function renderProjectCards(
-  projects: ProjectSummary[],
-  onOpen: (id: string) => void,
-) {
-  return projects.map((project) => (
-    <article
-      key={project.id}
-      className="project-card"
-      data-attention={project.attention_items.length > 0 || undefined}
-      onClick={() => onOpen(project.id)}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          if (event.key === " ") event.preventDefault();
-          onOpen(project.id);
-        }
-      }}
-    >
-      <div className="project-card-main">
-        <div className="project-card-title">
-          <h2>{project.name}</h2>
-        </div>
-        <div className="project-card-badges">
-          <StageBadge stage={project.stage} />
-          <StatusBadge status={project.status} />
-          {project.attention_items[0] ? (
-            <Badge
-              tone={
-                project.attention_items[0].kind === "failed" || project.attention_items[0].kind === "blocked"
-                  ? "danger"
-                  : "warn"
-              }
-            >
-              {PROJECT_ATTENTION_LABELS[project.attention_items[0].kind]}
-            </Badge>
-          ) : null}
-          {project.merged_at ? (
-            <Badge
-              tone="success"
-              title={`已合入 ${project.base_branch}：${formatTime(project.merged_at)}`}
-            >
-              已合入 {project.merged_commit?.slice(0, 7) ?? ""}
-            </Badge>
-          ) : null}
-        </div>
-        <p className="goal-line">{project.goal || "尚未输入项目目标"}</p>
-        {project.blocked_reason ? (
-          <p className="blocked-line">
-            {project.status === "blocked" ? "阻塞" : "等待"}：{project.blocked_reason}
-          </p>
+        {speech.listening ? (
+          <div className="domo-fill-status">正在聆听…说完后点击麦克风停止，Domo 会自动整理并填写表单。</div>
         ) : null}
-        <div className="meta-line">
-          <span className="project-path" title={project.repo_path}>{project.workspace_type === "plain" ? "目录" : "Git"} · {project.repo_path}</span>
-          {project.workspace_type === "plain" ? (
-            <span>普通工作区 · 串行推进</span>
-          ) : (
+        {aiFilling ? (
+          <div className="domo-fill-status">Domo 正在理解你的想法并填写表单，可能需要几秒钟…</div>
+        ) : null}
+        {speech.error ? <ErrorBanner message={speech.error} onClose={speech.clearError} /> : null}
+        {aiError ? <ErrorBanner message={aiError} onClose={() => setAiError(null)} /> : null}
+        {!speech.supported && !speech.error ? (
+          <div className="domo-fill-hint">
+            当前浏览器不支持语音识别，可以直接在上面的输入框里打字，再点「让 Domo 填写」。推荐使用 Chrome / Edge 体验语音输入。
+          </div>
+        ) : null}
+        {aiReply ? (
+          <div className="domo-fill-reply">
+            <DomoAvatar size={26} />
+            <div className="domo-fill-reply-text">
+              <strong>Domo：</strong>
+              {aiReply}
+            </div>
+            <button type="button" className="icon-btn icon-btn-sm" onClick={() => setAiReply(null)} title="关闭">
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        ) : null}
+      </div>
+
+      <form id="create-project-form" className="form-grid" onSubmit={submit}>
+        <div className="form-section-title">目标与背景</div>
+        <div className="field field-full">
+          <label htmlFor="cp-name">
+            项目名称 * {filledTag('name')}
+          </label>
+          <input
+            id="cp-name"
+            className={cx('input', aiFilled.includes('name') && 'is-ai-filled')}
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              markEdited('name');
+            }}
+            placeholder="例如：官网首页改版"
+            data-autofocus
+            maxLength={120}
+          />
+        </div>
+        <div className="field field-full">
+          <label htmlFor="cp-goal">
+            项目目标 * {filledTag('goal')}
+          </label>
+          <textarea
+            id="cp-goal"
+            className={cx('textarea', aiFilled.includes('goal') && 'is-ai-filled')}
+            rows={2}
+            value={goal}
+            onChange={(e) => {
+              setGoal(e.target.value);
+              markEdited('goal');
+            }}
+            placeholder="用一两句话说明这次要达成什么结果，例如：在两周内完成官网首页改版，提升访客对核心产品的理解与留资转化。"
+          />
+        </div>
+        <div className="field field-full">
+          <label htmlFor="cp-bg">
+            背景说明 {filledTag('background')}
+          </label>
+          <textarea
+            id="cp-bg"
+            className={cx('textarea', aiFilled.includes('background') && 'is-ai-filled')}
+            rows={3}
+            value={background}
+            onChange={(e) => {
+              setBackground(e.target.value);
+              markEdited('background');
+            }}
+            placeholder="当前情况、已有资料、为什么现在要做（可选）"
+          />
+        </div>
+        <div className="field field-full">
+          <label htmlFor="cp-outcome">
+            期望成果 {filledTag('expected_outcome')}
+          </label>
+          <textarea
+            id="cp-outcome"
+            className={cx('textarea', aiFilled.includes('expected_outcome') && 'is-ai-filled')}
+            rows={2}
+            value={expectedOutcome}
+            onChange={(e) => {
+              setExpectedOutcome(e.target.value);
+              markEdited('expected_outcome');
+            }}
+            placeholder="希望团队交付哪些具体成果，例如：改版方案、可预览的 HTML 原型、上线检查清单（可选）"
+          />
+        </div>
+        <div className="field field-full">
+          <label htmlFor="cp-constraints">
+            约束条件 {filledTag('constraints')}
+          </label>
+          <textarea
+            id="cp-constraints"
+            className={cx('textarea', aiFilled.includes('constraints') && 'is-ai-filled')}
+            rows={2}
+            value={constraints}
+            onChange={(e) => {
+              setConstraints(e.target.value);
+              markEdited('constraints');
+            }}
+            placeholder="时间、预算、技术栈、品牌规范等限制（可选）"
+          />
+        </div>
+
+        <div className="form-section-title">执行团队与工作区</div>
+        <div className="field field-full">
+          <label htmlFor="cp-team">
+            执行团队 * {filledTag('team_id')}
+          </label>
+          <select
+            id="cp-team"
+            className={cx('select', aiFilled.includes('team_id') && 'is-ai-filled')}
+            value={teamId}
+            onChange={(e) => {
+              setTeamId(e.target.value);
+              markEdited('team_id');
+            }}
+            disabled={teams.length === 0}
+          >
+            {teams.length === 0 ? <option value="">暂无可选团队</option> : null}
+            {teams.some((t) => t.id === teamId) ? null : <option value={teamId}>{teamId ? '指定团队（正在加载…）' : '请选择团队'}</option>}
+            {teams.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}（v{t.revision} · {t.roles?.length ?? 0} 个角色）
+              </option>
+            ))}
+          </select>
+          {selectedTeam ? (
+            <div className="hint">
+              项目将绑定该团队当前的 v{selectedTeam.revision} 快照；之后团队更新不会自动影响项目，可在项目内手动「更新团队」。
+              {selectedTeam.description ? ` ${selectedTeam.description}` : ''}
+            </div>
+          ) : null}
+        </div>
+        <div className="field field-full">
+          <label htmlFor="cp-workspace">
+            工作区路径 * {filledTag('workspace_path')}
+          </label>
+          <div className="workspace-pick-row">
+            <div
+              id="cp-workspace"
+              className={cx(
+                'workspace-pick-display',
+                !workspacePath && 'is-empty',
+                aiFilled.includes('workspace_path') && 'is-ai-filled',
+              )}
+              title={workspacePath || '尚未选择工作区文件夹'}
+            >
+              <Icon name="folder" size={15} />
+              <span className="workspace-pick-path">{workspacePath || '尚未选择工作区文件夹'}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setPickerOpen(true)}
+              disabled={pending}
+            >
+              <Icon name="folder" size={15} />
+              选择文件夹…
+            </button>
+          </div>
+          <div className="hint">必选。点击「选择文件夹」在弹出的目录选择器里挑选本机文件夹，团队的文件与产物会读写到该目录。</div>
+        </div>
+        <div className="field field-full">
+          <label className="checkbox-row" htmlFor="cp-git">
+            <input id="cp-git" type="checkbox" checked={initGit} onChange={(e) => setInitGit(e.target.checked)} />
             <span>
-              {project.base_branch} → {project.branch}
+              <span className="checkbox-title">初始化 Git 仓库</span>
+              <span className="checkbox-hint">若工作区尚未是 Git 仓库，则自动执行 git init，便于追踪变更与交付。</span>
             </span>
-          )}
-          <span>更新于 {formatTime(project.updated_at)}</span>
+          </label>
         </div>
-      </div>
-      <div className="project-card-side">
-        <div className="project-progress-label"><span>任务进度</span><Icon name="arrow" /></div>
-        <Progress
-          total={project.task_total}
-          completed={project.task_completed}
-        />
-      </div>
-    </article>
-  ));
-}
 
-interface FilterBarProps {
-  projects: ProjectSummary[];
-  filters: ProjectFilters;
-  onToggleAttention: () => void;
-  onToggleStage: (stage: ProjectStageFilter) => void;
-  onToggleStatus: (status: ProjectStatusFilter) => void;
-  onReset: () => void;
-}
-
-function FilterBar({ projects, filters, onToggleAttention, onToggleStage, onToggleStatus, onReset }: FilterBarProps) {
-  const allActive = !isProjectFilterActive(filters);
-  return (
-    <div className="filter-bar" role="group" aria-label="项目筛选">
-      <div className="filter-group">
-        <span className="filter-group-label">视角</span>
-        <FilterTag
-          label="待我处理"
-          count={countProjectAttention(projects)}
-          active={filters.attentionOnly}
-          onClick={onToggleAttention}
-        />
-      </div>
-      <details className="advanced-filters" open={filters.stages.length > 0 || filters.statuses.length > 0 || undefined}>
-        <summary>更多筛选{filters.stages.length + filters.statuses.length > 0 ? `（${filters.stages.length + filters.statuses.length}）` : ""}</summary>
-        <div className="advanced-filter-body">
-          <div className="filter-group">
-            <span className="filter-group-label">阶段</span>
-            {PROJECT_STAGES.map((stage) => (
-              <FilterTag
-                key={stage}
-                label={stageLabel(stage)}
-                count={countProjectStage(projects, stage)}
-                active={filters.stages.includes(stage)}
-                onClick={() => onToggleStage(stage)}
-              />
-            ))}
-          </div>
-          <div className="filter-group">
-            <span className="filter-group-label">状态</span>
-            {PROJECT_STATUSES.map((status) => (
-              <FilterTag
-                key={status}
-                label={projectStatusLabel(status) ?? status}
-                count={countProjectStatus(projects, status)}
-                active={filters.statuses.includes(status)}
-                onClick={() => onToggleStatus(status)}
-              />
-            ))}
-          </div>
+        <div className="form-section-title">边界与预算</div>
+        <div className="field field-full">
+          <label htmlFor="cp-guardrails">
+            把关规则（授权边界） {filledTag('guardrails')}
+          </label>
+          <textarea
+            id="cp-guardrails"
+            className={cx('textarea', aiFilled.includes('guardrails') && 'is-ai-filled')}
+            rows={4}
+            value={guardrails}
+            onChange={(e) => {
+              setGuardrails(e.target.value);
+              markEdited('guardrails');
+            }}
+            placeholder={
+              '例如：\n· 方案定稿前必须先让我确认；\n· 涉及数据库变更、对外发布、删除数据或任何付费操作必须征得我同意；\n· 预算使用超过 80% 时停下来问我；\n· 普通的技术实现细节你们可以自己决定，不用问我。'
+            }
+          />
+          <div className="hint">团队助理会把这些要求记录为项目的把关规则，并在触发时向你发出决策请求。之后也可以随时通过对话或「设置」修改。</div>
         </div>
-      </details>
-      {allActive ? null : (
-        <button className="filter-reset" onClick={onReset}>
-          重置筛选
-        </button>
-      )}
-    </div>
-  );
-}
+        <div className="field">
+          <label htmlFor="cp-budget">
+            预算上限（USD，可选） {filledTag('budget_limit_usd')}
+          </label>
+          <input
+            id="cp-budget"
+            className={cx('input', aiFilled.includes('budget_limit_usd') && 'is-ai-filled')}
+            type="number"
+            min="0"
+            step="0.01"
+            inputMode="decimal"
+            value={budget}
+            onChange={(e) => {
+              setBudget(e.target.value);
+              markEdited('budget_limit_usd');
+            }}
+            placeholder="例如 5；留空表示不设上限"
+          />
+          <div className="hint">按模型调用费用累计，达到上限前团队会向你请示。</div>
+        </div>
+      </form>
 
-function FilterTag({
-  label,
-  count,
-  active,
-  onClick,
-}: {
-  label: string;
-  count: number;
-  active: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <button
-      className={`filter-tag${active ? " active" : ""}`}
-      aria-pressed={active}
-      onClick={onClick}
-    >
-      {label}
-      <span className="filter-tag-count">{count}</span>
-    </button>
+      {error ? <ErrorBanner message={error} /> : null}
+
+      {pickerOpen ? (
+        <DirectoryPicker
+          initialPath={workspacePath || ''}
+          onSelect={(path) => {
+            setWorkspacePath(path);
+            markEdited('workspace_path');
+            setPickerOpen(false);
+          }}
+          onClose={() => setPickerOpen(false)}
+        />
+      ) : null}
+    </Modal>
   );
 }

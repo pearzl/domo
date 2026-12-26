@@ -1,367 +1,94 @@
-import type {
-  Agent,
-  AgentInput,
-  ArbitrationContext,
-  ArchivePreview,
-  AuditEvent,
-  CreateProjectInput,
-  DefaultTeamPool,
-  Health,
-  JobActivity,
-  JobDetail,
-  JobHistory,
-  ProjectAgentPool,
-  ProjectArchiveRefs,
-  ProjectDetail,
-  ProjectSummary,
-  Role,
-  Task,
-  TaskAgentPool,
-  UsageReport,
-  VerificationHistory,
-} from "./types";
+// 轻量 API 客户端：所有请求走同源 /api，失败时抛出带后端 error 文案的 ApiError。
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
-    },
-  });
-  if (!response.ok) {
-    let message = `请求失败 (${response.status})`;
-    try {
-      const body = (await response.json()) as { error?: string };
-      if (body.error) message = body.error;
-    } catch {
-      // Keep the status-based message.
-    }
-    throw new Error(message);
+export class ApiError extends Error {
+  status: number;
+  body: unknown;
+
+  constructor(message: string, status: number, body: unknown) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.body = body;
   }
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+}
+
+/** 把任意异常转换为适合展示给用户的中文/后端文案 */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error) {
+    if (err.name === 'AbortError') return '请求已取消';
+    const msg = err.message || '';
+    if (!msg || /failed to fetch|networkerror|load failed|fetch/i.test(msg)) {
+      return '无法连接本地服务，请确认 DOMO 服务已启动';
+    }
+    return msg;
+  }
+  if (typeof err === 'string' && err.trim()) return err;
+  return '操作失败，请稍后重试';
+}
+
+function extractError(parsed: unknown, status: number): string {
+  if (parsed && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>;
+    if (typeof rec.error === 'string' && rec.error.trim()) return rec.error.trim();
+    if (rec.error && typeof rec.error === 'object') {
+      const nested = rec.error as Record<string, unknown>;
+      if (typeof nested.message === 'string' && nested.message.trim()) return nested.message.trim();
+    }
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.trim();
+  }
+  if (typeof parsed === 'string' && parsed.trim() && parsed.length < 300) return parsed.trim();
+  if (status === 404) return '请求的资源不存在（404）';
+  if (status === 401 || status === 403) return '没有权限执行该操作';
+  if (status >= 500) return `本地服务出错（${status}）`;
+  return `请求失败（${status}）`;
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  let payload: string | undefined;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+
+  let res: Response;
+  try {
+    // 兼容调用方传 "/agents" 或 "/api/agents" 两种写法
+    const clean = path.startsWith('/api/') ? path.slice(4) : path === '/api' ? '' : path;
+    const full = clean.startsWith('/') ? `/api${clean}` : `/api/${clean}`;
+    res = await fetch(full, { method, headers, body: payload, signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') throw err;
+    throw new ApiError('无法连接本地服务，请确认 DOMO 服务已启动', 0, null);
+  }
+
+  let text = '';
+  try {
+    text = await res.text();
+  } catch {
+    text = '';
+  }
+
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!res.ok) {
+    throw new ApiError(extractError(parsed, res.status), res.status, parsed);
+  }
+  if (res.status === 204) return undefined as T;
+  return parsed as T;
 }
 
 export const api = {
-  health: () => request<Health>("/api/health"),
-  listProjects: () => request<ProjectSummary[]>("/api/projects"),
-  createProject: (input: CreateProjectInput) =>
-    request<ProjectDetail>("/api/projects", {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
-  getProject: (id: string) => request<ProjectDetail>(`/api/projects/${id}`),
-  setProjectLimits: (id: string, limits: NonNullable<ProjectDetail["delivery"]>["limits"]) =>
-    request<{ ok: boolean }>(`/api/projects/${id}/limits`, {
-      method: "PUT", body: JSON.stringify(limits),
-    }),
-  getProjectAgents: (id: string) =>
-    request<ProjectAgentPool>(`/api/projects/${id}/agents`),
-  getDefaultTeam: () => request<DefaultTeamPool>("/api/team/default"),
-  updateDefaultTeamAgent: (
-    role: Role,
-    agentId: string,
-    input: { enabled?: boolean; direction?: "up" | "down"; position?: number },
-  ) =>
-    request<DefaultTeamPool>(`/api/team/default/${role}/${agentId}`, {
-      method: "PATCH",
-      body: JSON.stringify(input),
-    }),
-  updateProjectAgent: (
-    id: string,
-    role: Role,
-    agentId: string,
-    input: { enabled?: boolean; direction?: "up" | "down"; position?: number },
-  ) =>
-    request<ProjectAgentPool>(`/api/projects/${id}/agents/${role}/${agentId}`, {
-      method: "PATCH",
-      body: JSON.stringify(input),
-    }),
-  getTaskVerifications: (projectId: string, taskId: string) =>
-    request<VerificationHistory>(
-      `/api/projects/${projectId}/tasks/${taskId}/verifications`,
-      { cache: "no-store" },
-    ),
-  getTaskAgentPool: (projectId: string, taskId: string) =>
-    request<TaskAgentPool>(`/api/projects/${projectId}/tasks/${taskId}/agents`),
-  updateTaskAgent: (
-    projectId: string,
-    taskId: string,
-    role: Role,
-    agentId: string,
-    input: { enabled?: boolean; direction?: "up" | "down"; position?: number },
-  ) =>
-    request<TaskAgentPool>(
-      `/api/projects/${projectId}/tasks/${taskId}/agents/${role}/${agentId}`,
-      {
-        method: "PATCH",
-        body: JSON.stringify(input),
-      },
-    ),
-  postAnalysisMessage: (
-    id: string,
-    message: string,
-    confirmMode?: "manual" | "auto",
-  ) =>
-    request<ProjectDetail>(`/api/projects/${id}/analysis/messages`, {
-      method: "POST",
-      body: JSON.stringify({
-        message,
-        confirm_mode: confirmMode ?? null,
-      }),
-    }),
-   confirmAnalysis: (id: string, proposal: ProjectDetail["proposal"]) =>
-    request<ProjectDetail>(`/api/projects/${id}/analysis/confirm`, {
-      method: "POST",
-      body: JSON.stringify({ proposal }),
-    }),
-  updateAnalysisPolicy: (id: string, mode: "manual" | "auto") =>
-    request<ProjectDetail>(`/api/projects/${id}/analysis/policy`, {
-      method: "PATCH",
-      body: JSON.stringify({ mode }),
-    }),
-  getJobOutput: (id: string) =>
-    request<{
-      stdout: string;
-      stderr: string;
-      pid: number | null;
-      running: boolean;
-    }>(`/api/jobs/${id}/output`, { cache: "no-store" }),
-  getJobActivity: (id: string) =>
-    request<JobActivity>(`/api/jobs/${id}/activity`, { cache: "no-store" }),
-  pauseProject: (id: string, force = false) =>
-    request<{ ok: boolean; forced: boolean }>(`/api/projects/${id}/pause`, {
-      method: "POST",
-      body: JSON.stringify({ force }),
-    }),
-  resumeProject: (id: string) =>
-    request<{ ok: boolean }>(`/api/projects/${id}/resume`, {
-      method: "POST",
-      body: JSON.stringify({}),
-    }),
-  archiveProject: (id: string, force = false) =>
-    request<{ ok: boolean }>(
-      `/api/projects/${id}/archive${force ? "?force=true" : ""}`,
-      { method: "POST" },
-    ),
-  getArchivePreview: (id: string) =>
-    request<ArchivePreview>(`/api/projects/${id}/archive`),
-  getProjectArchiveRefs: (id: string) =>
-    request<ProjectArchiveRefs>(`/api/projects/${id}/archive-refs`),
-  pauseTask: (projectId: string, taskId: string, force = false) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/pause`,
-      { method: "POST", body: JSON.stringify({ force }) },
-    ),
-  resumeTask: (projectId: string, taskId: string) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/resume`,
-      { method: "POST", body: JSON.stringify({}) },
-    ),
-  reorderTaskQueue: (
-    projectId: string,
-    taskId: string,
-    direction: "up" | "down",
-  ) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/queue`,
-      { method: "PATCH", body: JSON.stringify({ direction }) },
-    ),
-  retryJob: (id: string) =>
-    request<ProjectDetail>(`/api/jobs/${id}/continue`, { method: "POST" }),
-  restartJob: (id: string) =>
-    request<ProjectDetail>(`/api/jobs/${id}/restart`, { method: "POST" }),
-  retryTask: (projectId: string, taskId: string) =>
-    request<{ ok: boolean }>(
-      `/api/projects/${projectId}/tasks/${taskId}/retry`,
-      { method: "POST" },
-    ),
-  saveTaskGuidance: (projectId: string, taskId: string, guidance: string) =>
-    request<Task>(
-      `/api/projects/${projectId}/tasks/${taskId}/guidance`,
-      {
-        method: "POST",
-        body: JSON.stringify({ guidance }),
-      },
-    ),
-  setTaskMilestone: (projectId: string, taskId: string, milestone: boolean) =>
-    request<Task>(`/api/projects/${projectId}/tasks/${taskId}/milestone`, {
-      method: "POST",
-      body: JSON.stringify({ milestone }),
-    }),
-  acceptMilestone: (projectId: string, taskId: string, reason?: string) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/milestone/accept`,
-      {
-        method: "POST",
-        body: JSON.stringify({ reason: reason || null }),
-      },
-    ),
-  rejectMilestone: (
-    projectId: string,
-    taskId: string,
-    reason: string,
-    guidance?: string,
-    action: "retry" | "replan" = "retry",
-  ) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/milestone/reject`,
-      {
-        method: "POST",
-        body: JSON.stringify({ reason, guidance: guidance || null, action }),
-      },
-    ),
-  getTaskArbitration: (projectId: string, taskId: string) =>
-    request<ArbitrationContext>(
-      `/api/projects/${projectId}/tasks/${taskId}/arbitration`,
-    ),
-  submitTaskArbitration: (
-    projectId: string,
-    taskId: string,
-    input: { action: "retry" | "switch_agent" | "guide"; agent_id?: string; guidance?: string; risk_confirmed?: boolean },
-  ) =>
-    request<ProjectDetail>(
-      `/api/projects/${projectId}/tasks/${taskId}/arbitration`,
-      {
-        method: "POST",
-        body: JSON.stringify(input),
-      },
-    ),
-  replanProject: (id: string, reason: string) =>
-    request<ProjectDetail>(`/api/projects/${id}/replan`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    }),
-  retryProjectAcceptance: (id: string) =>
-    request<{ ok: boolean }>(`/api/projects/${id}/acceptance/retry`, { method: "POST" }),
-  abandonReplan: (id: string) =>
-    request<ProjectDetail>(`/api/projects/${id}/replan/abandon`, {
-      method: "POST",
-    }),
-  updateProjectGoal: (id: string, goal: string) =>
-    request<ProjectDetail>(`/api/projects/${id}/goal`, {
-      method: "POST",
-      body: JSON.stringify({ goal }),
-    }),
-  submitReport: (
-    id: string,
-    action: "accept" | "reject" | "replan" | "comment",
-    feedback?: string,
-  ) =>
-    request<{ ok: boolean; action: string }>(`/api/projects/${id}/report`, {
-      method: "POST",
-      body: JSON.stringify({ action, feedback: feedback || null }),
-    }),
-  mergeProject: (id: string) =>
-    request<{
-      status: "merged" | "up_to_date";
-      message: string;
-      merged_at: string;
-      merged_commit: string;
-      project: ProjectDetail;
-    }>(`/api/projects/${id}/merge`, { method: "POST" }),
-  getJob: (id: string) =>
-    request<JobDetail>(`/api/jobs/${id}`, { cache: "no-store" }),
-  getJobHistory: (id: string) =>
-    request<JobHistory>(`/api/jobs/${encodeURIComponent(id)}/history`, {
-      cache: "no-store",
-    }),
-  listEvents: (projectId?: string, after?: number) => {
-    const params = new URLSearchParams();
-    if (projectId) params.set("project_id", projectId);
-    if (after) params.set("after", String(after));
-    return request<AuditEvent[]>(`/api/events?${params.toString()}`);
-  },
-  getEvent: (id: number) => request<AuditEvent>(`/api/events/${id}`),
-  listAgents: () => request<Agent[]>("/api/agents"),
-  createAgent: (input: AgentInput) =>
-    request<Agent>("/api/agents", {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
-  updateAgent: (id: string, input: Partial<AgentInput>) =>
-    request<Agent>(`/api/agents/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify(input),
-    }),
-  deleteAgent: (id: string) =>
-    request<void>(`/api/agents/${id}`, { method: "DELETE" }),
-  resetAgentUsage: (id: string) =>
-    request<Agent>(`/api/agents/${id}/usage/reset`, { method: "POST" }),
-  getUsage: (params: {
-    project_id?: string;
-    agent_id?: string;
-    role?: string;
-    from?: string;
-    to?: string;
-    group_by?: "project" | "agent" | "role" | "task" | "model" | "none";
-  }) => {
-    const search = new URLSearchParams();
-    Object.entries(params).forEach(([key, value]) => {
-      if (value) search.set(key, value);
-    });
-    return request<UsageReport>(`/api/usage?${search.toString()}`);
-  },
+  get: <T>(path: string, signal?: AbortSignal): Promise<T> => request<T>('GET', path, undefined, signal),
+  post: <T = unknown>(path: string, body: unknown = {}): Promise<T> => request<T>('POST', path, body),
+  patch: <T = unknown>(path: string, body: unknown): Promise<T> => request<T>('PATCH', path, body),
+  del: <T = { ok: boolean }>(path: string): Promise<T> => request<T>('DELETE', path),
 };
-
-interface EventSubscription {
-  onEvent: () => void;
-  onStatus?: (connected: boolean) => void;
-  projectId?: string;
-  timer?: ReturnType<typeof setTimeout>;
-}
-
-const eventSubscriptions = new Set<EventSubscription>();
-let eventSource: EventSource | null = null;
-let eventsConnected = false;
-
-/** 同一页面共享连接，项目事件按 ID 过滤，短时间事件合并为一次刷新。 */
-export function subscribeEvents(
-  onEvent: () => void,
-  onStatus?: (connected: boolean) => void,
-  projectId?: string,
-): () => void {
-  if (typeof EventSource === "undefined") return () => undefined;
-  const subscription: EventSubscription = { onEvent, onStatus, projectId };
-  eventSubscriptions.add(subscription);
-  onStatus?.(eventsConnected);
-  if (!eventSource) {
-    eventSource = new EventSource("/api/events/stream");
-    const status = (connected: boolean) => {
-      eventsConnected = connected;
-      for (const item of eventSubscriptions) item.onStatus?.(connected);
-    };
-    eventSource.onopen = () => status(true);
-    eventSource.onerror = () => status(false);
-    eventSource.onmessage = (event) => {
-      let projectId: string | null;
-      try {
-        projectId = (JSON.parse(event.data) as AuditEvent).project_id;
-      } catch {
-        return;
-      }
-      for (const item of eventSubscriptions) {
-        if (item.projectId && projectId && item.projectId !== projectId) continue;
-        if (item.timer !== undefined) continue;
-        item.timer = setTimeout(() => {
-          item.timer = undefined;
-          item.onEvent();
-        }, 100);
-      }
-    };
-  }
-  return () => {
-    if (subscription.timer !== undefined) clearTimeout(subscription.timer);
-    eventSubscriptions.delete(subscription);
-    if (eventSubscriptions.size === 0) {
-      eventSource?.close();
-      eventSource = null;
-      eventsConnected = false;
-    }
-  };
-}
-
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}

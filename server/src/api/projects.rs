@@ -1,695 +1,567 @@
-//! 项目、项目 Agent 池与任务 Agent 池相关的 HTTP handler。
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::Command;
 
 use axum::extract::{Path, State};
 use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-use crate::domain::{self, now, short_id};
-use crate::events::emit;
-use crate::git;
-use crate::models::*;
-use crate::paths;
-use crate::replan;
+use super::{cancel_member_token, cancel_project_tokens, decorate_project, git_info, ok, ApiError, ApiResult};
+use crate::api::teams::team_json;
+use crate::collab;
+use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Memory, Message, Project, Team, WorkItem};
 use crate::state::AppState;
 
-use super::agents::validate_role;
-use super::detail::load_detail;
-use super::helpers::{load_project_task, plan_role_reorder, require_project, role_label};
-use super::ApiError;
-
-pub(super) async fn list_projects(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<ProjectSummary>>, ApiError> {
-    let rows = sqlx::query_as::<_, ProjectRow>(
-        "SELECT * FROM projects ORDER BY updated_at DESC, created_at DESC",
-    )
-    .fetch_all(&state.db)
-    .await?;
-    let mut projects = Vec::new();
-    for row in rows {
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND COALESCE(status, '') != ?",
-        )
-        .bind(&row.id)
-        .bind(STATUS_CANCELED)
-        .fetch_one(&state.db)
-        .await?;
-        let completed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM tasks WHERE project_id = ? AND stage = 'completed'",
-        )
-        .bind(&row.id)
-        .fetch_one(&state.db)
-        .await?;
-        let merged_into_base = row.is_git()
-            && (row.merged_at.is_some() || super::detail::project_merged_into_base(&row).await);
-        projects.push(ProjectSummary {
-            attention_items: crate::attention::items(&state.db, &row, merged_into_base).await?,
-            id: row.id,
-            name: row.name,
-            goal: row.goal,
-            repo_path: row.repo_path,
-            base_branch: row.base_branch,
-            branch: row.branch,
-            workspace_type: row.workspace_type,
-            stage: row.stage,
-            status: row.status,
-            blocked_reason: row.blocked_reason,
-            task_total: total,
-            task_completed: completed,
-            replan_reason: row.replan_reason,
-            replan_source: row.replan_source,
-            confirm_mode: row.confirm_mode,
-            merged_at: row.merged_at,
-            merged_commit: row.merged_commit,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        });
-    }
-    Ok(Json(projects))
+fn sval(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
-pub(super) async fn create_project(
+fn opt_sval(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn list_value(value: Option<&Value>) -> Value {
+    match value {
+        Some(Value::Array(items)) => {
+            json!(items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect::<Vec<_>>())
+        }
+        Some(Value::String(text)) => json!(text
+            .split(|c| c == ',' || c == '，' || c == '\n')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()),
+        _ => json!([]),
+    }
+}
+
+pub async fn sync_members_from_snapshot(
+    state: &AppState,
+    project_id: &str,
+    snapshot: &Value,
+    existing: &[Member],
+) -> Result<(), ApiError> {
+    let roles = snapshot
+        .get("roles")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if roles.is_empty() {
+        return Err(ApiError::bad("团队快照缺少角色配置"));
+    }
+    let has_assistant = roles.iter().any(|r| sval(r, "kind") == "assistant");
+    if !has_assistant {
+        return Err(ApiError::bad("团队缺少团队助理角色"));
+    }
+    let mut kept: HashSet<String> = HashSet::new();
+    for (idx, role) in roles.iter().enumerate() {
+        let mut role_key = sval(role, "role_key");
+        if role_key.trim().is_empty() {
+            role_key = format!("role_{}", idx + 1);
+        }
+        let mut kind = sval(role, "kind");
+        if kind.trim().is_empty() {
+            kind = if role_key == "assistant" { "assistant".into() } else { "role".into() };
+        }
+        let name = {
+            let n = sval(role, "name");
+            if n.trim().is_empty() { "成员".to_string() } else { n }
+        };
+        let title = {
+            let t = sval(role, "title");
+            if t.trim().is_empty() { name.clone() } else { t }
+        };
+        let team_role_id = opt_sval(role, "id");
+        let agent_profile_id = opt_sval(role, "agent_profile_id");
+        let model = sval(role, "model");
+        let skills = list_value(role.get("skills"));
+        let mcp = list_value(role.get("mcp"));
+        let sort_order = role
+            .get("sort_order")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(idx as i64);
+        let existing_member = existing.iter().find(|m| {
+            m.role_key == role_key || (kind == "assistant" && m.kind == "assistant")
+        });
+        if let Some(m) = existing_member {
+            sqlx::query(
+                "UPDATE project_members SET team_role_id = ?, role_key = ?, kind = ?, name = ?, title = ?, description = ?, responsibilities = ?, working_style = ?, agent_profile_id = ?, model = ?, skills = ?, mcp = ?, knowledge = ?, sort_order = ?, session_id = NULL WHERE id = ?",
+            )
+            .bind(&team_role_id)
+            .bind(&role_key)
+            .bind(&kind)
+            .bind(&name)
+            .bind(&title)
+            .bind(sval(role, "description"))
+            .bind(sval(role, "responsibilities"))
+            .bind(sval(role, "working_style"))
+            .bind(&agent_profile_id)
+            .bind(&model)
+            .bind(skills.to_string())
+            .bind(mcp.to_string())
+            .bind(sval(role, "knowledge"))
+            .bind(sort_order)
+            .bind(&m.id)
+            .execute(state.db())
+            .await?;
+            kept.insert(m.id.clone());
+        } else {
+            let new_member_id = new_id("mem");
+            let token = new_id("tok");
+            sqlx::query(
+                "INSERT INTO project_members (id, project_id, team_role_id, role_key, kind, name, title, description, responsibilities, working_style, agent_profile_id, model, skills, mcp, knowledge, status, current_work, session_id, token, sort_order, last_active_at, created_at, current_depth) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'idle', '', NULL, ?, ?, NULL, ?, 0)",
+            )
+            .bind(&new_member_id)
+            .bind(project_id)
+            .bind(&team_role_id)
+            .bind(&role_key)
+            .bind(&kind)
+            .bind(&name)
+            .bind(&title)
+            .bind(sval(role, "description"))
+            .bind(sval(role, "responsibilities"))
+            .bind(sval(role, "working_style"))
+            .bind(&agent_profile_id)
+            .bind(&model)
+            .bind(skills.to_string())
+            .bind(mcp.to_string())
+            .bind(sval(role, "knowledge"))
+            .bind(&token)
+            .bind(sort_order)
+            .bind(now())
+            .execute(state.db())
+            .await?;
+            kept.insert(new_member_id);
+        }
+    }
+    for m in existing {
+        if !kept.contains(&m.id) {
+            cancel_member_token(state, &m.id);
+            sqlx::query("UPDATE inbox SET status = 'cancelled' WHERE member_id = ? AND status = 'pending'")
+                .bind(&m.id)
+                .execute(state.db())
+                .await?;
+            sqlx::query("DELETE FROM project_members WHERE id = ?")
+                .bind(&m.id)
+                .execute(state.db())
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectCreate {
+    pub name: Option<String>,
+    pub goal: Option<String>,
+    pub background: Option<String>,
+    pub expected_outcome: Option<String>,
+    pub constraints: Option<String>,
+    pub team_id: Option<String>,
+    pub workspace_path: Option<String>,
+    pub guardrails: Option<String>,
+    pub budget_limit_usd: Option<f64>,
+    pub init_git: Option<bool>,
+}
+
+pub async fn list_projects(State(state): State<AppState>) -> ApiResult {
+    let projects = sqlx::query_as::<_, Project>(
+        "SELECT * FROM projects ORDER BY last_activity_at DESC, created_at DESC",
+    )
+    .fetch_all(state.db())
+    .await?;
+    let mut out = Vec::new();
+    for project in &projects {
+        out.push(decorate_project(&state, project).await);
+    }
+    ok(json!({ "projects": out }))
+}
+
+pub async fn create_project(
     State(state): State<AppState>,
-    Json(request): Json<CreateProjectRequest>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    let name = request.name.trim();
+    Json(input): Json<ProjectCreate>,
+) -> ApiResult {
+    let name = input.name.unwrap_or_default().trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad("项目名称不能为空"));
     }
-    let workspace_type = match request
-        .workspace_type
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        None | Some(WORKSPACE_GIT) => WORKSPACE_GIT,
-        Some(WORKSPACE_PLAIN) => WORKSPACE_PLAIN,
-        Some(other) => {
-            return Err(ApiError::bad(format!(
-                "未知工作区类型: {other}（可选 git 或 plain）"
-            )))
-        }
-    };
-    let confirm = match request
-        .confirm_mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        None | Some(CONFIRM_MANUAL) => CONFIRM_MANUAL,
-        Some(CONFIRM_AUTO) => CONFIRM_AUTO,
-        Some(other) => {
-            return Err(ApiError::bad(format!(
-                "未知方案确认方式: {other}（可选 manual 或 auto）"
-            )))
-        }
-    };
-    let goal = request
-        .goal
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let repo_input = crate::platform::expand_tilde(request.repo_path.trim());
-    if request.repo_path.trim().is_empty() {
-        return Err(ApiError::bad("工作区目录不能为空"));
-    }
-    // 创建与派发共用锁，目录检查和占用登记不能被另一创建请求穿插。
-    let _guard = state.schedule_lock.lock().await;
-    let project_id = domain::new_id("prj");
-    let workspace = paths::project_workspace(&state.cfg.workspace_root, &project_id);
-    let (repo, base, branch, repo_worktree) = if workspace_type == WORKSPACE_PLAIN {
-        // 普通工作区直接在用户选择的本地目录中推进，不要求、也不初始化 Git。
-        if repo_input.exists() {
-            if !repo_input.is_dir() {
-                return Err(ApiError::bad("本地目录不是一个目录"));
-            }
-        } else {
-            tokio::fs::create_dir_all(&repo_input)
-                .await
-                .map_err(|error| ApiError::bad(format!("创建本地目录失败: {error:#}")))?;
-        }
-        let repo = repo_input
-            .canonicalize()
-            .unwrap_or_else(|_| repo_input.clone());
-        let occupied: Vec<String> = sqlx::query_scalar(
-            "SELECT repo_path FROM projects WHERE workspace_type = 'plain' \
-             AND COALESCE(status, '') != 'archived'",
-        )
-        .fetch_all(&state.db)
-        .await?;
-        for path in occupied {
-            let other = std::path::PathBuf::from(path);
-            let other = other.canonicalize().unwrap_or(other);
-            if repo.starts_with(&other) || other.starts_with(&repo) {
-                return Err(ApiError::conflict(format!(
-                    "目录与未归档普通工作区 {} 重叠，请先归档原项目或选择独立目录",
-                    other.display()
-                )));
-            }
-        }
-        (repo, String::new(), String::new(), None)
-    } else {
-        if !repo_input.is_dir() {
-            return Err(ApiError::bad("仓库路径不存在"));
-        }
-        let repo = git::repo_root(&repo_input)
-            .await
-            .map_err(|error| ApiError::bad(format!("{error:#}")))?;
-        let base = match request.base_branch.as_deref().map(str::trim) {
-            Some(value) if !value.is_empty() => value.to_string(),
-            _ => git::current_branch(&repo)
-                .await
-                .map_err(|error| ApiError::bad(format!("{error:#}")))?,
-        };
-        git::validate_base(&repo, &base)
-            .await
-            .map_err(|error| ApiError::bad(format!("base 分支不可用: {error:#}")))?;
-        let branch = format!("domo/p-{}", short_id(&project_id));
-        if git::has_branch(&repo, &branch).await {
-            return Err(ApiError::bad(format!("分支 {branch} 已存在")));
-        }
-        let repo_worktree = paths::project_repo(&paths::project_checkouts(
-            &state.cfg.worktree_root,
-            &project_id,
-        ));
-        {
-            let _guard = state.git_lock.lock().await;
-            git::create_project_worktree(&repo, &base, &repo_worktree, &branch)
-                .await
-                .map_err(|error| ApiError::bad(format!("创建项目 worktree 失败: {error:#}")))?;
-        }
-        (repo, base, branch, Some(repo_worktree))
-    };
-    if let Err(error) = tokio::fs::create_dir_all(&workspace).await {
-        if let Some(worktree) = repo_worktree.as_deref() {
-            let _ = git::remove_worktree(&repo, worktree).await;
-        }
-        return Err(ApiError::bad(format!("创建项目目录失败: {error:#}")));
-    }
-    let timestamp = now();
-    let status = if goal.is_empty() {
-        STATUS_BLOCKED
-    } else {
-        STATUS_RUNNING
-    };
-    let blocked_reason = goal.is_empty().then_some("等待输入项目目标");
-    let result = sqlx::query(
-        "INSERT INTO projects (id, name, goal, repo_path, base_branch, branch, workspace, \
-         workspace_type, stage, status, blocked_reason, confirm_mode, \
-         created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&project_id)
-    .bind(name)
-    .bind(&goal)
-    .bind(repo.to_string_lossy().to_string())
-    .bind(&base)
-    .bind(&branch)
-    .bind(workspace.to_string_lossy().to_string())
-    .bind(workspace_type)
-    .bind(STAGE_ANALYSIS)
-    .bind(status)
-    .bind(blocked_reason)
-    .bind(confirm)
-    .bind(&timestamp)
-    .bind(&timestamp)
-    .execute(&state.db)
-    .await;
-    if let Err(error) = result {
-        if let Some(worktree) = repo_worktree.as_deref() {
-            let _ = git::remove_worktree(&repo, worktree).await;
-        }
-        let _ = crate::platform::remove_dir_all(&workspace).await;
-        return Err(error.into());
-    }
-    if !goal.is_empty() {
-        sqlx::query(
-            "INSERT INTO messages (id, project_id, role, content, created_at) \
-             VALUES (?, ?, 'user', ?, ?)",
-        )
-        .bind(domain::new_id("msg"))
-        .bind(&project_id)
-        .bind(&goal)
-        .bind(&timestamp)
-        .execute(&state.db)
-        .await?;
-    }
-    crate::db::ensure_project_agents(&state.db, &project_id).await?;
-    let created = require_project(&state, &project_id).await?;
-    crate::resources::shared_snapshot(&state, &created, None, None).await?;
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project_id),
-        None,
-        "project_created",
-        if workspace_type == WORKSPACE_PLAIN {
-            format!("项目创建，普通工作区 {}", repo.display())
-        } else if goal.is_empty() {
-            format!("项目创建，等待输入目标（base 分支 {base}）")
-        } else {
-            format!("项目创建（base 分支 {base}）")
-        },
-    )
-    .await;
-    state.notify_scheduler();
-    load_detail(&state, &project_id).await.map(Json)
-}
-
-pub(super) async fn get_project(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    load_detail(&state, &id).await.map(Json)
-}
-
-pub(super) async fn get_project_agents(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<ProjectAgentPool>, ApiError> {
-    require_project(&state, &id).await?;
-    let pool = crate::db::load_project_agent_pool(&state.db, &id).await?;
-    Ok(Json(pool))
-}
-
-pub(super) async fn update_project_agent(
-    State(state): State<AppState>,
-    Path((project_id, role, agent_id)): Path<(String, String, String)>,
-    Json(request): Json<ProjectAgentUpdateRequest>,
-) -> Result<Json<ProjectAgentPool>, ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    let project = require_project(&state, &project_id).await?;
-    if project.status.as_deref() == Some(STATUS_ARCHIVED) {
-        return Err(ApiError::bad("项目已归档"));
-    }
-    let role = validate_role(role.trim())?;
-    crate::db::ensure_project_agents(&state.db, &project_id).await?;
-    let lookup = sqlx::query_as::<_, ProjectAgentRow>(
-        "SELECT * FROM project_agents WHERE project_id = ? AND role = ? AND agent_id = ?",
-    )
-    .bind(&project_id)
-    .bind(&role)
-    .bind(&agent_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let current = match lookup {
-        Some(row) => row,
-        // position 调整要求条目必须在该角色下，此时按参数错误处理。
-        None if request.position.is_some() => {
-            return Err(ApiError::bad("项目 Agent 池中没有该 Agent"))
-        }
-        None => return Err(ApiError::not_found("项目 Agent 池中没有该 Agent")),
-    };
-    if let Some(position) = request.position {
-        move_project_agent_to(&state, &project_id, &role, &current.agent_id, position).await?;
-    }
-    if let Some(direction) = request.direction.as_deref().map(str::trim) {
-        if !matches!(direction, "up" | "down") {
-            return Err(ApiError::bad("direction 必须是 up 或 down"));
-        }
-        let target = if direction == "up" {
-            sqlx::query_as::<_, ProjectAgentRow>(
-                "SELECT * FROM project_agents WHERE project_id = ? AND role = ? \
-                 AND priority < ? ORDER BY priority DESC LIMIT 1",
-            )
-            .bind(&project_id)
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        } else {
-            sqlx::query_as::<_, ProjectAgentRow>(
-                "SELECT * FROM project_agents WHERE project_id = ? AND role = ? \
-                 AND priority > ? ORDER BY priority ASC LIMIT 1",
-            )
-            .bind(&project_id)
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        };
-        if let Some(target) = target {
-            let timestamp = now();
-            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-            sqlx::query(
-                "UPDATE project_agents SET priority = ?, updated_at = ? \
-                 WHERE project_id = ? AND role = ? AND agent_id = ?",
-            )
-            .bind(target.priority)
-            .bind(&timestamp)
-            .bind(&project_id)
-            .bind(&role)
-            .bind(&current.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE project_agents SET priority = ?, updated_at = ? \
-                 WHERE project_id = ? AND role = ? AND agent_id = ?",
-            )
-            .bind(current.priority)
-            .bind(&timestamp)
-            .bind(&project_id)
-            .bind(&role)
-            .bind(&target.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            crate::db::compact_project_pool(&state.db, &project_id, &role).await?;
-        }
-    }
-    if let Some(enabled) = request.enabled {
-        sqlx::query(
-            "UPDATE project_agents SET enabled = ?, updated_at = ? \
-             WHERE project_id = ? AND role = ? AND agent_id = ?",
-        )
-        .bind(if enabled { 1 } else { 0 })
-        .bind(now())
-        .bind(&project_id)
-        .bind(&role)
-        .bind(&current.agent_id)
-        .execute(&state.db)
-        .await?;
-    }
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project_id),
-        None,
-        "project_agents_updated",
-        format!(
-            "项目 Agent 池更新{}角色配置（{}）",
-            role_label(&role),
-            current.agent_id
-        ),
-    )
-    .await;
-    state.notify_scheduler();
-    crate::delivery::wake_configuration(&state.db, Some(&project_id)).await?;
-    let pool = crate::db::load_project_agent_pool(&state.db, &project_id).await?;
-    Ok(Json(pool))
-}
-
-/// 把项目池角色内指定 Agent 移动到 0 基目标位置，并在事务内把该角色优先级重排为 0..n-1。
-/// 其余角色的条目不参与本次重排。
-pub(super) async fn move_project_agent_to(
-    state: &AppState,
-    project_id: &str,
-    role: &str,
-    agent_id: &str,
-    position: i64,
-) -> Result<(), ApiError> {
-    let members: Vec<(String,)> = sqlx::query_as(
-        "SELECT agent_id FROM project_agents WHERE project_id = ? AND role = ? \
-         ORDER BY priority ASC, agent_id ASC",
-    )
-    .bind(project_id)
-    .bind(role)
-    .fetch_all(&state.db)
-    .await?;
-    let reordered = plan_role_reorder(members, "项目 Agent 池", agent_id, position)?;
-    let timestamp = now();
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    for (priority, id) in reordered.iter().enumerate() {
-        sqlx::query(
-            "UPDATE project_agents SET priority = ?, updated_at = ? \
-             WHERE project_id = ? AND role = ? AND agent_id = ?",
-        )
-        .bind(priority as i64)
-        .bind(&timestamp)
-        .bind(project_id)
-        .bind(role)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// 任务池只允许执行者与验收者两个角色；规划者始终使用项目池。
-pub(super) fn validate_task_pool_role(role: &str) -> Result<String, ApiError> {
-    match role {
-        ROLE_EXECUTOR | ROLE_VERIFIER => Ok(role.to_string()),
-        ROLE_PLANNER => Err(ApiError::bad("任务 Agent 池只有执行者与验收者两个角色")),
-        other => Err(ApiError::bad(format!("未知角色: {other}"))),
-    }
-}
-
-pub(super) fn ensure_task_pool_mutable(task: &TaskRow) -> Result<(), ApiError> {
-    if task.stage == TASK_STAGE_COMPLETED {
-        return Err(ApiError::bad("任务已完成，任务 Agent 池只读"));
-    }
-    if task.status.as_deref() == Some(STATUS_CANCELED) {
-        return Err(ApiError::bad("任务已取消，任务 Agent 池只读"));
-    }
-    Ok(())
-}
-
-pub(super) async fn get_task_agent_pool(
-    State(state): State<AppState>,
-    Path((project_id, task_id)): Path<(String, String)>,
-) -> Result<Json<TaskAgentPool>, ApiError> {
-    let task = load_project_task(&state, &project_id, &task_id).await?;
-    let pool = crate::db::load_task_agent_pool(&state.db, &project_id, &task.id).await?;
-    Ok(Json(pool))
-}
-
-pub(super) async fn update_task_agent(
-    State(state): State<AppState>,
-    Path((project_id, task_id, role, agent_id)): Path<(String, String, String, String)>,
-    Json(request): Json<ProjectAgentUpdateRequest>,
-) -> Result<Json<TaskAgentPool>, ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    let project = require_project(&state, &project_id).await?;
-    if project.status.as_deref() == Some(STATUS_ARCHIVED) {
-        return Err(ApiError::bad("项目已归档，任务 Agent 池只读"));
-    }
-    let task = load_project_task(&state, &project_id, &task_id).await?;
-    ensure_task_pool_mutable(&task)?;
-    let role = validate_task_pool_role(role.trim())?;
-    let current = sqlx::query_as::<_, TaskAgentRow>(
-        "SELECT * FROM task_agents WHERE task_id = ? AND role = ? AND agent_id = ?",
-    )
-    .bind(&task.id)
-    .bind(&role)
-    .bind(&agent_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let current = match current {
-        Some(row) => row,
-        // position 调整要求条目必须在该角色下，此时按参数错误处理。
-        None if request.position.is_some() => {
-            return Err(ApiError::bad("任务 Agent 池中没有该 Agent"))
-        }
-        None => return Err(ApiError::not_found("任务 Agent 池中没有该 Agent")),
-    };
-    if let Some(position) = request.position {
-        move_task_agent_to(&state, &task.id, &role, &current.agent_id, position).await?;
-    }
-    if let Some(direction) = request.direction.as_deref().map(str::trim) {
-        if !matches!(direction, "up" | "down") {
-            return Err(ApiError::bad("direction 必须是 up 或 down"));
-        }
-        let target = if direction == "up" {
-            sqlx::query_as::<_, TaskAgentRow>(
-                "SELECT * FROM task_agents WHERE task_id = ? AND role = ? \
-                 AND priority < ? ORDER BY priority DESC LIMIT 1",
-            )
-            .bind(&task.id)
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        } else {
-            sqlx::query_as::<_, TaskAgentRow>(
-                "SELECT * FROM task_agents WHERE task_id = ? AND role = ? \
-                 AND priority > ? ORDER BY priority ASC LIMIT 1",
-            )
-            .bind(&task.id)
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        };
-        if let Some(target) = target {
-            let timestamp = now();
-            let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-            sqlx::query(
-                "UPDATE task_agents SET priority = ?, updated_at = ? \
-                 WHERE task_id = ? AND role = ? AND agent_id = ?",
-            )
-            .bind(target.priority)
-            .bind(&timestamp)
-            .bind(&task.id)
-            .bind(&role)
-            .bind(&current.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE task_agents SET priority = ?, updated_at = ? \
-                 WHERE task_id = ? AND role = ? AND agent_id = ?",
-            )
-            .bind(current.priority)
-            .bind(&timestamp)
-            .bind(&task.id)
-            .bind(&role)
-            .bind(&target.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            crate::db::compact_task_pool(&state.db, &task.id, &role).await?;
-        }
-    }
-    if let Some(enabled) = request.enabled {
-        sqlx::query(
-            "UPDATE task_agents SET enabled = ?, updated_at = ? \
-             WHERE task_id = ? AND role = ? AND agent_id = ?",
-        )
-        .bind(if enabled { 1 } else { 0 })
-        .bind(now())
-        .bind(&task.id)
-        .bind(&role)
-        .bind(&current.agent_id)
-        .execute(&state.db)
-        .await?;
-    }
-    emit(
-        &state.db,
-        &state.bus,
-        Some(&project_id),
-        Some(&task.id),
-        "task_agents_updated",
-        format!(
-            "任务 {} 更新{}角色配置（{}）",
-            task.key,
-            role_label(&role),
-            current.agent_id
-        ),
-    )
-    .await;
-    state.notify_scheduler();
-    crate::delivery::wake_configuration(&state.db, Some(&project_id)).await?;
-    let pool = crate::db::load_task_agent_pool(&state.db, &project_id, &task.id).await?;
-    Ok(Json(pool))
-}
-
-/// 把任务池角色内指定 Agent 移动到 0 基目标位置，并在事务内把该角色优先级
-/// 重排为 0..n-1，其他角色不受影响。
-pub(super) async fn move_task_agent_to(
-    state: &AppState,
-    task_id: &str,
-    role: &str,
-    agent_id: &str,
-    position: i64,
-) -> Result<(), ApiError> {
-    let members: Vec<(String,)> = sqlx::query_as(
-        "SELECT agent_id FROM task_agents WHERE task_id = ? AND role = ? \
-         ORDER BY priority ASC, agent_id ASC",
-    )
-    .bind(task_id)
-    .bind(role)
-    .fetch_all(&state.db)
-    .await?;
-    let reordered = plan_role_reorder(members, "任务 Agent 池", agent_id, position)?;
-    let timestamp = now();
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    for (priority, id) in reordered.iter().enumerate() {
-        sqlx::query(
-            "UPDATE task_agents SET priority = ?, updated_at = ? \
-             WHERE task_id = ? AND role = ? AND agent_id = ?",
-        )
-        .bind(priority as i64)
-        .bind(&timestamp)
-        .bind(task_id)
-        .bind(role)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-pub(super) async fn update_project_goal(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<UpdateGoalRequest>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    let project = require_project(&state, &id).await?;
-    if project.status.as_deref() == Some(STATUS_ARCHIVED) {
-        return Err(ApiError::bad("项目已归档"));
-    }
-    if project.stage == STAGE_COMPLETED {
-        return Err(ApiError::bad("项目已完成，不能修改目标"));
-    }
-    if project.goal_locked_at.is_none() {
-        return Err(ApiError::bad("首次方案确认前请在项目分析中输入目标"));
-    }
-    let goal = request.goal.trim();
+    let goal = input.goal.unwrap_or_default().trim().to_string();
     if goal.is_empty() {
         return Err(ApiError::bad("项目目标不能为空"));
     }
-    if goal == project.goal.trim() {
-        return Err(ApiError::bad("新项目目标与当前目标相同"));
+    let team_id = input
+        .team_id
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("请选择执行团队"))?;
+    let raw_ws = input.workspace_path.unwrap_or_default().trim().to_string();
+    if raw_ws.is_empty() {
+        return Err(ApiError::bad("请选择项目工作区文件夹"));
     }
-    if replan::change_goal(&state, &id, goal).await?.is_none() {
-        return Err(ApiError::conflict("项目状态已变化，请刷新后重试"));
-    }
-    state.notify_scheduler();
-    load_detail(&state, &id).await.map(Json)
-}
-
-pub(super) async fn abandon_replan(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    let project = require_project(&state, &id).await?;
-    if project.status.as_deref() == Some(STATUS_ARCHIVED) {
-        return Err(ApiError::bad("项目已归档"));
-    }
-    if project.replan_active == 0 {
-        return Err(ApiError::bad("当前没有进行中的重规划"));
-    }
-    if crate::replan::cancel(&state, &id).await?.is_none() {
-        return Err(ApiError::conflict(
-            "规划者仍在分析或项目状态已变化，请稍后重试",
-        ));
-    }
-    state.notify_scheduler();
-    load_detail(&state, &id).await.map(Json)
-}
-
-pub(super) async fn replan_project(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(request): Json<ReplanRequest>,
-) -> Result<Json<ProjectDetail>, ApiError> {
-    let project = require_project(&state, &id).await?;
-    if project.status.as_deref() == Some(STATUS_ARCHIVED) {
-        return Err(ApiError::bad("项目已归档"));
-    }
-    if project.stage == STAGE_COMPLETED {
-        return Err(ApiError::bad("项目已完成"));
-    }
-    if !matches!(project.stage.as_str(), STAGE_EXECUTING | STAGE_SUMMARIZING) {
-        return Err(ApiError::bad("只有执行或总结阶段可以重新规划"));
-    }
-    let reason = request
-        .reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| ApiError::bad("重新规划必须填写原因"))?;
-    let outcome = replan::request(&state, &id, reason, REPLAN_SOURCE_HUMAN).await?;
-    let Some(summary) = outcome else {
-        return Err(ApiError::bad("项目状态已变化，未执行重新规划"));
+    let team = sqlx::query_as::<_, Team>("SELECT * FROM teams WHERE id = ?")
+        .bind(&team_id)
+        .fetch_optional(state.db())
+        .await?
+        .ok_or_else(|| ApiError::not_found("团队不存在"))?;
+    let snapshot: Value = match sqlx::query_scalar::<_, String>(
+        "SELECT snapshot FROM team_revisions WHERE team_id = ? ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(&team_id)
+    .fetch_optional(state.db())
+    .await?
+    {
+        Some(text) => serde_json::from_str(&text).unwrap_or(json!({})),
+        None => team_json(&state, &team).await?,
     };
-    tracing::info!(
-        project_id = %id,
-        canceled_tasks = summary.canceled_tasks,
-        retained_tasks = summary.retained_tasks,
-        canceled_jobs = summary.canceled_jobs,
-        "项目已请求重规划，等待方案确认"
-    );
+    if snapshot
+        .get("roles")
+        .and_then(|r| r.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true)
+    {
+        return Err(ApiError::bad("所选团队没有角色配置"));
+    }
+    let budget = input.budget_limit_usd.unwrap_or(0.0);
+    if budget < 0.0 {
+        return Err(ApiError::bad("预算不能为负数"));
+    }
+    let project_id = new_id("proj");
+    let workspace = {
+        let p = PathBuf::from(&raw_ws);
+        if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map_err(|e| ApiError::bad(format!("无法解析工作区路径: {e}")))?
+                .join(p)
+        }
+    };
+    if workspace.exists() && !workspace.is_dir() {
+        return Err(ApiError::bad("工作区路径不是文件夹，请重新选择"));
+    }
+    std::fs::create_dir_all(&workspace)
+        .map_err(|e| ApiError::bad(format!("创建工作区失败: {e}")))?;
+    let canonical = std::fs::canonicalize(&workspace).unwrap_or(workspace);
+    let ws_string = canonical.to_string_lossy().to_string();
+    let ws_string = ws_string
+        .strip_prefix(r"\\?\")
+        .map(|s| s.to_string())
+        .unwrap_or(ws_string);
+    let init_git = input.init_git.unwrap_or(false);
+    if init_git {
+        let _ = Command::new("git")
+            .arg("init")
+            .current_dir(&ws_string)
+            .output();
+    }
+    let ts = now();
+    let team_snapshot_text = snapshot.to_string();
+    sqlx::query(
+        "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, baseline_branch, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'active', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+    )
+    .bind(&project_id)
+    .bind(&name)
+    .bind(&goal)
+    .bind(input.background.unwrap_or_default())
+    .bind(input.expected_outcome.unwrap_or_default())
+    .bind(input.constraints.unwrap_or_default())
+    .bind(&ws_string)
+    .bind(&team_id)
+    .bind(&team.name)
+    .bind(team.revision)
+    .bind(&team_snapshot_text)
+    .bind(input.guardrails.unwrap_or_default())
+    .bind(budget)
+    .bind(&ts)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+
+    sync_members_from_snapshot(&state, &project_id, &snapshot, &[]).await?;
+    let assistant = collab::assistant_member(&state, &project_id).await?;
+    let assistant_conv = collab::ensure_conversation(&state, &project_id, "assistant").await?;
+    let _channel = collab::ensure_conversation(&state, &project_id, "channel").await?;
+
+    let project = collab::get_project(&state, &project_id).await?;
+    collab::enqueue_inbox(
+        &state,
+        &project_id,
+        &assistant.id,
+        "project_created",
+        None,
+        Some(&assistant_conv.id),
+        json!({
+            "project_id": project_id,
+            "project_name": project.name,
+            "goal": project.goal,
+            "background": project.background,
+            "expected_outcome": project.expected_outcome,
+            "constraints": project.constraints,
+            "guardrails": project.guardrails,
+            "budget_limit_usd": project.budget_limit_usd,
+            "workspace_path": project.workspace_path
+        }),
+        0,
+    )
+    .await?;
+    collab::emit_event(
+        &state,
+        Some(&project_id),
+        None,
+        "project.created",
+        &format!("创建项目「{}」，使用团队「{}」v{}", project.name, project.team_name, project.team_revision),
+        json!({ "project_id": project_id, "team_id": team_id }),
+    )
+    .await;
+    state.broadcast(Some(&project_id), "project", json!({ "project_id": project_id, "created": true }));
     state.notify_scheduler();
-    load_detail(&state, &id).await.map(Json)
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectPatch {
+    pub name: Option<String>,
+    pub goal: Option<String>,
+    pub background: Option<String>,
+    pub expected_outcome: Option<String>,
+    pub constraints: Option<String>,
+    pub guardrails: Option<String>,
+    pub budget_limit_usd: Option<f64>,
+}
+
+pub async fn update_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ProjectPatch>,
+) -> ApiResult {
+    let existing = collab::get_project(&state, &id).await?;
+    let name = match input.name {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        Some(_) => return Err(ApiError::bad("项目名称不能为空")),
+        None => existing.name.clone(),
+    };
+    let goal = match input.goal {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        Some(_) => return Err(ApiError::bad("项目目标不能为空")),
+        None => existing.goal.clone(),
+    };
+    let budget_limit = match input.budget_limit_usd {
+        Some(v) if v >= 0.0 => v,
+        Some(_) => return Err(ApiError::bad("预算不能为负数")),
+        None => existing.budget_limit_usd,
+    };
+    sqlx::query(
+        "UPDATE projects SET name = ?, goal = ?, background = ?, expected_outcome = ?, constraints = ?, guardrails = ?, budget_limit_usd = ?, updated_at = ?, last_activity_at = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&goal)
+    .bind(input.background.unwrap_or(existing.background))
+    .bind(input.expected_outcome.unwrap_or(existing.expected_outcome))
+    .bind(input.constraints.unwrap_or(existing.constraints))
+    .bind(input.guardrails.unwrap_or(existing.guardrails))
+    .bind(budget_limit)
+    .bind(now())
+    .bind(now())
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    let project = collab::get_project(&state, &id).await?;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id }));
+    state.notify_scheduler();
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    let decorated = decorate_project(&state, &project).await;
+    let latest_rev = collab::latest_team_revision(&state, &project.team_id).await?;
+    let members = collab::list_members(&state, &id).await?;
+    let conversations = sqlx::query_as::<_, Conversation>(
+        "SELECT * FROM conversations WHERE project_id = ? ORDER BY CASE kind WHEN 'assistant' THEN 0 WHEN 'channel' THEN 1 ELSE 2 END, updated_at DESC",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let messages = sqlx::query_as::<_, Message>(
+        "SELECT * FROM messages WHERE project_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 5000",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let work_items = sqlx::query_as::<_, WorkItem>(
+        "SELECT * FROM work_items WHERE project_id = ? ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'todo' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, created_at ASC",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let artifacts = sqlx::query_as::<_, Artifact>(
+        "SELECT * FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let decisions = sqlx::query_as::<_, Decision>(
+        "SELECT * FROM decisions WHERE project_id = ? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let memories = sqlx::query_as::<_, Memory>(
+        "SELECT * FROM memories WHERE (scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user' ORDER BY CASE scope WHEN 'project' THEN 0 WHEN 'team' THEN 1 ELSE 2 END, updated_at DESC",
+    )
+    .bind(&id)
+    .bind(&project.team_id)
+    .fetch_all(state.db())
+    .await?;
+    let events = sqlx::query_as::<_, Event>(
+        "SELECT * FROM events WHERE project_id = ? ORDER BY id DESC LIMIT 400",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
+    let usage = collab::get_usage_summary(&state, &id).await?;
+    let git = git_info(&project.workspace_path);
+    ok(json!({
+        "project": decorated,
+        "latest_team_revision": latest_rev,
+        "members": members,
+        "conversations": conversations,
+        "messages": messages,
+        "work_items": work_items,
+        "artifacts": artifacts,
+        "decisions": decisions,
+        "memories": memories,
+        "events": events,
+        "usage": usage,
+        "git": git
+    }))
+}
+
+pub async fn pause_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法暂停"));
+    }
+    sqlx::query("UPDATE projects SET status = 'paused', updated_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    cancel_project_tokens(&state, &id);
+    sqlx::query("UPDATE project_members SET status = 'idle', current_work = '' WHERE project_id = ? AND status = 'working'")
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    collab::emit_event(&state, Some(&id), None, "project.paused", "项目已暂停，正在等待用户恢复", json!({})).await;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "status": "paused" }));
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn resume_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法恢复"));
+    }
+    sqlx::query("UPDATE projects SET status = 'active', updated_at = ?, last_activity_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(now())
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    collab::emit_event(&state, Some(&id), None, "project.resumed", "项目已恢复运行", json!({})).await;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "status": "active" }));
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn archive_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let _project = collab::get_project(&state, &id).await?;
+    sqlx::query("UPDATE projects SET status = 'archived', updated_at = ? WHERE id = ?")
+        .bind(now())
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    cancel_project_tokens(&state, &id);
+    sqlx::query("UPDATE project_members SET status = 'idle', current_work = '' WHERE project_id = ? AND status = 'working'")
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    sqlx::query("UPDATE inbox SET status = 'cancelled' WHERE project_id = ? AND status = 'pending'")
+        .bind(&id)
+        .execute(state.db())
+        .await?;
+    collab::emit_event(&state, Some(&id), None, "project.archived", "项目已归档", json!({})).await;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "status": "archived" }));
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn update_project_team(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    let team = sqlx::query_as::<_, Team>("SELECT * FROM teams WHERE id = ?")
+        .bind(&project.team_id)
+        .fetch_optional(state.db())
+        .await?
+        .ok_or_else(|| ApiError::not_found("团队不存在"))?;
+    let snapshot_text: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot FROM team_revisions WHERE team_id = ? ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(&project.team_id)
+    .fetch_optional(state.db())
+    .await?;
+    let snapshot: Value = match snapshot_text {
+        Some(text) => serde_json::from_str(&text).unwrap_or(json!({})),
+        None => team_json(&state, &team).await?,
+    };
+    let existing = collab::list_members(&state, &id).await?;
+    sync_members_from_snapshot(&state, &id, &snapshot, &existing).await?;
+    sqlx::query(
+        "UPDATE projects SET team_name = ?, team_revision = ?, team_snapshot = ?, updated_at = ?, last_activity_at = ? WHERE id = ?",
+    )
+    .bind(&team.name)
+    .bind(team.revision)
+    .bind(snapshot.to_string())
+    .bind(now())
+    .bind(now())
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    collab::emit_event(
+        &state,
+        Some(&id),
+        None,
+        "team.updated",
+        &format!("项目已更新到团队「{}」v{}", team.name, team.revision),
+        json!({ "team_id": team.id, "revision": team.revision }),
+    )
+    .await;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "team_revision": team.revision }));
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn project_git(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!(git_info(&project.workspace_path)))
 }

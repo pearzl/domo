@@ -1,323 +1,368 @@
-//! HTTP API and server-sent events.
+use std::convert::Infallible;
+use std::time::Duration;
 
-mod agents;
-mod archive;
-mod delivery;
-mod detail;
-mod helpers;
-mod jobs;
-mod merge;
-mod milestones;
-mod projects;
-mod reports;
-mod resources;
-mod tasks;
-#[cfg(test)]
-mod tests;
-mod verification;
-
-use axum::http::StatusCode;
+use axum::extract::{Path as AxPath, State};
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures::stream::Stream;
 use serde_json::{json, Value};
 
-use crate::models::ErrorBody;
+use crate::collab;
+use crate::models::{Artifact, Member, Project};
 use crate::state::AppState;
-use crate::version;
 
-use crate::agents::AgentError;
-use crate::artifacts::ArtifactsError;
-use crate::db::DbError;
-use crate::git::GitError;
-use crate::opencode::OpencodeError;
-use crate::platform::PlatformError;
-use crate::usage::UsageError;
-
-use self::agents::{
-    create_agent, delete_agent, get_default_team, list_agents, reset_agent_usage, update_agent,
-    update_default_team_agent,
-};
-use self::archive::{archive_preview, archive_project, project_archive_refs};
-pub(crate) use self::jobs::mark_job_resumed;
-use self::jobs::{
-    get_event, get_job, get_job_activity, get_job_output, list_events, retry_job, stream_events,
-    usage_report,
-};
-use self::merge::merge_project;
-pub(crate) use self::merge::publish_assisted;
-pub(crate) use self::merge::recover_merges;
-use self::milestones::{
-    accept_milestone, reject_milestone, save_task_guidance, set_task_milestone,
-};
-use self::projects::{
-    abandon_replan, create_project, get_project, get_project_agents, get_task_agent_pool,
-    list_projects, replan_project, update_project_agent, update_project_goal, update_task_agent,
-};
-use self::reports::{retry_acceptance, submit_report};
-use self::tasks::{
-    confirm_analysis, pause_project, pause_task, post_analysis_message, reorder_task_queue,
-    resume_project, resume_task, update_analysis_policy,
-};
-use self::verification::{retry_task, submit_arbitration, task_arbitration, task_verifications};
+mod agents;
+mod fs;
+mod member;
+mod memories;
+mod project_items;
+mod projects;
+mod teams;
 
 #[derive(Debug)]
 pub struct ApiError {
-    status: StatusCode,
-    message: String,
-}
-
-impl From<crate::transitions::TransitionError> for ApiError {
-    fn from(error: crate::transitions::TransitionError) -> Self {
-        use crate::transitions::TransitionError;
-        match error {
-            TransitionError::ProjectMissing | TransitionError::TaskMissing => {
-                Self::not_found(error.to_string())
-            }
-            TransitionError::Rejected(message) => Self::bad(message),
-            TransitionError::Database(error) => error.into(),
-        }
-    }
+    pub status: StatusCode,
+    pub message: String,
 }
 
 impl ApiError {
-    fn bad(message: impl Into<String>) -> Self {
+    pub fn bad(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
     }
-    fn not_found(message: impl Into<String>) -> Self {
+    pub fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
     }
-    fn conflict(message: impl Into<String>) -> Self {
+    pub fn unauthorized(message: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::CONFLICT,
+            status: StatusCode::UNAUTHORIZED,
             message: message.into(),
-        }
-    }
-    fn internal(error: anyhow::Error) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("{error:#}"),
         }
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
-        Self::internal(error)
+        Self::bad(format!("{error:#}"))
     }
 }
 
 impl From<sqlx::Error> for ApiError {
     fn from(error: sqlx::Error) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<DbError> for ApiError {
-    fn from(error: DbError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<UsageError> for ApiError {
-    fn from(error: UsageError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<GitError> for ApiError {
-    fn from(error: GitError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<PlatformError> for ApiError {
-    fn from(error: PlatformError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<OpencodeError> for ApiError {
-    fn from(error: OpencodeError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<AgentError> for ApiError {
-    fn from(error: AgentError) -> Self {
-        Self::internal(error.into())
-    }
-}
-
-impl From<ArtifactsError> for ApiError {
-    fn from(error: ArtifactsError) -> Self {
-        Self::internal(error.into())
+        Self::bad(format!("数据库错误: {error}"))
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorBody {
-                error: self.message,
-            }),
-        )
-            .into_response()
+        (self.status, Json(json!({ "error": self.message }))).into_response()
     }
 }
 
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/api/health", get(health))
-        .route("/api/queue", get(resources::global_queue))
-        .route(
-            "/api/agents/recommendations",
-            get(resources::recommendations),
-        )
-        .route("/api/queue/{id}", patch(resources::reorder))
-        .route("/api/agents", get(list_agents).post(create_agent))
-        .route("/api/agents/{id}", patch(update_agent).delete(delete_agent))
-        .route("/api/agents/{id}/usage/reset", post(reset_agent_usage))
-        .route("/api/team/default", get(get_default_team))
-        .route(
-            "/api/team/default/{role}/{agent_id}",
-            patch(update_default_team_agent),
-        )
-        .route("/api/usage", get(usage_report))
-        .route("/api/projects", get(list_projects).post(create_project))
-        .route("/api/projects/{id}", get(get_project))
-        .route("/api/projects/{id}/shared", get(resources::get_shared))
-        .route(
-            "/api/projects/{id}/artifacts",
-            get(resources::list_artifacts),
-        )
-        .route(
-            "/api/projects/{id}/artifacts/{artifact}",
-            get(resources::preview),
-        )
-        .route(
-            "/api/projects/{id}/artifacts/{artifact}/reveal",
-            post(resources::reveal),
-        )
-        .route(
-            "/api/projects/{id}/limits",
-            axum::routing::put(delivery::set_limits),
-        )
-        .route("/api/projects/{id}/agents", get(get_project_agents))
-        .route(
-            "/api/projects/{id}/agents/{role}/{agent_id}",
-            patch(update_project_agent),
-        )
-        .route(
-            "/api/projects/{id}/analysis/messages",
-            post(post_analysis_message),
-        )
-        .route(
-            "/api/projects/{id}/analysis/confirm",
-            post(confirm_analysis),
-        )
-        .route(
-            "/api/projects/{id}/analysis/policy",
-            patch(update_analysis_policy),
-        )
-        .route("/api/projects/{id}/pause", post(pause_project))
-        .route("/api/projects/{id}/resume", post(resume_project))
-        .route(
-            "/api/projects/{id}/archive",
-            get(archive_preview).post(archive_project),
-        )
-        .route("/api/projects/{id}/archive-refs", get(project_archive_refs))
-        .route("/api/projects/{id}/goal", post(update_project_goal))
-        .route("/api/projects/{id}/replan", post(replan_project))
-        .route("/api/projects/{id}/replan/abandon", post(abandon_replan))
-        .route("/api/projects/{id}/report", post(submit_report))
-        .route(
-            "/api/projects/{id}/acceptance/retry",
-            post(retry_acceptance),
-        )
-        .route("/api/projects/{id}/merge", post(merge_project))
-        .route(
-            "/api/projects/{id}/merge/assist",
-            get(resources::merge_status)
-                .post(resources::request_merge)
-                .delete(resources::cancel_merge),
-        )
-        .route("/api/projects/{id}/tasks/{task_id}/retry", post(retry_task))
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/guidance",
-            post(save_task_guidance),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/agents",
-            get(get_task_agent_pool),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/agents/{role}/{agent_id}",
-            patch(update_task_agent),
-        )
-        .route("/api/projects/{id}/tasks/{task_id}/pause", post(pause_task))
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/resume",
-            post(resume_task),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/queue",
-            patch(reorder_task_queue).post(reorder_task_queue),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/milestone",
-            post(set_task_milestone),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/milestone/accept",
-            post(accept_milestone),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/milestone/reject",
-            post(reject_milestone),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/arbitration",
-            get(task_arbitration).post(submit_arbitration),
-        )
-        .route(
-            "/api/projects/{id}/tasks/{task_id}/verifications",
-            get(task_verifications),
-        )
-        .route("/api/jobs/{id}", get(get_job))
-        .route("/api/jobs/{id}/history", get(delivery::job_history))
-        .route("/api/jobs/{id}/retry", post(retry_job))
-        .route("/api/jobs/{id}/continue", post(retry_job))
-        .route("/api/jobs/{id}/restart", post(jobs::restart_job))
-        .route("/api/jobs/{id}/output", get(get_job_output))
-        .route("/api/jobs/{id}/activity", get(get_job_activity))
-        .route("/api/events", get(list_events))
-        .route("/api/events/stream", get(stream_events))
-        .route("/api/events/{id}", get(get_event))
-        .route("/api/{*rest}", any(api_not_found))
-        .with_state(state)
+pub type ApiResult = Result<Json<Value>, ApiError>;
+
+pub fn ok(value: Value) -> ApiResult {
+    Ok(Json(value))
 }
 
-async fn api_not_found() -> (StatusCode, Json<ErrorBody>) {
-    (
-        StatusCode::NOT_FOUND,
-        Json(ErrorBody {
-            error: "接口不存在".into(),
-        }),
-    )
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/health", get(health))
+        .route("/api/events", get(sse_events))
+        // Agents
+        .route("/api/agents", get(agents::list_agents).post(agents::create_agent))
+        .route("/api/agents/discover", get(agents::discover_agents))
+        .route("/api/agents/discover/import", post(agents::import_discovered))
+        .route(
+            "/api/agents/{id}",
+            axum::routing::patch(agents::update_agent).delete(agents::delete_agent),
+        )
+        .route("/api/agents/{id}/probe", post(agents::probe_agent))
+        // Teams
+        .route("/api/teams", get(teams::list_teams).post(teams::create_team))
+        .route(
+            "/api/teams/{id}",
+            get(teams::get_team)
+                .patch(teams::update_team)
+                .delete(teams::delete_team),
+        )
+        .route("/api/teams/{id}/duplicate", post(teams::duplicate_team))
+        .route("/api/teams/{id}/revisions", get(teams::list_revisions))
+        .route("/api/teams/{id}/rollback", post(teams::rollback_team))
+        .route("/api/teams/suggest", post(teams::suggest_team))
+        // Global memories / preferences
+        .route("/api/memories", get(memories::list_memories).post(memories::create_memory))
+        .route(
+            "/api/memories/{id}",
+            axum::routing::patch(memories::update_memory).delete(memories::delete_memory),
+        )
+        // Global Domo assistant
+        .route(
+            "/api/domo/messages",
+            get(crate::domo::list_messages).delete(crate::domo::clear_messages),
+        )
+        .route("/api/domo/chat", post(crate::domo::chat))
+        // Local filesystem (directory picker)
+        .route("/api/fs/list", get(fs::list_dir))
+        .route("/api/fs/mkdir", post(fs::mkdir))
+        // Projects
+        .route("/api/projects", get(projects::list_projects).post(projects::create_project))
+        .route(
+            "/api/projects/{id}",
+            get(projects::get_project).patch(projects::update_project),
+        )
+        .route("/api/projects/{id}/bundle", get(projects::get_bundle))
+        .route("/api/projects/{id}/pause", post(projects::pause_project))
+        .route("/api/projects/{id}/resume", post(projects::resume_project))
+        .route("/api/projects/{id}/archive", post(projects::archive_project))
+        .route("/api/projects/{id}/update-team", post(projects::update_project_team))
+        .route("/api/projects/{id}/git", get(projects::project_git))
+        .route("/api/projects/{id}/messages", post(project_items::send_message))
+        .route(
+            "/api/projects/{id}/conversations/{cid}/messages",
+            post(project_items::post_to_conversation),
+        )
+        .route("/api/projects/{id}/threads", post(project_items::create_project_thread))
+        .route("/api/projects/{id}/members/{mid}/pause", post(project_items::pause_member))
+        .route("/api/projects/{id}/members/{mid}/resume", post(project_items::resume_member))
+        .route("/api/projects/{id}/members/{mid}/stop", post(project_items::stop_member))
+        .route("/api/projects/{id}/work-items", post(project_items::upsert_work_item))
+        .route("/api/projects/{id}/artifacts", post(project_items::create_artifact))
+        .route(
+            "/api/projects/{id}/artifacts/{aid}/content",
+            get(project_items::artifact_content),
+        )
+        .route(
+            "/api/projects/{id}/decisions/{did}/resolve",
+            post(project_items::resolve_project_decision),
+        )
+        .route("/api/projects/{id}/memories", post(project_items::create_project_memory))
+        // Internal member API (Bearer member token)
+        .route("/api/member/state", get(member::member_state))
+        .route("/api/member/project", get(member::member_project))
+        .route("/api/member/message", post(member::member_message))
+        .route("/api/member/thread", post(member::member_thread))
+        .route("/api/member/reply", post(member::member_reply))
+        .route("/api/member/dm", post(member::member_dm))
+        .route("/api/member/artifact", post(member::member_artifact))
+        .route("/api/member/work-item", post(member::member_work_item))
+        .route("/api/member/decision", post(member::member_decision))
+        .route("/api/member/approval", post(member::member_approval))
+        .route("/api/member/report", post(member::member_report))
+        .route("/api/member/memory", post(member::member_memory))
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "version": version::VERSION,
-        "git_hash": version::git_hash(),
-    }))
+    Json(json!({ "ok": true }))
+}
+
+async fn sse_events(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.inner.events_tx.subscribe();
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    let ev = Event::default().data(msg);
+                    return Some((Ok(ev), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    if raw.len() > 7 && raw[..7].eq_ignore_ascii_case("bearer ") {
+        Some(raw[7..].trim().to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn auth_member(state: &AppState, headers: &HeaderMap) -> Result<Member, ApiError> {
+    let token = bearer_token(headers).ok_or_else(|| ApiError::unauthorized("缺少成员令牌"))?;
+    collab::find_member_by_token(state, &token)
+        .await
+        .map_err(|_| ApiError::unauthorized("无效的成员令牌"))
+}
+
+pub fn cancel_member_token(state: &AppState, member_id: &str) {
+    if let Some(token) = state.inner.cancels.lock().get(member_id) {
+        token.cancel();
+    }
+}
+
+pub fn cancel_project_tokens(state: &AppState, project_id: &str) {
+    let ids: Vec<String> = state
+        .inner
+        .running_members
+        .lock()
+        .iter()
+        .filter(|(_, pid)| pid.as_str() == project_id)
+        .map(|(mid, _)| mid.clone())
+        .collect();
+    let cancels = state.inner.cancels.lock();
+    for mid in ids {
+        if let Some(token) = cancels.get(&mid) {
+            token.cancel();
+        }
+    }
+}
+
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push_str("…");
+        out
+    }
+}
+
+pub async fn decorate_project(state: &AppState, project: &Project) -> Value {
+    let open_decisions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM decisions WHERE project_id = ? AND status = 'open'",
+    )
+    .bind(&project.id)
+    .fetch_one(state.db())
+    .await
+    .unwrap_or(0);
+    let pending_inbox: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM inbox WHERE project_id = ? AND status = 'pending'",
+    )
+    .bind(&project.id)
+    .fetch_one(state.db())
+    .await
+    .unwrap_or(0);
+    let member_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members WHERE project_id = ?")
+            .bind(&project.id)
+            .fetch_one(state.db())
+            .await
+            .unwrap_or(0);
+    let assistant_name: String = sqlx::query_scalar(
+        "SELECT name FROM project_members WHERE project_id = ? AND kind = 'assistant' LIMIT 1",
+    )
+    .bind(&project.id)
+    .fetch_optional(state.db())
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| "助理".to_string());
+    let display_status = if project.status == "archived" {
+        "archived"
+    } else if project.status == "paused" {
+        "paused"
+    } else if open_decisions > 0 {
+        "waiting_user"
+    } else if project.delivery_submitted {
+        "delivered"
+    } else {
+        "active"
+    };
+    let mut value = serde_json::to_value(project).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("display_status".into(), json!(display_status));
+        obj.insert("open_decisions".into(), json!(open_decisions));
+        obj.insert("pending_inbox".into(), json!(pending_inbox));
+        obj.insert("member_count".into(), json!(member_count));
+        obj.insert("assistant_name".into(), json!(assistant_name));
+    }
+    value
+}
+
+pub fn git_info(workspace: &str) -> Value {
+    let git_dir = std::path::Path::new(workspace).join(".git");
+    let inside = collab::call_workspace_git(workspace, &["rev-parse", "--is-inside-work-tree"])
+        .map(|s| s.trim() == "true")
+        .unwrap_or(false);
+    let is_git = git_dir.exists() && inside;
+    if !is_git {
+        return json!({
+            "is_git": false,
+            "branch": "",
+            "status": "",
+            "log": "",
+            "diff_stat": ""
+        });
+    }
+    let branch = collab::call_workspace_git(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let status = collab::call_workspace_git(workspace, &["status", "--short"]).unwrap_or_default();
+    let log = collab::call_workspace_git(workspace, &["log", "--oneline", "-10"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "暂无提交".to_string());
+    let diff_stat = collab::call_workspace_git(workspace, &["diff", "--stat"]).unwrap_or_default();
+    json!({
+        "is_git": true,
+        "branch": branch,
+        "status": status,
+        "log": log,
+        "diff_stat": diff_stat
+    })
+}
+
+pub fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
+    if let Some(k) = kind {
+        if !k.trim().is_empty() {
+            return k.to_string();
+        }
+    }
+    let ext = path
+        .and_then(|p| std::path::Path::new(p).extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "html",
+        "md" | "txt" | "doc" | "docx" | "pdf" => "doc",
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json" | "toml" | "yaml" | "yml"
+        | "css" | "sh" => "code",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => "image",
+        _ => "file",
+    }
+    .to_string()
+}
+
+pub async fn read_artifact_body(state: &AppState, artifact: &Artifact, project: &Project) -> String {
+    if let Some(path) = &artifact.path {
+        if let Ok(clean) = collab::sanitize_relative_path(path) {
+            let full = std::path::PathBuf::from(&project.workspace_path).join(clean);
+            if let Ok(bytes) = std::fs::read(&full) {
+                if bytes.len() > 400_000 {
+                    return format!("[文件较大（{} 字节），请在本地工作区打开：{}]", bytes.len(), full.display());
+                }
+                return match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(_) => "[二进制文件，请在本地工作区打开查看]".to_string(),
+                };
+            }
+        }
+    }
+    artifact
+        .content
+        .clone()
+        .unwrap_or_else(|| "[暂无内容]".to_string())
+}
+
+#[allow(dead_code)]
+pub async fn _remove_project_implementation_placeholder(
+    State(state): State<AppState>,
+    AxPath(id): AxPath<String>,
+) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    ok(decorate_project(&state, &project).await)
 }

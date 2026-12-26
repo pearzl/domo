@@ -1,0 +1,446 @@
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{auth_member, ok, ApiError, ApiResult};
+use crate::collab::{self, NewMessage, ShareArtifactInput};
+use crate::state::AppState;
+
+#[derive(Debug, Deserialize)]
+pub struct StateQuery {
+    pub conversation_id: Option<String>,
+    pub limit: Option<i64>,
+}
+
+pub async fn member_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<StateQuery>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let snapshot = collab::build_state_snapshot(
+        &state,
+        &me.project_id,
+        Some(&me.id),
+        query.conversation_id.as_deref(),
+        query.limit,
+    )
+    .await?;
+    ok(snapshot)
+}
+
+pub async fn member_project(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let project = collab::get_project(&state, &me.project_id).await?;
+    let members = collab::list_members(&state, &me.project_id).await?;
+    let conversations: Vec<crate::models::Conversation> = sqlx::query_as(
+        "SELECT * FROM conversations WHERE project_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(&me.project_id)
+    .fetch_all(state.db())
+    .await?;
+    ok(json!({ "project": project, "members": members, "conversations": conversations }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendInput {
+    pub to: Option<String>,
+    pub content: Option<String>,
+    pub title: Option<String>,
+    pub mentions: Option<Vec<String>>,
+}
+
+pub async fn member_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SendInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    if content.is_empty() {
+        return Err(ApiError::bad("消息内容不能为空"));
+    }
+    let target = collab::resolve_member_target(&state, &me, input.to.as_deref()).await?;
+    let message = collab::post_message(
+        &state,
+        NewMessage {
+            project_id: me.project_id.clone(),
+            conversation_id: target.id.clone(),
+            sender_type: "member".to_string(),
+            sender_member_id: Some(me.id.clone()),
+            sender_name: Some(me.name.clone()),
+            kind: "chat".to_string(),
+            title: input.title.filter(|t| !t.trim().is_empty()),
+            content,
+            mentions: input.mentions,
+            refs: None,
+            allow_triggers: true,
+        },
+    )
+    .await?;
+    state.notify_scheduler();
+    ok(json!({ "message": message, "conversation_id": target.id, "conversation": target }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ThreadInput {
+    pub topic: Option<String>,
+    pub content: Option<String>,
+    pub mentions: Option<Vec<String>>,
+}
+
+pub async fn member_thread(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ThreadInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let topic = input.topic.unwrap_or_default().trim().to_string();
+    if topic.is_empty() {
+        return Err(ApiError::bad("话题标题不能为空"));
+    }
+    let conv = collab::create_thread(&state, &me.project_id, &topic, Some(&me.id)).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    let message = if content.is_empty() {
+        None
+    } else {
+        let msg = collab::post_message(
+            &state,
+            NewMessage {
+                project_id: me.project_id.clone(),
+                conversation_id: conv.id.clone(),
+                sender_type: "member".to_string(),
+                sender_member_id: Some(me.id.clone()),
+                sender_name: Some(me.name.clone()),
+                kind: "chat".to_string(),
+                title: None,
+                content,
+                mentions: input.mentions,
+                refs: None,
+                allow_triggers: true,
+            },
+        )
+        .await?;
+        Some(msg)
+    };
+    state.notify_scheduler();
+    ok(json!({ "conversation": conv, "message": message }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplyInput {
+    pub conversation_id: Option<String>,
+    pub content: Option<String>,
+    pub title: Option<String>,
+    pub mentions: Option<Vec<String>>,
+}
+
+pub async fn member_reply(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ReplyInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    if content.is_empty() {
+        return Err(ApiError::bad("回复内容不能为空"));
+    }
+    let cid = input
+        .conversation_id
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("缺少 conversation_id"))?;
+    let conv = collab::get_conversation(&state, &cid)
+        .await
+        .map_err(|_| ApiError::not_found("会话不存在"))?;
+    if conv.project_id != me.project_id {
+        return Err(ApiError::bad("会话不属于本项目"));
+    }
+    let message = collab::post_message(
+        &state,
+        NewMessage {
+            project_id: me.project_id.clone(),
+            conversation_id: conv.id.clone(),
+            sender_type: "member".to_string(),
+            sender_member_id: Some(me.id.clone()),
+            sender_name: Some(me.name.clone()),
+            kind: "chat".to_string(),
+            title: input.title.filter(|t| !t.trim().is_empty()),
+            content,
+            mentions: input.mentions,
+            refs: None,
+            allow_triggers: true,
+        },
+    )
+    .await?;
+    state.notify_scheduler();
+    ok(json!({ "message": message, "conversation_id": conv.id }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DmInput {
+    pub to: Option<String>,
+    pub content: Option<String>,
+}
+
+pub async fn member_dm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<DmInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    if content.is_empty() {
+        return Err(ApiError::bad("私聊内容不能为空"));
+    }
+    let to = input.to.unwrap_or_default();
+    let members = collab::list_members(&state, &me.project_id).await?;
+    let other = collab::resolve_owner_name(&members, &to)
+        .cloned()
+        .ok_or_else(|| ApiError::bad(format!("找不到成员：{to}")))?;
+    if other.id == me.id {
+        return Err(ApiError::bad("不能给自己发私聊"));
+    }
+    let conv = collab::find_or_create_dm(&state, &me.project_id, &me.id, &other.id).await?;
+    let message = collab::post_message(
+        &state,
+        NewMessage {
+            project_id: me.project_id.clone(),
+            conversation_id: conv.id.clone(),
+            sender_type: "member".to_string(),
+            sender_member_id: Some(me.id.clone()),
+            sender_name: Some(me.name.clone()),
+            kind: "chat".to_string(),
+            title: None,
+            content,
+            mentions: None,
+            refs: None,
+            allow_triggers: true,
+        },
+    )
+    .await?;
+    state.notify_scheduler();
+    ok(json!({ "conversation": conv, "message": message }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ArtifactInput {
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    pub path: Option<String>,
+    pub description: Option<String>,
+    pub content: Option<String>,
+    pub url: Option<String>,
+    pub target: Option<String>,
+}
+
+pub async fn member_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ArtifactInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let title = input.title.unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad("产物标题不能为空"));
+    }
+    let artifact = collab::share_artifact(
+        &state,
+        &me.id,
+        ShareArtifactInput {
+            title,
+            kind: input.kind,
+            path: input.path,
+            description: input.description,
+            content: input.content,
+            url: input.url,
+            target: input.target,
+        },
+    )
+    .await?;
+    state.notify_scheduler();
+    ok(json!({ "artifact": artifact }))
+}
+
+pub async fn member_work_item(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    if !body.is_object() {
+        return Err(ApiError::bad("请求体必须是 JSON 对象"));
+    }
+    let item = collab::work_item_upsert(&state, Some(&me.id), None, None, &body).await?;
+    state.notify_scheduler();
+    ok(json!({ "work_item": item }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DecisionInput {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub background: Option<String>,
+    pub options: Option<Value>,
+    pub recommendation: Option<String>,
+}
+
+async fn create_decision(
+    state: &AppState,
+    headers: &HeaderMap,
+    input: DecisionInput,
+    forced_kind: Option<&str>,
+) -> ApiResult {
+    let me = auth_member(state, headers).await?;
+    let title = input.title.unwrap_or_default().trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad("决策标题不能为空"));
+    }
+    let kind = forced_kind
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| match input.kind.as_deref() {
+            Some("approval") => "approval".to_string(),
+            _ => "decision".to_string(),
+        });
+    let decision = collab::request_decision(
+        state,
+        &me.id,
+        &kind,
+        &title,
+        &input.background.unwrap_or_default(),
+        input.options.unwrap_or_else(|| json!([])),
+        &input.recommendation.unwrap_or_default(),
+    )
+    .await?;
+    state.notify_scheduler();
+    ok(json!({ "decision": decision }))
+}
+
+pub async fn member_decision(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<DecisionInput>,
+) -> ApiResult {
+    create_decision(&state, &headers, input, None).await
+}
+
+pub async fn member_approval(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<DecisionInput>,
+) -> ApiResult {
+    create_decision(&state, &headers, input, Some("approval")).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReportInput {
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub artifact_ids: Option<Vec<String>>,
+}
+
+pub async fn member_report(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ReportInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    if content.is_empty() {
+        return Err(ApiError::bad("报告内容不能为空"));
+    }
+    let kind = match input.kind.as_deref() {
+        Some("delivery") => "delivery".to_string(),
+        Some("progress") => "progress".to_string(),
+        _ => "report".to_string(),
+    };
+    let title = input
+        .title
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| {
+            let first = content.lines().next().unwrap_or("进展报告").trim();
+            super::truncate_chars(first, 36)
+        });
+    let artifact_ids = input.artifact_ids.unwrap_or_default();
+    let message = collab::post_report(
+        &state,
+        &me.id,
+        &kind,
+        &title,
+        &content,
+        artifact_ids.clone(),
+    )
+    .await?;
+    if me.kind != "assistant" && (kind == "delivery" || kind == "report") {
+        if let Ok(assistant) = collab::assistant_member(&state, &me.project_id).await {
+            if assistant.status != "paused" && assistant.status != "stopped" && assistant.id != me.id {
+                let _ = collab::enqueue_inbox(
+                    &state,
+                    &me.project_id,
+                    &assistant.id,
+                    "report_posted",
+                    None,
+                    None,
+                    json!({
+                        "member_id": me.id,
+                        "member_name": me.name,
+                        "report_kind": kind,
+                        "title": title,
+                        "content": super::truncate_chars(&content, 1800),
+                        "artifact_ids": artifact_ids
+                    }),
+                    0,
+                )
+                .await;
+            }
+        }
+    }
+    state.notify_scheduler();
+    ok(json!({ "message": message, "report_kind": kind, "delivery_submitted": kind == "delivery" }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MemoryInput {
+    pub scope: Option<String>,
+    pub category: Option<String>,
+    pub content: Option<String>,
+    pub source: Option<String>,
+}
+
+pub async fn member_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<MemoryInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let content = input.content.unwrap_or_default().trim().to_string();
+    if content.is_empty() {
+        return Err(ApiError::bad("记忆内容不能为空"));
+    }
+    let scope = match input.scope.as_deref() {
+        Some("team") => "team",
+        Some("user") => "user",
+        _ => "project",
+    };
+    let category = input
+        .category
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| "事实".to_string());
+    let source = input
+        .source
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "协作记录".to_string());
+    let memory = collab::add_memory(
+        &state,
+        Some(&me.project_id),
+        scope,
+        &category,
+        &content,
+        &source,
+        &me.name,
+    )
+    .await?;
+    ok(json!({ "memory": memory }))
+}

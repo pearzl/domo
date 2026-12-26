@@ -1,497 +1,322 @@
-//! Agent 配置、默认团队与用量相关的 HTTP handler。
-use std::collections::HashSet;
-
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::Json;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
-use crate::agents::{self};
-use crate::domain::{self, now};
-use crate::events::emit;
-use crate::models::*;
+use super::{ok, ApiError, ApiResult};
+use crate::agents;
+use crate::collab;
+use crate::models::{new_id, now, AgentProfile};
 use crate::state::AppState;
-use crate::usage;
 
-use super::helpers::{plan_role_reorder, role_label};
-use super::ApiError;
+#[derive(Debug, Deserialize)]
+pub struct AgentInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Value>,
+    pub env: Option<Value>,
+    pub default_model: Option<String>,
+    pub protocol: Option<String>,
+}
 
-pub(super) async fn list_agents(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<AgentView>>, ApiError> {
-    let rows =
-        sqlx::query_as::<_, AgentRow>("SELECT * FROM agents ORDER BY created_at ASC, id ASC")
-            .fetch_all(&state.db)
-            .await?;
-    let mut views = Vec::new();
-    for row in rows {
-        views.push(agent_view(&state, row).await?);
+fn normalize_protocol(value: Option<&str>, fallback: &str) -> String {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("codex_exec") | Some("codex") => "codex_exec".to_string(),
+        Some("acp") | Some("") => "acp".to_string(),
+        Some(other) => other.to_string(),
+        None => fallback.to_string(),
     }
-    Ok(Json(views))
 }
 
-pub(super) async fn agent_view(state: &AppState, row: AgentRow) -> Result<AgentView, ApiError> {
-    let usage_window = usage::agent_usage(
-        &state.db,
-        &row.id,
-        row.usage_limit_json.as_deref(),
-        row.usage_reset_at.as_deref(),
-        chrono::Utc::now(),
+fn normalize_args(value: &Value) -> Value {
+    let mut out: Vec<String> = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        out.push(s.to_string());
+                    }
+                } else if !item.is_null() {
+                    out.push(item.to_string());
+                }
+            }
+        }
+        Value::String(text) => {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+    json!(out)
+}
+
+fn normalize_env(value: &Value) -> Value {
+    let mut map = Map::new();
+    match value {
+        Value::Object(obj) => {
+            for (k, v) in obj {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let val = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| v.to_string());
+                map.insert(key.to_string(), Value::String(val));
+            }
+        }
+        Value::String(text) => {
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        map.insert(key.to_string(), Value::String(v.trim().to_string()));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Value::Object(map)
+}
+
+pub async fn list_agents(State(state): State<AppState>) -> ApiResult {
+    let agents = sqlx::query_as::<_, AgentProfile>(
+        "SELECT * FROM agent_profiles ORDER BY is_builtin DESC, created_at ASC",
     )
-    .await?;
-    let mut view = AgentView::from_row(row);
-    view.usage_window = usage_window;
-    Ok(view)
+    .fetch_all(state.db())
+    .await
+    .map_err(ApiError::from)?;
+    ok(json!({ "agents": agents }))
 }
 
-pub(super) async fn create_agent(
+pub async fn create_agent(
     State(state): State<AppState>,
-    Json(request): Json<CreateAgentRequest>,
-) -> Result<Json<AgentView>, ApiError> {
-    let name = request.name.trim();
+    Json(input): Json<AgentInput>,
+) -> ApiResult {
+    let name = input.name.unwrap_or_default().trim().to_string();
     if name.is_empty() {
         return Err(ApiError::bad("Agent 名称不能为空"));
     }
-    let kind = validate_kind(&request.kind)?;
-    let roles = validate_roles(request.roles.unwrap_or_else(|| {
-        vec![
-            ROLE_PLANNER.to_string(),
-            ROLE_EXECUTOR.to_string(),
-            ROLE_VERIFIER.to_string(),
-        ]
-    }))?;
-    let command = request.command.unwrap_or_default();
-    require_command_if_needed(&kind, &command)?;
-    let availability = match request.availability {
-        Some(config) => {
-            usage::validate_availability(&config).map_err(ApiError::bad)?;
-            Some(serde_json::to_string(&config).map_err(|error| ApiError::internal(error.into()))?)
-        }
-        None => None,
-    };
-    let usage_limit = match request.usage_limit {
-        Some(config) => {
-            usage::validate_usage_limit(&config).map_err(ApiError::bad)?;
-            Some(serde_json::to_string(&config).map_err(|error| ApiError::internal(error.into()))?)
-        }
-        None => None,
-    };
-    let id = domain::new_id("agt");
-    let timestamp = now();
-    let _guard = state.schedule_lock.lock().await;
+    let command = input.command.unwrap_or_default().trim().to_string();
+    if command.is_empty() {
+        return Err(ApiError::bad("启动命令不能为空"));
+    }
+    let id = new_id("agent");
+    let ts = now();
+    let args = normalize_args(&input.args.unwrap_or_else(|| json!([])));
+    let env = normalize_env(&input.env.unwrap_or_else(|| json!({})));
+    let default_model = input.default_model.unwrap_or_default().trim().to_string();
+    let protocol = normalize_protocol(input.protocol.as_deref(), "acp");
     sqlx::query(
-        "INSERT INTO agents (id, name, kind, model, roles, priority, max_concurrency, \
-         allow_priority_fallback, enabled, command_json, model_args_json, availability_json, \
-         usage_limit_json, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO agent_profiles (id, name, description, command, args, env, default_model, models, status, status_message, capabilities, last_checked_at, is_builtin, protocol, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', '尚未检测', '{}', NULL, 0, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(name)
-    .bind(&kind)
-    .bind(request.model.unwrap_or_default().trim())
-    .bind(serde_json::to_string(&roles).unwrap_or_else(|_| "[]".into()))
-    .bind(request.max_concurrency.unwrap_or(1).max(1))
-    .bind(i64::from(request.allow_priority_fallback.unwrap_or(false)))
-    .bind(if request.enabled.unwrap_or(true) {
-        1
-    } else {
-        0
-    })
-    .bind(serde_json::to_string(&command).unwrap_or_else(|_| "[]".into()))
-    .bind(
-        serde_json::to_string(&request.model_args.unwrap_or_default())
-            .unwrap_or_else(|_| "[]".into()),
-    )
-    .bind(availability)
-    .bind(usage_limit)
-    .bind(&timestamp)
-    .bind(&timestamp)
-    .execute(&state.db)
-    .await?;
-    crate::db::ensure_default_team(&state.db).await?;
-    if request.add_to_existing_pools {
-        let summary = crate::db::add_agent_to_existing_pools(&state.db, &id).await?;
-        tracing::info!(
-            agent_id = %id,
-            project_entries = summary.project_entries,
-            task_entries = summary.task_entries,
-            "新建 Agent 已同步到现有项目和任务 Agent 池"
-        );
-    }
-    // 新成员可能正是此前“无可用 Agent”阻塞的项目或任务所需；解除配置阻塞后
-    // 调度器会重新尝试派发。
-    crate::delivery::wake_configuration(&state.db, None).await?;
-    state.notify_scheduler();
-    let row = crate::db::load_agent(&state.db, &id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Agent 不存在"))?;
-    Ok(Json(agent_view(&state, row).await?))
+    .bind(&name)
+    .bind(input.description.unwrap_or_default())
+    .bind(&command)
+    .bind(args.to_string())
+    .bind(env.to_string())
+    .bind(&default_model)
+    .bind(&protocol)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await
+    .map_err(ApiError::from)?;
+    let agent = fetch_agent(&state, &id).await?;
+    ok(json!({ "agent": agent }))
 }
 
-pub(super) async fn update_agent(
+async fn fetch_agent(state: &AppState, id: &str) -> Result<AgentProfile, ApiError> {
+    sqlx::query_as::<_, AgentProfile>("SELECT * FROM agent_profiles WHERE id = ?")
+        .bind(id)
+        .fetch_one(state.db())
+        .await
+        .map_err(|_| ApiError::not_found("Agent 配置不存在"))
+}
+
+pub async fn update_agent(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(request): Json<UpdateAgentRequest>,
-) -> Result<Json<AgentView>, ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    let Some(existing) = crate::db::load_agent(&state.db, &id).await? else {
-        return Err(ApiError::not_found("Agent 不存在"));
+    Json(input): Json<AgentInput>,
+) -> ApiResult {
+    let existing = fetch_agent(&state, &id).await?;
+    let name = match input.name {
+        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        Some(_) => return Err(ApiError::bad("Agent 名称不能为空")),
+        None => existing.name.clone(),
     };
-    let name = request
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(&existing.name)
-        .to_string();
-    let kind = match request.kind {
-        Some(value) => validate_kind(&value)?,
-        None => existing.kind.clone(),
-    };
-    let roles = match request.roles {
-        Some(value) => {
-            serde_json::to_string(&validate_roles(value)?).unwrap_or_else(|_| "[]".into())
+    let command = match input.command {
+        Some(v) => {
+            let c = v.trim().to_string();
+            if c.is_empty() {
+                return Err(ApiError::bad("启动命令不能为空"));
+            }
+            if existing.is_builtin && c != existing.command {
+                return Err(ApiError::bad("内置 Agent 的启动命令不可修改"));
+            }
+            c
         }
-        None => existing.roles.clone(),
+        None => existing.command.clone(),
     };
-    let previous_roles = crate::models::parse_string_list(&existing.roles);
-    let current_roles = crate::models::parse_string_list(&roles);
-    let removed_roles: Vec<String> = previous_roles
-        .iter()
-        .filter(|role| !current_roles.iter().any(|item| item == *role))
-        .cloned()
-        .collect();
-    let command = request.command;
-    let command_json = match &command {
-        Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "[]".into()),
-        None => existing.command_json.clone().unwrap_or_else(|| "[]".into()),
+    let args = match input.args {
+        Some(v) => normalize_args(&v),
+        None => existing.args.clone(),
     };
-    let resolved_command: Vec<String> = serde_json::from_str(&command_json).unwrap_or_default();
-    require_command_if_needed(&kind, &resolved_command)?;
-    let model_args = request
-        .model_args
-        .map(|value| serde_json::to_string(&value).unwrap_or_else(|_| "[]".into()))
-        .unwrap_or_else(|| {
-            existing
-                .model_args_json
-                .clone()
-                .unwrap_or_else(|| "[]".into())
-        });
-    let model = request.model.unwrap_or(existing.model.clone());
-    let max_concurrency = request
-        .max_concurrency
-        .unwrap_or(existing.max_concurrency)
-        .max(1);
-    let enabled = request
-        .enabled
-        .map(|value| if value { 1 } else { 0 })
-        .unwrap_or(existing.enabled);
-    let allow_priority_fallback = request
-        .allow_priority_fallback
-        .map(i64::from)
-        .unwrap_or(existing.allow_priority_fallback);
-    let availability_json = match request.availability {
-        None => existing.availability_json.clone(),
-        Some(None) => None,
-        Some(Some(config)) => {
-            usage::validate_availability(&config).map_err(ApiError::bad)?;
-            Some(serde_json::to_string(&config).map_err(|error| ApiError::internal(error.into()))?)
-        }
+    let env = match input.env {
+        Some(v) => normalize_env(&v),
+        None => existing.env.clone(),
     };
-    let usage_limit_json = match request.usage_limit {
-        None => existing.usage_limit_json.clone(),
-        Some(None) => None,
-        Some(Some(config)) => {
-            usage::validate_usage_limit(&config).map_err(ApiError::bad)?;
-            Some(serde_json::to_string(&config).map_err(|error| ApiError::internal(error.into()))?)
-        }
+    let default_model = match input.default_model {
+        Some(v) => v.trim().to_string(),
+        None => existing.default_model.clone(),
     };
-    // 仅当用户把停用的 Agent 重新启用时清除失败状态；普通配置编辑保留冷却，
-    // 避免“改一次配置”绕过限流退避。
-    let reenabled = existing.enabled == 0 && enabled != 0;
+    let description = input.description.unwrap_or(existing.description.clone());
+    let protocol = normalize_protocol(input.protocol.as_deref(), &existing.protocol);
+    let config_changed = command != existing.command
+        || args != existing.args
+        || env != existing.env
+        || protocol != existing.protocol;
+    let status = if config_changed && !existing.is_builtin {
+        "unknown".to_string()
+    } else {
+        existing.status.clone()
+    };
+    let status_message = if config_changed && !existing.is_builtin {
+        "配置已变更，请重新检测".to_string()
+    } else {
+        existing.status_message.clone()
+    };
+    let ts = now();
     sqlx::query(
-        "UPDATE agents SET name = ?, kind = ?, model = ?, roles = ?, \
-         max_concurrency = ?, allow_priority_fallback = ?, enabled = ?, command_json = ?, \
-         model_args_json = ?, availability_json = ?, usage_limit_json = ?, \
-         cooldown_until = CASE WHEN ? THEN NULL ELSE cooldown_until END, \
-         last_error = CASE WHEN ? THEN NULL ELSE last_error END, \
-         failure_kind = CASE WHEN ? THEN NULL ELSE failure_kind END, \
-         transient_failures = CASE WHEN ? THEN 0 ELSE transient_failures END, \
-         updated_at = ? WHERE id = ?",
+        "UPDATE agent_profiles SET name = ?, description = ?, command = ?, args = ?, env = ?, default_model = ?, protocol = ?, status = ?, status_message = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&name)
-    .bind(&kind)
-    .bind(model.trim())
-    .bind(&roles)
-    .bind(max_concurrency)
-    .bind(allow_priority_fallback)
-    .bind(enabled)
-    .bind(&command_json)
-    .bind(&model_args)
-    .bind(&availability_json)
-    .bind(&usage_limit_json)
-    .bind(reenabled)
-    .bind(reenabled)
-    .bind(reenabled)
-    .bind(reenabled)
-    .bind(now())
+    .bind(&description)
+    .bind(&command)
+    .bind(args.to_string())
+    .bind(env.to_string())
+    .bind(&default_model)
+    .bind(&protocol)
+    .bind(&status)
+    .bind(&status_message)
+    .bind(&ts)
     .bind(&id)
-    .execute(&state.db)
-    .await?;
-    crate::db::ensure_default_team(&state.db).await?;
-    if !removed_roles.is_empty() {
-        crate::db::remove_agent_role_entries(&state.db, &id, &removed_roles).await?;
-    }
-    if request.add_to_existing_pools && !current_roles.is_empty() {
-        let summary = crate::db::add_agent_to_existing_pools(&state.db, &id).await?;
-        tracing::info!(
-            agent_id = %id,
-            project_entries = summary.project_entries,
-            task_entries = summary.task_entries,
-            "编辑 Agent 后已补入现有项目和任务 Agent 池"
-        );
-    }
-    crate::delivery::wake_configuration(&state.db, None).await?;
-    state.notify_scheduler();
-    let row = crate::db::load_agent(&state.db, &id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Agent 不存在"))?;
-    Ok(Json(agent_view(&state, row).await?))
+    .execute(state.db())
+    .await
+    .map_err(ApiError::from)?;
+    let agent = fetch_agent(&state, &id).await?;
+    state.broadcast(None, "agent", json!({ "agent_id": id }));
+    ok(json!({ "agent": agent }))
 }
 
-pub(super) async fn get_default_team(
-    State(state): State<AppState>,
-) -> Result<Json<ProjectAgentPool>, ApiError> {
-    Ok(Json(crate::db::load_default_team_pool(&state.db).await?))
+pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let existing = fetch_agent(&state, &id).await?;
+    if existing.is_builtin {
+        return Err(ApiError::bad("内置 Agent 不可删除"));
+    }
+    sqlx::query("UPDATE team_roles SET agent_profile_id = NULL WHERE agent_profile_id = ?")
+        .bind(&id)
+        .execute(state.db())
+        .await
+        .map_err(ApiError::from)?;
+    sqlx::query("UPDATE project_members SET agent_profile_id = NULL WHERE agent_profile_id = ?")
+        .bind(&id)
+        .execute(state.db())
+        .await
+        .map_err(ApiError::from)?;
+    sqlx::query("DELETE FROM agent_profiles WHERE id = ?")
+        .bind(&id)
+        .execute(state.db())
+        .await
+        .map_err(ApiError::from)?;
+    state.broadcast(None, "agent", json!({ "agent_id": id, "deleted": true }));
+    ok(json!({ "ok": true }))
 }
 
-pub(super) async fn update_default_team_agent(
-    State(state): State<AppState>,
-    Path((role, agent_id)): Path<(String, String)>,
-    Json(request): Json<ProjectAgentUpdateRequest>,
-) -> Result<Json<ProjectAgentPool>, ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    let role = validate_role(role.trim())?;
-    let lookup = sqlx::query_as::<_, DefaultTeamRow>(
-        "SELECT * FROM default_team WHERE role = ? AND agent_id = ?",
-    )
-    .bind(&role)
-    .bind(&agent_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let current = match lookup {
-        Some(row) => row,
-        // position 调整要求条目必须在该角色下，此时按参数错误处理。
-        None if request.position.is_some() => return Err(ApiError::bad("默认团队中没有该 Agent")),
-        None => return Err(ApiError::not_found("默认团队中没有该 Agent")),
-    };
-    if let Some(position) = request.position {
-        move_default_team_agent_to(&state, &role, &current.agent_id, position).await?;
-    }
-    if let Some(direction) = request.direction.as_deref().map(str::trim) {
-        if !matches!(direction, "up" | "down") {
-            return Err(ApiError::bad("direction 必须是 up 或 down"));
-        }
-        let target = if direction == "up" {
-            sqlx::query_as::<_, DefaultTeamRow>(
-                "SELECT * FROM default_team WHERE role = ? \
-                 AND priority < ? ORDER BY priority DESC LIMIT 1",
-            )
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        } else {
-            sqlx::query_as::<_, DefaultTeamRow>(
-                "SELECT * FROM default_team WHERE role = ? \
-                 AND priority > ? ORDER BY priority ASC LIMIT 1",
-            )
-            .bind(&role)
-            .bind(current.priority)
-            .fetch_optional(&state.db)
-            .await?
-        };
-        if let Some(target) = target {
-            let timestamp = now();
-            let mut tx = state.db.begin().await?;
-            sqlx::query(
-                "UPDATE default_team SET priority = ?, updated_at = ? \
-                 WHERE role = ? AND agent_id = ?",
-            )
-            .bind(target.priority)
-            .bind(&timestamp)
-            .bind(&role)
-            .bind(&current.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query(
-                "UPDATE default_team SET priority = ?, updated_at = ? \
-                 WHERE role = ? AND agent_id = ?",
-            )
-            .bind(current.priority)
-            .bind(&timestamp)
-            .bind(&role)
-            .bind(&target.agent_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            crate::db::compact_default_team_priority(&state.db, &role).await?;
-        }
-    }
-    if let Some(enabled) = request.enabled {
-        sqlx::query(
-            "UPDATE default_team SET enabled = ?, updated_at = ? \
-             WHERE role = ? AND agent_id = ?",
-        )
-        .bind(if enabled { 1 } else { 0 })
-        .bind(now())
-        .bind(&role)
-        .bind(&current.agent_id)
-        .execute(&state.db)
-        .await?;
-    }
-    emit(
-        &state.db,
-        &state.bus,
+pub async fn probe_agent(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let _existing = fetch_agent(&state, &id).await?;
+    let cwd = state.inner.data_dir.clone();
+    let agent = crate::discovery::probe_and_update(state.db(), &id, &cwd)
+        .await
+        .map_err(|e| ApiError::bad(format!("检测失败：{e:#}")))?;
+    collab::emit_event(
+        &state,
         None,
         None,
-        "default_team_updated",
-        format!(
-            "默认团队更新{}角色配置（{}）",
-            role_label(&role),
-            current.agent_id
-        ),
+        "agent.probed",
+        &format!("检测 Agent「{}」：{}", agent.name, if agent.status == "ok" { "可用" } else { "失败" }),
+        json!({ "agent_id": id, "status": agent.status }),
     )
     .await;
-    crate::delivery::wake_configuration(&state.db, None).await?;
-    state.notify_scheduler();
-    Ok(Json(crate::db::load_default_team_pool(&state.db).await?))
+    state.broadcast(None, "agent", json!({ "agent_id": id }));
+    ok(json!({ "agent": agent }))
 }
 
-/// 把角色内指定 Agent 移动到 0 基目标位置，并在事务内把该角色优先级重排为 0..n-1。
-/// 其余角色的条目不参与本次重排。
-pub(super) async fn move_default_team_agent_to(
-    state: &AppState,
-    role: &str,
-    agent_id: &str,
-    position: i64,
-) -> Result<(), ApiError> {
-    let members: Vec<(String,)> = sqlx::query_as(
-        "SELECT agent_id FROM default_team WHERE role = ? ORDER BY priority ASC, agent_id ASC",
+#[derive(Debug, Deserialize)]
+pub struct ImportDiscoveredInput {
+    #[serde(default)]
+    pub preset_key: Option<String>,
+    #[serde(default)]
+    pub preset_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub all: Option<bool>,
+}
+
+pub async fn discover_agents(State(state): State<AppState>) -> ApiResult {
+    let candidates = crate::discovery::discover(state.db())
+        .await
+        .map_err(|e| ApiError::bad(format!("扫描本机 Agent 失败：{e:#}")))?;
+
+    ok(json!({ "candidates": candidates, "agents": list_agents_inner(&state).await? }))
+}
+
+async fn list_agents_inner(state: &AppState) -> Result<Vec<AgentProfile>, ApiError> {
+    sqlx::query_as::<_, AgentProfile>(
+        "SELECT * FROM agent_profiles ORDER BY created_at ASC, id ASC",
     )
-    .bind(role)
-    .fetch_all(&state.db)
-    .await?;
-    let reordered = plan_role_reorder(members, "默认团队", agent_id, position)?;
-    let timestamp = now();
-    let mut tx = state.db.begin().await?;
-    for (priority, id) in reordered.iter().enumerate() {
-        sqlx::query(
-            "UPDATE default_team SET priority = ?, updated_at = ? WHERE role = ? AND agent_id = ?",
-        )
-        .bind(priority as i64)
-        .bind(&timestamp)
-        .bind(role)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-    Ok(())
+    .fetch_all(state.db())
+    .await
+    .map_err(ApiError::from)
 }
 
-pub(super) async fn reset_agent_usage(
+pub async fn import_discovered(
     State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<AgentView>, ApiError> {
-    let Some(row) = crate::db::load_agent(&state.db, &id).await? else {
-        return Err(ApiError::not_found("Agent 不存在"));
+    Json(input): Json<ImportDiscoveredInput>,
+) -> ApiResult {
+    let keys: Option<Vec<String>> = if input.all.unwrap_or(false) {
+        None
+    } else if let Some(list) = input.preset_keys.filter(|l| !l.is_empty()) {
+        Some(list)
+    } else if let Some(key) = input.preset_key.filter(|k| !k.trim().is_empty()) {
+        Some(vec![key])
+    } else {
+        return Err(ApiError::bad("请指定要添加的 Agent，或选择全部添加"));
     };
-    sqlx::query("UPDATE agents SET usage_reset_at = ?, updated_at = ? WHERE id = ?")
-        .bind(now())
-        .bind(now())
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
-    emit(
-        &state.db,
-        &state.bus,
-        None,
-        None,
-        "agent_usage_reset",
-        format!("Agent {} 的用量窗口已重置", row.name),
-    )
-    .await;
-    crate::delivery::wake_configuration(&state.db, None).await?;
-    state.notify_scheduler();
-    let row = crate::db::load_agent(&state.db, &id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("Agent 不存在"))?;
-    Ok(Json(agent_view(&state, row).await?))
-}
-
-pub(super) async fn delete_agent(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let _guard = state.schedule_lock.lock().await;
-    sqlx::query("DELETE FROM agents WHERE id = ?")
-        .bind(&id)
-        .execute(&state.db)
-        .await?;
-    crate::db::ensure_default_team(&state.db).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-pub(super) fn validate_kind(kind: &str) -> Result<String, ApiError> {
-    let kinds = agents::kinds();
-    if !kinds.contains(&kind) {
-        return Err(ApiError::bad(format!(
-            "Agent 类型必须是 {}",
-            kind_options(kinds)
-        )));
+    let created = crate::discovery::import_detected(state.db(), keys, None)
+        .await
+        .map_err(|e| ApiError::bad(format!("添加本机 Agent 失败：{e:#}")))?;
+    let ids: Vec<String> = created.iter().map(|a| a.id.clone()).collect();
+    if !ids.is_empty() {
+        state.broadcast(None, "agent", json!({ "imported": ids.len(), "probing": true }));
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            crate::discovery::probe_profiles(bg_state, ids).await;
+        });
     }
-    Ok(kind.to_string())
-}
-
-/// Registry kinds joined as prose, keeping the last option after "或".
-pub(super) fn kind_options(kinds: &[&str]) -> String {
-    match kinds.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} 或 {last}", rest.join("、")),
-        _ => kinds.join("、"),
-    }
-}
-
-/// Ask the adapter registry, so a kind that needs a command template declares
-/// it in one place instead of being special-cased here.
-pub(super) fn require_command_if_needed(kind: &str, command: &[String]) -> Result<(), ApiError> {
-    if agents::requires_command_template(kind) && command.is_empty() {
-        return Err(ApiError::bad("CLI Agent 必须配置命令模板"));
-    }
-    agents::validate_config(kind, command).map_err(|error| ApiError::bad(format!("{error:#}")))
-}
-
-pub(super) fn validate_role(role: &str) -> Result<String, ApiError> {
-    match role {
-        ROLE_PLANNER | ROLE_EXECUTOR | ROLE_VERIFIER => Ok(role.to_string()),
-        _ => Err(ApiError::bad(format!("未知角色: {role}"))),
-    }
-}
-
-pub(super) fn validate_roles(roles: Vec<String>) -> Result<Vec<String>, ApiError> {
-    let allowed: HashSet<&str> = [ROLE_PLANNER, ROLE_EXECUTOR, ROLE_VERIFIER]
-        .into_iter()
-        .collect();
-    let mut result = Vec::new();
-    for role in roles {
-        if !allowed.contains(role.as_str()) {
-            return Err(ApiError::bad(format!("未知角色: {role}")));
-        }
-        if !result.contains(&role) {
-            result.push(role);
-        }
-    }
-    if result.is_empty() {
-        return Err(ApiError::bad("Agent 至少需要一个角色"));
-    }
-    Ok(result)
+    let agents = list_agents_inner(&state).await?;
+    ok(json!({ "created": created, "agents": agents }))
 }

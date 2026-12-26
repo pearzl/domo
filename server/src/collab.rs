@@ -1,0 +1,1688 @@
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::{Column, Row, SqlitePool};
+
+use crate::models::*;
+use crate::state::AppState;
+
+pub async fn emit_event(
+    state: &AppState,
+    project_id: Option<&str>,
+    member_id: Option<&str>,
+    event_type: &str,
+    summary: &str,
+    data: Value,
+) {
+    let member_name: Option<String> = if let Some(mid) = member_id {
+        sqlx::query_scalar::<_, String>("SELECT name FROM project_members WHERE id = ?")
+            .bind(mid)
+            .fetch_optional(state.db())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let ts = now();
+    let result = sqlx::query(
+        "INSERT INTO events (project_id, member_id, member_name, event_type, summary, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(project_id)
+    .bind(member_id)
+    .bind(&member_name)
+    .bind(event_type)
+    .bind(summary)
+    .bind(json_text(&data))
+    .bind(&ts)
+    .execute(state.db())
+    .await;
+    if let Ok(done) = result {
+        state.broadcast(
+            project_id,
+            "event",
+            json!({"event_id": done.last_insert_rowid(), "event_type": event_type}),
+        );
+    }
+}
+
+pub async fn get_project(state: &AppState, project_id: &str) -> Result<Project> {
+    sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE id = ?")
+        .bind(project_id)
+        .fetch_one(state.db())
+        .await
+        .context("项目不存在")
+}
+
+pub async fn get_member(state: &AppState, member_id: &str) -> Result<Member> {
+    sqlx::query_as::<_, Member>("SELECT * FROM project_members WHERE id = ?")
+        .bind(member_id)
+        .fetch_one(state.db())
+        .await
+        .context("成员不存在")
+}
+
+pub async fn get_conversation(state: &AppState, conversation_id: &str) -> Result<Conversation> {
+    sqlx::query_as::<_, Conversation>("SELECT * FROM conversations WHERE id = ?")
+        .bind(conversation_id)
+        .fetch_one(state.db())
+        .await
+        .context("会话不存在")
+}
+
+pub async fn list_members(state: &AppState, project_id: &str) -> Result<Vec<Member>> {
+    Ok(
+        sqlx::query_as::<_, Member>("SELECT * FROM project_members WHERE project_id = ? ORDER BY sort_order, created_at")
+            .bind(project_id)
+            .fetch_all(state.db())
+            .await?,
+    )
+}
+
+pub async fn assistant_member(state: &AppState, project_id: &str) -> Result<Member> {
+    sqlx::query_as::<_, Member>(
+        "SELECT * FROM project_members WHERE project_id = ? AND kind = 'assistant' LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_one(state.db())
+    .await
+    .context("项目缺少团队助理")
+}
+
+async fn conversation_by_kind(state: &AppState, project_id: &str, kind: &str) -> Result<Option<Conversation>> {
+    Ok(sqlx::query_as::<_, Conversation>(
+        "SELECT * FROM conversations WHERE project_id = ? AND kind = ? ORDER BY created_at LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(kind)
+    .fetch_optional(state.db())
+    .await?)
+}
+
+pub async fn ensure_conversation(state: &AppState, project_id: &str, kind: &str) -> Result<Conversation> {
+    if let Some(conv) = conversation_by_kind(state, project_id, kind).await? {
+        return Ok(conv);
+    }
+    let id = new_id("conv");
+    let ts = now();
+    let title = match kind {
+        "assistant" => "与助理对话",
+        "channel" => "团队频道",
+        _ => "会话",
+    };
+    sqlx::query(
+        "INSERT INTO conversations (id, project_id, kind, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(kind)
+    .bind(title)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    let conv = get_conversation(state, &id).await?;
+    state.broadcast(Some(project_id), "conversation", json!({"conversation_id": id}));
+    Ok(conv)
+}
+
+pub async fn find_or_create_dm(
+    state: &AppState,
+    project_id: &str,
+    a_id: &str,
+    b_id: &str,
+) -> Result<Conversation> {
+    let (a, b) = if a_id <= b_id { (a_id, b_id) } else { (b_id, a_id) };
+    if let Some(conv) = sqlx::query_as::<_, Conversation>(
+        "SELECT * FROM conversations WHERE project_id = ? AND kind = 'dm' AND member_a_id = ? AND member_b_id = ? LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(a)
+    .bind(b)
+    .fetch_optional(state.db())
+    .await?
+    {
+        return Ok(conv);
+    }
+    let name_a = get_member(state, a).await.map(|m| m.name).unwrap_or_default();
+    let name_b = get_member(state, b).await.map(|m| m.name).unwrap_or_default();
+    let id = new_id("conv");
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO conversations (id, project_id, kind, title, member_a_id, member_b_id, created_at, updated_at) VALUES (?, ?, 'dm', ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(format!("{name_a} ↔ {name_b}"))
+    .bind(a)
+    .bind(b)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    state.broadcast(Some(project_id), "conversation", json!({"conversation_id": id}));
+    get_conversation(state, &id).await
+}
+
+pub async fn create_thread(
+    state: &AppState,
+    project_id: &str,
+    topic: &str,
+    created_by: Option<&str>,
+) -> Result<Conversation> {
+    let channel = ensure_conversation(state, project_id, "channel").await?;
+    let id = new_id("conv");
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO conversations (id, project_id, kind, title, parent_id, created_by, created_at, updated_at) VALUES (?, ?, 'thread', ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(topic)
+    .bind(&channel.id)
+    .bind(created_by)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    state.broadcast(Some(project_id), "conversation", json!({"conversation_id": id}));
+    get_conversation(state, &id).await
+}
+
+pub async fn enqueue_inbox(
+    state: &AppState,
+    project_id: &str,
+    member_id: &str,
+    trigger_type: &str,
+    source_message_id: Option<&str>,
+    conversation_id: Option<&str>,
+    payload: Value,
+    depth: i64,
+) -> Result<bool> {
+    let max_depth: i64 = std::env::var("DOMO_MAX_CHAIN_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10);
+    if depth > max_depth {
+        emit_event(
+            state,
+            Some(project_id),
+            Some(member_id),
+            "chain.stop",
+            "自动协作链超过最大深度，已停止继续唤醒",
+            json!({"depth": depth, "max_depth": max_depth, "trigger": trigger_type}),
+        )
+        .await;
+        return Ok(false);
+    }
+    let statuses: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.status, m.status FROM projects p JOIN project_members m ON m.project_id = p.id WHERE p.id = ? AND m.id = ?",
+    )
+    .bind(project_id)
+    .bind(member_id)
+    .fetch_optional(state.db())
+    .await?;
+    let Some((project_status, member_status)) = statuses else {
+        return Ok(false);
+    };
+    if project_status != "active" || member_status == "paused" || member_status == "stopped" {
+        return Ok(false);
+    }
+    if let Some(source_id) = source_message_id {
+        let dup: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM inbox WHERE member_id = ? AND source_message_id = ? AND status IN ('pending','processing') LIMIT 1",
+        )
+        .bind(member_id)
+        .bind(source_id)
+        .fetch_optional(state.db())
+        .await?;
+        if dup.is_some() {
+            return Ok(false);
+        }
+    }
+    let id = new_id("inb");
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO inbox (id, project_id, member_id, trigger_type, source_message_id, conversation_id, payload, status, depth, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+    )
+    .bind(&id)
+    .bind(project_id)
+    .bind(member_id)
+    .bind(trigger_type)
+    .bind(source_message_id)
+    .bind(conversation_id)
+    .bind(json_text(&payload))
+    .bind(depth)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    state.broadcast(Some(project_id), "inbox", json!({"member_id": member_id}));
+    state.notify_scheduler();
+    Ok(true)
+}
+
+async fn touch_project(state: &AppState, project_id: &str) {
+    let ts = now();
+    let _ = sqlx::query("UPDATE projects SET last_activity_at = ?, updated_at = ? WHERE id = ?")
+        .bind(&ts)
+        .bind(&ts)
+        .bind(project_id)
+        .execute(state.db())
+        .await;
+}
+
+#[derive(Debug, Clone)]
+pub struct NewMessage {
+    pub project_id: String,
+    pub conversation_id: String,
+    pub sender_type: String,
+    pub sender_member_id: Option<String>,
+    pub sender_name: Option<String>,
+    pub kind: String,
+    pub title: Option<String>,
+    pub content: String,
+    pub mentions: Option<Vec<String>>,
+    pub refs: Option<Value>,
+    pub allow_triggers: bool,
+}
+
+fn resolve_member_refs(members: &[Member], raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let needle = item.trim().trim_start_matches('@');
+        if needle.is_empty() {
+            continue;
+        }
+        if let Some(m) = members.iter().find(|m| m.id == needle) {
+            if !out.contains(&m.id) {
+                out.push(m.id.clone());
+            }
+            continue;
+        }
+        let lower = needle.to_lowercase();
+        if let Some(m) = members.iter().find(|m| {
+            m.name.to_lowercase() == lower
+                || m.title.to_lowercase() == lower
+                || m.role_key.to_lowercase() == lower
+                || (m.kind == "assistant" && (lower == "助理" || lower == "小助" || lower == "assistant"))
+        }) {
+            if !out.contains(&m.id) {
+                out.push(m.id.clone());
+            }
+        }
+    }
+    out
+}
+
+pub async fn post_message(state: &AppState, input: NewMessage) -> Result<Message> {
+    let conv = get_conversation(state, &input.conversation_id).await?;
+    if conv.project_id != input.project_id {
+        return Err(anyhow!("会话不属于该项目"));
+    }
+    let members = list_members(state, &input.project_id).await?;
+    let mut mention_ids: Vec<String> = Vec::new();
+    if let Some(list) = &input.mentions {
+        mention_ids.extend(resolve_member_refs(&members, list));
+    }
+    // Parse @name in content as well.
+    for m in &members {
+        let candidates = [m.name.clone(), m.title.clone()];
+        for cand in candidates {
+            if !cand.is_empty() && input.content.contains(&format!("@{cand}")) {
+                if !mention_ids.contains(&m.id) {
+                    mention_ids.push(m.id.clone());
+                }
+            }
+        }
+    }
+    if input.content.contains("@助理") || input.content.contains("@小助") {
+        if let Some(a) = members.iter().find(|m| m.kind == "assistant") {
+            if !mention_ids.contains(&a.id) {
+                mention_ids.push(a.id.clone());
+            }
+        }
+    }
+
+    let sender_name = if let Some(name) = &input.sender_name {
+        name.clone()
+    } else if let Some(mid) = &input.sender_member_id {
+        members
+            .iter()
+            .find(|m| &m.id == mid)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "成员".to_string())
+    } else if input.sender_type == "user" {
+        "我".to_string()
+    } else {
+        "系统".to_string()
+    };
+
+    let id = new_id("msg");
+    let ts = now();
+    let refs = input.refs.unwrap_or_else(|| json!({}));
+    let mentions_json = json!(&mention_ids);
+    let kind = if input.kind.is_empty() { "chat".to_string() } else { input.kind.clone() };
+    sqlx::query(
+        "INSERT INTO messages (id, project_id, conversation_id, sender_type, sender_member_id, sender_name, kind, title, content, refs, mentions, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&input.project_id)
+    .bind(&input.conversation_id)
+    .bind(&input.sender_type)
+    .bind(&input.sender_member_id)
+    .bind(&sender_name)
+    .bind(&kind)
+    .bind(&input.title)
+    .bind(&input.content)
+    .bind(json_text(&refs))
+    .bind(mentions_json.to_string())
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    let _ = sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+        .bind(&ts)
+        .bind(&input.conversation_id)
+        .execute(state.db())
+        .await;
+    touch_project(state, &input.project_id).await;
+    state.broadcast(
+        Some(&input.project_id),
+        "message",
+        json!({"message_id": id, "conversation_id": input.conversation_id}),
+    );
+
+    if input.allow_triggers {
+        let sender_member = input.sender_member_id.as_ref();
+        let child_depth = if input.sender_type == "member" {
+            if let Some(mid) = sender_member {
+                members
+                    .iter()
+                    .find(|m| &m.id == mid)
+                    .map(|m| m.current_depth + 1)
+                    .unwrap_or(1)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        let payload = json!({
+            "message_id": id,
+            "conversation_id": input.conversation_id,
+            "conversation_kind": conv.kind,
+            "conversation_title": conv.title,
+            "sender_name": sender_name,
+            "sender_type": input.sender_type,
+            "content": input.content,
+            "title": input.title,
+            "refs": refs,
+        });
+        let mut targets: Vec<(String, &str)> = Vec::new();
+        // Mentions always wake the mentioned member (except the sender).
+        for mid in &mention_ids {
+            if Some(mid) != sender_member && !(input.sender_type == "member" && Some(mid) == sender_member) {
+                targets.push((mid.clone(), "mention"));
+            }
+        }
+        match conv.kind.as_str() {
+            "assistant" => {
+                if input.sender_type == "user" {
+                    let assistant = members.iter().find(|m| m.kind == "assistant");
+                    if let Some(a) = assistant {
+                        targets.push((a.id.clone(), "user_message"));
+                    }
+                }
+            }
+            "channel" => {
+                if input.sender_type == "user" && targets.is_empty() {
+                    if let Some(a) = members.iter().find(|m| m.kind == "assistant") {
+                        targets.push((a.id.clone(), "channel_message"));
+                    }
+                }
+            }
+            "thread" => {
+                if input.sender_type == "user" && targets.is_empty() {
+                    if let Some(a) = members.iter().find(|m| m.kind == "assistant") {
+                        targets.push((a.id.clone(), "thread_message"));
+                    }
+                }
+                if input.sender_type == "member" {
+                    // Direct reply wakes the previous member sender in this thread.
+                    let prev: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT sender_member_id FROM messages WHERE conversation_id = ? AND id != ? AND sender_type = 'member' AND sender_member_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+                    )
+                    .bind(&input.conversation_id)
+                    .bind(&id)
+                    .fetch_optional(state.db())
+                    .await?;
+                    if let Some(Some(prev_member)) = prev {
+                        if Some(&prev_member) != sender_member {
+                            targets.push((prev_member, "reply"));
+                        }
+                    }
+                }
+            }
+            "dm" => {
+                let sender_str = sender_member.map(|s| s.as_str());
+                let other = if conv.member_a_id.as_deref() == sender_str {
+                    conv.member_b_id.clone()
+                } else {
+                    conv.member_a_id.clone()
+                };
+                if let Some(other_id) = other {
+                    if Some(other_id.as_str()) != sender_str {
+                        targets.push((other_id, "dm"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut seen = Vec::new();
+        for (target_id, trigger) in targets {
+            if seen.contains(&target_id) {
+                continue;
+            }
+            if !members.iter().any(|m| m.id == target_id) {
+                continue;
+            }
+            seen.push(target_id.clone());
+            enqueue_inbox(
+                state,
+                &input.project_id,
+                &target_id,
+                trigger,
+                Some(&id),
+                Some(&input.conversation_id),
+                payload.clone(),
+                child_depth,
+            )
+            .await?;
+        }
+    }
+
+    sqlx::query_as::<_, Message>("SELECT * FROM messages WHERE id = ?")
+        .bind(&id)
+        .fetch_one(state.db())
+        .await
+        .context("消息写入失败")
+}
+
+pub async fn user_send_message(state: &AppState, project_id: &str, content: &str) -> Result<Message> {
+    let project = get_project(state, project_id).await?;
+    if project.status == "archived" {
+        return Err(anyhow!("项目已归档，无法发送消息"));
+    }
+    let assistant_conv = ensure_conversation(state, project_id, "assistant").await?;
+    post_message(
+        state,
+        NewMessage {
+            project_id: project_id.to_string(),
+            conversation_id: assistant_conv.id,
+            sender_type: "user".to_string(),
+            sender_member_id: None,
+            sender_name: Some("我".to_string()),
+            kind: "chat".to_string(),
+            title: None,
+            content: content.to_string(),
+            mentions: None,
+            refs: None,
+            allow_triggers: true,
+        },
+    )
+    .await
+}
+
+pub async fn user_post_to_conversation(
+    state: &AppState,
+    project_id: &str,
+    conversation_id: &str,
+    content: &str,
+    mentions: Option<Vec<String>>,
+) -> Result<Message> {
+    post_message(
+        state,
+        NewMessage {
+            project_id: project_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            sender_type: "user".to_string(),
+            sender_member_id: None,
+            sender_name: Some("我".to_string()),
+            kind: "chat".to_string(),
+            title: None,
+            content: content.to_string(),
+            mentions,
+            refs: None,
+            allow_triggers: true,
+        },
+    )
+    .await
+}
+
+pub fn sanitize_relative_path(rel: &str) -> Result<PathBuf> {
+    let normalized = rel.replace('\\', "/");
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(anyhow!("只能使用项目工作区内的相对路径"));
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(c) => clean.push(c),
+            Component::CurDir => {}
+            _ => return Err(anyhow!("路径不能包含 .. 或根目录")),
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(anyhow!("路径为空"));
+    }
+    Ok(clean)
+}
+
+pub fn write_workspace_file(project: &Project, rel_path: &str, content: &str) -> Result<PathBuf> {
+    let rel = sanitize_relative_path(rel_path)?;
+    let root = PathBuf::from(&project.workspace_path);
+    std::fs::create_dir_all(&root)?;
+    let full = root.join(&rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&full, content)?;
+    Ok(full)
+}
+
+fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
+    if let Some(k) = kind {
+        if !k.trim().is_empty() {
+            return k.to_string();
+        }
+    }
+    let ext = path
+        .and_then(|p| Path::new(p).extension())
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "prototype".to_string(),
+        "md" | "txt" | "rst" => "doc".to_string(),
+        "diff" | "patch" => "diff".to_string(),
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => "image".to_string(),
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "java" | "json" | "toml" | "yaml" | "yml" | "css" => "file".to_string(),
+        _ => "doc".to_string(),
+    }
+}
+
+const MAX_PREVIEW: usize = 80_000;
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("\n...（内容已截断）");
+        out
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareArtifactInput {
+    pub title: String,
+    pub kind: Option<String>,
+    pub path: Option<String>,
+    pub description: Option<String>,
+    pub content: Option<String>,
+    pub url: Option<String>,
+    pub target: Option<String>,
+}
+
+pub async fn share_artifact(
+    state: &AppState,
+    member_id: &str,
+    input: ShareArtifactInput,
+) -> Result<Artifact> {
+    let member = get_member(state, member_id).await?;
+    let project = get_project(state, &member.project_id).await?;
+    let path = input
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.replace('\\', "/"));
+    let mut preview = input.content.clone();
+    if let (Some(rel), Some(content)) = (path.as_deref(), input.content.as_deref()) {
+        let full = write_workspace_file(&project, rel, content)?;
+        emit_event(
+            state,
+            Some(&project.id),
+            Some(member_id),
+            "file_change",
+            &format!("写入文件 {}", rel),
+            json!({"path": rel, "absolute_path": full.to_string_lossy()}),
+        )
+        .await;
+        preview = Some(truncate_chars(content, MAX_PREVIEW));
+    } else if let Some(rel) = path.as_deref() {
+        if let Ok(rel_clean) = sanitize_relative_path(rel) {
+            let full = PathBuf::from(&project.workspace_path).join(rel_clean);
+            if full.exists() {
+                if let Ok(bytes) = std::fs::read(&full) {
+                    if let Ok(text) = String::from_utf8(bytes) {
+                        preview = Some(truncate_chars(&text, MAX_PREVIEW));
+                    } else {
+                        preview = Some("[二进制文件，请在本地打开查看]".to_string());
+                    }
+                }
+            }
+        }
+    }
+    let kind = infer_artifact_kind(input.kind.as_deref(), path.as_deref());
+    let description = input.description.unwrap_or_default();
+    let url = input.url.clone().filter(|u| !u.trim().is_empty());
+    let ts = now();
+
+    let existing: Option<Artifact> = if let Some(rel) = &path {
+        sqlx::query_as::<_, Artifact>("SELECT * FROM artifacts WHERE project_id = ? AND path = ? LIMIT 1")
+            .bind(&project.id)
+            .bind(rel)
+            .fetch_optional(state.db())
+            .await?
+    } else {
+        None
+    };
+
+    let artifact_id = if let Some(existing) = existing {
+        let new_version = existing.version + 1;
+        sqlx::query(
+            "UPDATE artifacts SET member_id = ?, title = ?, kind = ?, description = ?, content = ?, url = ?, version = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(member_id)
+        .bind(&input.title)
+        .bind(&kind)
+        .bind(&description)
+        .bind(&preview)
+        .bind(&url)
+        .bind(new_version)
+        .bind(&ts)
+        .bind(&existing.id)
+        .execute(state.db())
+        .await?;
+        existing.id
+    } else {
+        let id = new_id("art");
+        sqlx::query(
+            "INSERT INTO artifacts (id, project_id, member_id, title, kind, path, description, content, url, version, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        )
+        .bind(&id)
+        .bind(&project.id)
+        .bind(member_id)
+        .bind(&input.title)
+        .bind(&kind)
+        .bind(&path)
+        .bind(&description)
+        .bind(&preview)
+        .bind(&url)
+        .bind(&ts)
+        .bind(&ts)
+        .execute(state.db())
+        .await?;
+        id
+    };
+
+    let artifact = sqlx::query_as::<_, Artifact>("SELECT * FROM artifacts WHERE id = ?")
+        .bind(&artifact_id)
+        .fetch_one(state.db())
+        .await?;
+
+    emit_event(
+        state,
+        Some(&project.id),
+        Some(member_id),
+        "artifact.shared",
+        &format!("{} 共享产物「{}」", member.name, artifact.title),
+        json!({"artifact_id": artifact.id, "path": artifact.path, "kind": artifact.kind}),
+    )
+    .await;
+    state.broadcast(Some(&project.id), "artifact", json!({"artifact_id": artifact.id}));
+
+    let target_conv = match input.target.as_deref().unwrap_or("channel") {
+        "" | "channel" => Some(ensure_conversation(state, &project.id, "channel").await?),
+        "assistant" => Some(ensure_conversation(state, &project.id, "assistant").await?),
+        other => get_conversation(state, other).await.ok().filter(|c| c.project_id == project.id),
+    };
+    if let Some(conv) = target_conv {
+        let content = if description.trim().is_empty() {
+            match &path {
+                Some(p) => format!("产物：{}（{}）", artifact.title, p),
+                None => format!("产物：{}", artifact.title),
+            }
+        } else {
+            description.clone()
+        };
+        let _ = post_message(
+            state,
+            NewMessage {
+                project_id: project.id.clone(),
+                conversation_id: conv.id,
+                sender_type: "member".to_string(),
+                sender_member_id: Some(member_id.to_string()),
+                sender_name: Some(member.name.clone()),
+                kind: "artifact".to_string(),
+                title: Some(artifact.title.clone()),
+                content,
+                mentions: None,
+                refs: Some(json!({
+                    "artifact_id": artifact.id,
+                    "path": artifact.path,
+                    "artifact_kind": artifact.kind
+                })),
+                allow_triggers: true,
+            },
+        )
+        .await;
+    }
+    Ok(artifact)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionOption {
+    pub label: String,
+    #[serde(default)]
+    pub impact: String,
+}
+
+fn normalize_options(options: &Value) -> Value {
+    let mut out = Vec::new();
+    if let Some(arr) = options.as_array() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                out.push(json!({"label": s, "impact": ""}));
+            } else if item.is_object() {
+                let label = item
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("选项")
+                    .to_string();
+                let impact = item
+                    .get("impact")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                out.push(json!({"label": label, "impact": impact}));
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+pub async fn request_decision(
+    state: &AppState,
+    member_id: &str,
+    kind: &str,
+    title: &str,
+    background: &str,
+    options: Value,
+    recommendation: &str,
+) -> Result<Decision> {
+    let member = get_member(state, member_id).await?;
+    let project_id = member.project_id.clone();
+    let opts = normalize_options(&options);
+    let id = new_id("dec");
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO decisions (id, project_id, created_by_member_id, created_by_name, kind, title, background, options, recommendation, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)",
+    )
+    .bind(&id)
+    .bind(&project_id)
+    .bind(member_id)
+    .bind(&member.name)
+    .bind(kind)
+    .bind(title)
+    .bind(background)
+    .bind(opts.to_string())
+    .bind(recommendation)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+
+    let assistant_conv = ensure_conversation(state, &project_id, "assistant").await?;
+    let msg = post_message(
+        state,
+        NewMessage {
+            project_id: project_id.clone(),
+            conversation_id: assistant_conv.id.clone(),
+            sender_type: "member".to_string(),
+            sender_member_id: Some(member_id.to_string()),
+            sender_name: Some(member.name.clone()),
+            kind: if kind == "approval" { "approval".to_string() } else { "decision".to_string() },
+            title: Some(title.to_string()),
+            content: background.to_string(),
+            mentions: None,
+            refs: Some(json!({"decision_id": id})),
+            allow_triggers: false,
+        },
+    )
+    .await?;
+
+    let assistant = assistant_member(state, &project_id).await?;
+    enqueue_inbox(
+        state,
+        &project_id,
+        &assistant.id,
+        if kind == "approval" { "approval" } else { "decision" },
+        Some(&msg.id),
+        Some(&assistant_conv.id),
+        json!({
+            "decision_id": id,
+            "decision_kind": kind,
+            "title": title,
+            "background": background,
+            "recommendation": recommendation,
+            "requested_by": member.name,
+            "requested_by_member_id": member_id,
+        }),
+        0,
+    )
+    .await?;
+
+    emit_event(
+        state,
+        Some(&project_id),
+        Some(member_id),
+        "decision.created",
+        &format!("{} 发起{}：{}", member.name, if kind == "approval" { "审批请求" } else { "决策请求" }, title),
+        json!({"decision_id": id, "kind": kind}),
+    )
+    .await;
+    state.broadcast(Some(&project_id), "decision", json!({"decision_id": id}));
+    update_project_waiting_flag(state, &project_id).await;
+    sqlx::query_as::<_, Decision>("SELECT * FROM decisions WHERE id = ?")
+        .bind(&id)
+        .fetch_one(state.db())
+        .await
+        .context("决策写入失败")
+}
+
+pub async fn update_project_waiting_flag(state: &AppState, project_id: &str) {
+    // Derived status is computed on read; this just nudges the UI.
+    state.broadcast(Some(project_id), "project", json!({"project_id": project_id}));
+    touch_project_and_broadcast(state, project_id).await;
+}
+
+async fn touch_project_and_broadcast(state: &AppState, project_id: &str) {
+    touch_project(state, project_id).await;
+}
+
+pub async fn resolve_decision(
+    state: &AppState,
+    decision_id: &str,
+    option_index: Option<i64>,
+    response: Option<String>,
+) -> Result<Decision> {
+    let decision = sqlx::query_as::<_, Decision>("SELECT * FROM decisions WHERE id = ?")
+        .bind(decision_id)
+        .fetch_one(state.db())
+        .await
+        .context("决策不存在")?;
+    if decision.status != "open" {
+        return Err(anyhow!("该决策已经处理过了"));
+    }
+    let options = decision.options.as_array().cloned().unwrap_or_default();
+    let chosen_label = if let Some(idx) = option_index {
+        let opt = options
+            .get(idx as usize)
+            .ok_or_else(|| anyhow!("无效的选项"))?;
+        Some(
+            opt.get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("选项")
+                .to_string(),
+        )
+    } else if let Some(resp) = response.as_ref().filter(|r| !r.trim().is_empty()) {
+        Some(resp.trim().to_string())
+    } else {
+        None
+    };
+    let Some(chosen_label) = chosen_label else {
+        return Err(anyhow!("请选择一个选项或填写回复"));
+    };
+    let normalized_response = response.filter(|r| !r.trim().is_empty());
+    let ts = now();
+    sqlx::query(
+        "UPDATE decisions SET status = 'resolved', chosen_option = ?, chosen_label = ?, user_response = ?, resolved_at = ? WHERE id = ?",
+    )
+    .bind(option_index)
+    .bind(&chosen_label)
+    .bind(&normalized_response)
+    .bind(&ts)
+    .bind(decision_id)
+    .execute(state.db())
+    .await?;
+    let project_id = decision.project_id.clone();
+    let assistant_conv = ensure_conversation(state, &project_id, "assistant").await?;
+    let result_content = match &normalized_response {
+        Some(r) => r.clone(),
+        None => chosen_label.clone(),
+    };
+    let msg = post_message(
+        state,
+        NewMessage {
+            project_id: project_id.clone(),
+            conversation_id: assistant_conv.id.clone(),
+            sender_type: "user".to_string(),
+            sender_member_id: None,
+            sender_name: Some("我".to_string()),
+            kind: "decision_result".to_string(),
+            title: Some(format!("已决定：{}", decision.title)),
+            content: result_content,
+            mentions: None,
+            refs: Some(json!({
+                "decision_id": decision.id,
+                "chosen_option": option_index,
+                "chosen_label": chosen_label
+            })),
+            allow_triggers: false,
+        },
+    )
+    .await?;
+
+    let payload = json!({
+        "decision_id": decision.id,
+        "decision_kind": decision.kind,
+        "title": decision.title,
+        "chosen_option": option_index,
+        "chosen_label": chosen_label,
+        "user_response": normalized_response,
+        "requested_by_member_id": decision.created_by_member_id,
+        "result_message_id": msg.id,
+    });
+    let assistant = assistant_member(state, &project_id).await?;
+    enqueue_inbox(
+        state,
+        &project_id,
+        &assistant.id,
+        "decision_resolved",
+        Some(&msg.id),
+        Some(&assistant_conv.id),
+        payload.clone(),
+        0,
+    )
+    .await?;
+    if let Some(requester) = &decision.created_by_member_id {
+        if requester != &assistant.id {
+            enqueue_inbox(
+                state,
+                &project_id,
+                requester,
+                "decision_resolved",
+                Some(&msg.id),
+                None,
+                payload.clone(),
+                1,
+            )
+            .await?;
+        }
+    }
+    emit_event(
+        state,
+        Some(&project_id),
+        None,
+        "decision.resolved",
+        &format!("用户已决定「{}」：{}", decision.title, chosen_label),
+        json!({"decision_id": decision.id, "chosen_label": chosen_label}),
+    )
+    .await;
+    state.broadcast(Some(&project_id), "decision", json!({"decision_id": decision.id}));
+    update_project_waiting_flag(state, &project_id).await;
+    sqlx::query_as::<_, Decision>("SELECT * FROM decisions WHERE id = ?")
+        .bind(decision_id)
+        .fetch_one(state.db())
+        .await
+        .context("决策读取失败")
+}
+
+pub async fn work_item_upsert(
+    state: &AppState,
+    actor_member_id: Option<&str>,
+    actor_label: Option<&str>,
+    project_id: Option<&str>,
+    input: &Value,
+) -> Result<WorkItem> {
+    let (project_id, actor_name) = if let Some(mid) = actor_member_id {
+        let m = get_member(state, mid).await?;
+        (m.project_id, m.name)
+    } else {
+        (
+            project_id
+                .map(|s| s.to_string())
+                .ok_or_else(|| anyhow!("缺少项目"))?,
+            actor_label.unwrap_or("我").to_string(),
+        )
+    };
+    let id = input.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let title = input.get("title").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let description = input.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let status = input.get("status").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let priority = input.get("priority").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let note = input.get("note").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let owner_raw = input.get("owner").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let members = list_members(state, &project_id).await?;
+    let resolve_owner = |raw: &str| -> Option<String> {
+        let needle = raw.trim().trim_start_matches('@').to_lowercase();
+        if needle.is_empty() || needle == "none" || needle == "无" {
+            return None;
+        }
+        members
+            .iter()
+            .find(|m| {
+                m.id.to_lowercase() == needle
+                    || m.name.to_lowercase() == needle
+                    || m.title.to_lowercase() == needle
+                    || m.role_key.to_lowercase() == needle
+            })
+            .map(|m| m.id.clone())
+    };
+
+    let existing: Option<WorkItem> = if let Some(wid) = id {
+        let item = sqlx::query_as::<_, WorkItem>("SELECT * FROM work_items WHERE id = ?")
+            .bind(wid)
+            .fetch_optional(state.db())
+            .await?
+            .ok_or_else(|| anyhow!("工作项不存在"))?;
+        if item.project_id != project_id {
+            return Err(anyhow!("工作项不属于该项目"));
+        }
+        Some(item)
+    } else {
+        None
+    };
+
+    let ts = now();
+    let item_id = if let Some(existing) = existing {
+        let new_title = title.unwrap_or(existing.title.clone());
+        if new_title.trim().is_empty() {
+            return Err(anyhow!("工作项标题不能为空"));
+        }
+        let new_status = status.unwrap_or(existing.status.clone());
+        let new_owner = match &owner_raw {
+            Some(raw) => resolve_owner(raw),
+            None => existing.owner_member_id.clone(),
+        };
+        let new_desc = description.unwrap_or(existing.description.clone());
+        let new_priority = priority.unwrap_or(existing.priority.clone());
+        let new_note = note.unwrap_or(existing.note.clone());
+        sqlx::query(
+            "UPDATE work_items SET title = ?, description = ?, status = ?, owner_member_id = ?, priority = ?, note = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(&new_title)
+        .bind(&new_desc)
+        .bind(&new_status)
+        .bind(&new_owner)
+        .bind(&new_priority)
+        .bind(&new_note)
+        .bind(&ts)
+        .bind(&existing.id)
+        .execute(state.db())
+        .await?;
+        let updated = sqlx::query_as::<_, WorkItem>("SELECT * FROM work_items WHERE id = ?")
+            .bind(&existing.id)
+            .fetch_one(state.db())
+            .await?;
+        if updated.owner_member_id != existing.owner_member_id {
+            if let Some(owner_id) = &updated.owner_member_id {
+                if actor_member_id != Some(owner_id.as_str()) {
+                    enqueue_inbox(
+                        state,
+                        &project_id,
+                        owner_id,
+                        "assigned",
+                        None,
+                        None,
+                        json!({"work_item_id": updated.id, "title": updated.title, "description": updated.description, "assigned_by": actor_name}),
+                        0,
+                    )
+                    .await?;
+                }
+            }
+        }
+        if updated.status == "blocked" && existing.status != "blocked" {
+            if let Ok(assistant) = assistant_member(state, &project_id).await {
+                if actor_member_id != Some(assistant.id.as_str()) {
+                    enqueue_inbox(
+                        state,
+                        &project_id,
+                        &assistant.id,
+                        "blocked",
+                        None,
+                        None,
+                        json!({"work_item_id": updated.id, "title": updated.title, "note": updated.note, "blocked_by": actor_name}),
+                        0,
+                    )
+                    .await?;
+                }
+            }
+        }
+        updated
+    } else {
+        let title = title.unwrap_or_default();
+        if title.trim().is_empty() {
+            return Err(anyhow!("工作项标题不能为空"));
+        }
+        let new_id_val = new_id("wi");
+        let new_status = status.unwrap_or_else(|| "todo".to_string());
+        let new_owner = owner_raw.as_deref().and_then(|r| resolve_owner(r));
+        let new_desc = description.unwrap_or_default();
+        let new_priority = priority.unwrap_or_else(|| "normal".to_string());
+        let new_note = note.unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO work_items (id, project_id, title, description, status, owner_member_id, priority, note, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&new_id_val)
+        .bind(&project_id)
+        .bind(&title)
+        .bind(&new_desc)
+        .bind(&new_status)
+        .bind(&new_owner)
+        .bind(&new_priority)
+        .bind(&new_note)
+        .bind(actor_member_id.map(|s| s.to_string()).or_else(|| Some(actor_name.clone())))
+        .bind(&ts)
+        .bind(&ts)
+        .execute(state.db())
+        .await?;
+        let created = sqlx::query_as::<_, WorkItem>("SELECT * FROM work_items WHERE id = ?")
+            .bind(&new_id_val)
+            .fetch_one(state.db())
+            .await?;
+        if let Some(owner_id) = &created.owner_member_id {
+            if actor_member_id != Some(owner_id.as_str()) {
+                enqueue_inbox(
+                    state,
+                    &project_id,
+                    owner_id,
+                    "assigned",
+                    None,
+                    None,
+                    json!({"work_item_id": created.id, "title": created.title, "description": created.description, "assigned_by": actor_name}),
+                    0,
+                )
+                .await?;
+            }
+        }
+        created
+    };
+
+    emit_event(
+        state,
+        Some(&project_id),
+        actor_member_id,
+        "work_item.updated",
+        &format!("{}：{}", actor_name, item_id.title),
+        json!({"work_item_id": item_id.id, "status": item_id.status}),
+    )
+    .await;
+    state.broadcast(Some(&project_id), "work_item", json!({"work_item_id": item_id.id}));
+    Ok(item_id)
+}
+
+pub async fn add_memory(
+    state: &AppState,
+    project_id: Option<&str>,
+    scope: &str,
+    category: &str,
+    content: &str,
+    source: &str,
+    updated_by: &str,
+) -> Result<Memory> {
+    let mut team_id: Option<String> = None;
+    let resolved_project: Option<String> = match scope {
+        "project" => {
+            let pid = project_id.ok_or_else(|| anyhow!("项目记忆需要项目"))?;
+            let p = get_project(state, pid).await?;
+            team_id = Some(p.team_id);
+            Some(pid.to_string())
+        }
+        "team" => {
+            if let Some(pid) = project_id {
+                let p = get_project(state, pid).await?;
+                team_id = Some(p.team_id);
+            }
+            None
+        }
+        "user" => None,
+        _ => return Err(anyhow!("未知的记忆范围")),
+    };
+    let id = new_id("mem");
+    let ts = now();
+    let category = if category.trim().is_empty() { "事实" } else { category };
+    let source = if source.trim().is_empty() { "对话记录" } else { source };
+    sqlx::query(
+        "INSERT INTO memories (id, project_id, team_id, scope, category, content, source, updated_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&resolved_project)
+    .bind(&team_id)
+    .bind(scope)
+    .bind(category)
+    .bind(content)
+    .bind(source)
+    .bind(updated_by)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    emit_event(
+        state,
+        resolved_project.as_deref(),
+        None,
+        "memory.updated",
+        &format!("更新{}记忆「{}」", scope, category),
+        json!({"memory_id": id, "scope": scope}),
+    )
+    .await;
+    if let Some(pid) = resolved_project.as_deref() {
+        state.broadcast(Some(pid), "memory", json!({"memory_id": id}));
+        touch_project(state, pid).await;
+    } else {
+        state.broadcast(None, "memory", json!({"memory_id": id, "scope": scope}));
+    }
+    sqlx::query_as::<_, Memory>("SELECT * FROM memories WHERE id = ?")
+        .bind(&id)
+        .fetch_one(state.db())
+        .await
+        .context("记忆写入失败")
+}
+
+pub async fn post_report(
+    state: &AppState,
+    member_id: &str,
+    kind: &str,
+    title: &str,
+    content: &str,
+    artifact_ids: Vec<String>,
+) -> Result<Message> {
+    let member = get_member(state, member_id).await?;
+    let project_id = member.project_id.clone();
+    let kind = match kind {
+        "delivery" | "progress" | "report" => kind,
+        _ => "report",
+    };
+    let assistant_conv = ensure_conversation(state, &project_id, "assistant").await?;
+    let msg = post_message(
+        state,
+        NewMessage {
+            project_id: project_id.clone(),
+            conversation_id: assistant_conv.id,
+            sender_type: "member".to_string(),
+            sender_member_id: Some(member_id.to_string()),
+            sender_name: Some(member.name.clone()),
+            kind: kind.to_string(),
+            title: Some(title.to_string()),
+            content: content.to_string(),
+            mentions: Some(match kind {
+                "delivery" => vec!["我".to_string()],
+                _ => Vec::new(),
+            }),
+            refs: Some(json!({"artifact_ids": artifact_ids})),
+            allow_triggers: false,
+        },
+    )
+    .await?;
+    if kind == "delivery" {
+        let ts = now();
+        sqlx::query("UPDATE projects SET delivery_submitted = 1, updated_at = ?, last_activity_at = ? WHERE id = ?")
+            .bind(&ts)
+            .bind(&ts)
+            .bind(&project_id)
+            .execute(state.db())
+            .await?;
+        emit_event(
+            state,
+            Some(&project_id),
+            Some(member_id),
+            "delivery.submitted",
+            &format!("{} 提交交付说明：{}", member.name, title),
+            json!({"message_id": msg.id}),
+        )
+        .await;
+        state.broadcast(Some(&project_id), "project", json!({"delivery_submitted": true}));
+        update_project_waiting_flag(state, &project_id).await;
+    } else {
+        emit_event(
+            state,
+            Some(&project_id),
+            Some(member_id),
+            "report.posted",
+            &format!("{} 发布{}：{}", member.name, if kind == "progress" { "进展" } else { "汇报" }, title),
+            json!({"message_id": msg.id, "kind": kind}),
+        )
+        .await;
+    }
+    Ok(msg)
+}
+
+pub async fn build_state_snapshot(
+    state: &AppState,
+    project_id: &str,
+    member_id: Option<&str>,
+    conversation_id: Option<&str>,
+    limit: Option<i64>,
+) -> Result<Value> {
+    let project = get_project(state, project_id).await?;
+    let members = list_members(state, project_id).await?;
+    let me = match member_id {
+        Some(mid) => members.iter().find(|m| m.id == mid).cloned(),
+        None => None,
+    };
+    let work_items = sqlx::query_as::<_, WorkItem>(
+        "SELECT * FROM work_items WHERE project_id = ? ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'todo' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, created_at",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let artifacts = sqlx::query_as::<_, Artifact>(
+        "SELECT id, project_id, member_id, title, kind, path, description, substr(COALESCE(content, ''), 1, 1200) AS content, url, version, created_at, updated_at FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC LIMIT 30",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let decisions = sqlx::query_as::<_, Decision>(
+        "SELECT * FROM decisions WHERE project_id = ? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 25",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let memories = sqlx::query_as::<_, Memory>(
+        "SELECT * FROM memories WHERE (scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user' ORDER BY scope, updated_at DESC",
+    )
+    .bind(project_id)
+    .bind(&project.team_id)
+    .fetch_all(state.db())
+    .await?;
+    let conversations = sqlx::query_as::<_, Conversation>(
+        "SELECT * FROM conversations WHERE project_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let limit = limit.unwrap_or(40).clamp(10, 200);
+    let mut recent_conversations = Vec::new();
+    for conv in &conversations {
+        if conv.kind == "dm" {
+            if let Some(mid) = member_id {
+                if conv.member_a_id.as_deref() != Some(mid) && conv.member_b_id.as_deref() != Some(mid) {
+                    continue;
+                }
+            }
+        }
+        let messages = sqlx::query_as::<_, Message>(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(&conv.id)
+        .bind(limit)
+        .fetch_all(state.db())
+        .await?;
+        let mut ordered = messages;
+        ordered.reverse();
+        let msgs_json: Vec<Value> = ordered
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "sender_type": m.sender_type,
+                    "sender_name": m.sender_name,
+                    "kind": m.kind,
+                    "title": m.title,
+                    "content": truncate_chars(&m.content, 2500),
+                    "refs": m.refs,
+                    "created_at": m.created_at
+                })
+            })
+            .collect();
+        recent_conversations.push(json!({
+            "id": conv.id,
+            "kind": conv.kind,
+            "title": conv.title,
+            "parent_id": conv.parent_id,
+            "updated_at": conv.updated_at,
+            "messages": msgs_json
+        }));
+    }
+    let focused_messages: Vec<Value> = if let Some(cid) = conversation_id {
+        let msgs = sqlx::query_as::<_, Message>(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(cid)
+        .bind(limit)
+        .fetch_all(state.db())
+        .await?;
+        let mut ordered = msgs;
+        ordered.reverse();
+        ordered
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "sender_type": m.sender_type,
+                    "sender_name": m.sender_name,
+                    "kind": m.kind,
+                    "title": m.title,
+                    "content": m.content,
+                    "refs": m.refs,
+                    "created_at": m.created_at
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "now": now(),
+        "project": {
+            "id": project.id,
+            "name": project.name,
+            "goal": project.goal,
+            "background": project.background,
+            "expected_outcome": project.expected_outcome,
+            "constraints": project.constraints,
+            "workspace_path": project.workspace_path,
+            "status": project.status,
+            "delivery_submitted": project.delivery_submitted,
+            "guardrails": project.guardrails,
+            "budget_limit_usd": project.budget_limit_usd,
+            "budget_used_usd": project.budget_used_usd,
+            "team_name": project.team_name,
+            "team_revision": project.team_revision,
+        },
+        "me": me.map(|m| json!({
+            "id": m.id, "name": m.name, "title": m.title, "kind": m.kind, "role_key": m.role_key,
+            "description": m.description, "responsibilities": m.responsibilities, "working_style": m.working_style,
+            "knowledge": m.knowledge, "skills": m.skills, "mcp": m.mcp, "status": m.status
+        })),
+        "members": members.iter().map(|m| json!({
+            "id": m.id, "name": m.name, "title": m.title, "kind": m.kind, "role_key": m.role_key,
+            "status": m.status, "current_work": m.current_work, "responsibilities": m.responsibilities
+        })).collect::<Vec<_>>(),
+        "work_items": work_items,
+        "artifacts": artifacts,
+        "decisions": decisions,
+        "memories": memories,
+        "conversations": recent_conversations,
+        "focused_conversation_messages": focused_messages,
+        "guardrails_hint": "用户明确声明的把关规则必须遵守；对外副作用动作（推送、发布、部署、删除工作区外文件、付费等）默认需要用户确认。",
+        "collab_tools_hint": "你有一个名为 domo_collab 的协作 MCP 工具集：domo_list_state, domo_send_message, domo_start_thread, domo_reply, domo_share_artifact, domo_update_work_item, domo_request_decision, domo_post_report, domo_update_memory, domo_request_approval。请通过这些工具完成协作动作。"
+    }))
+}
+
+pub async fn find_member_by_token(state: &AppState, token: &str) -> Result<Member> {
+    sqlx::query_as::<_, Member>("SELECT * FROM project_members WHERE token = ?")
+        .bind(token)
+        .fetch_one(state.db())
+        .await
+        .context("无效的成员令牌")
+}
+
+pub async fn resolve_member_target(
+    state: &AppState,
+    member: &Member,
+    to: Option<&str>,
+) -> Result<Conversation> {
+    let members = list_members(state, &member.project_id).await?;
+    let to_raw = to.unwrap_or("channel").trim();
+    if to_raw.is_empty() || to_raw == "channel" || to_raw == "团队频道" || to_raw == "team" {
+        return ensure_conversation(state, &member.project_id, "channel").await;
+    }
+    if to_raw == "assistant" || to_raw == "助理" || to_raw == "小助" {
+        return ensure_conversation(state, &member.project_id, "assistant").await;
+    }
+    if let Some(conv) = sqlx::query_as::<_, Conversation>(
+        "SELECT * FROM conversations WHERE project_id = ? AND (id = ? OR title = ?) ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(&member.project_id)
+    .bind(to_raw)
+    .bind(to_raw)
+    .fetch_optional(state.db())
+    .await?
+    {
+        if conv.kind != "dm"
+            || conv.member_a_id.as_deref() == Some(member.id.as_str())
+            || conv.member_b_id.as_deref() == Some(member.id.as_str())
+        {
+            return Ok(conv);
+        }
+    }
+    let needle = to_raw.trim_start_matches('@').to_lowercase();
+    if let Some(other) = members.iter().find(|m| {
+        m.id != member.id
+            && (m.name.to_lowercase() == needle
+                || m.title.to_lowercase() == needle
+                || m.role_key.to_lowercase() == needle
+                || (m.kind == "assistant" && (needle == "助理" || needle == "小助" || needle == "assistant")))
+    }) {
+        return find_or_create_dm(state, &member.project_id, &member.id, &other.id).await;
+    }
+    // fall back to channel
+    ensure_conversation(state, &member.project_id, "channel").await
+}
+
+pub fn resolve_owner_name<'a>(members: &'a [Member], needle: &str) -> Option<&'a Member> {
+    let n = needle.trim().trim_start_matches('@').to_lowercase();
+    members.iter().find(|m| {
+        m.id.to_lowercase() == n
+            || m.name.to_lowercase() == n
+            || m.title.to_lowercase() == n
+            || m.role_key.to_lowercase() == n
+    })
+}
+
+pub async fn project_budget_exceeded(state: &AppState, project: &Project) -> bool {
+    project.budget_limit_usd > 0.0 && project.budget_used_usd >= project.budget_limit_usd
+}
+
+pub async fn read_workspace_preview(workspace: &str, path: &str) -> Result<String> {
+    let root = PathBuf::from(workspace);
+    let rel = sanitize_relative_path(path)?;
+    let full = root.join(rel);
+    let bytes = std::fs::read(&full).context("读取文件失败")?;
+    if bytes.len() > 300_000 {
+        return Ok(format!("[文件较大：{} 字节，请在本地打开查看]", bytes.len()));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(_) => Ok("[二进制文件，请在本地打开查看]".to_string()),
+    }
+}
+
+pub async fn get_usage_summary(state: &AppState, project_id: &str) -> Result<Value> {
+    let rows: Vec<(String, i64, i64, f64)> = sqlx::query_as(
+        "SELECT COALESCE(member_name, '未知'), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0) FROM usage WHERE project_id = ? GROUP BY member_name ORDER BY 4 DESC",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let mut by_member = Vec::new();
+    let mut total_cost = 0.0;
+    let mut total_in = 0i64;
+    let mut total_out = 0i64;
+    for (name, input, output, cost) in rows {
+        total_cost += cost;
+        total_in += input;
+        total_out += output;
+        by_member.push(json!({"member_name": name, "input_tokens": input, "output_tokens": output, "cost_usd": cost}));
+    }
+    Ok(json!({
+        "total_cost_usd": total_cost,
+        "total_input_tokens": total_in,
+        "total_output_tokens": total_out,
+        "by_member": by_member
+    }))
+}
+
+pub fn call_workspace_git(workspace: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .output()
+        .ok()?;
+    if output.status.success() {
+        Some(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        None
+    }
+}
+
+pub async fn count_open_decisions(state: &AppState, project_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM decisions WHERE project_id = ? AND status = 'open'",
+    )
+    .bind(project_id)
+    .fetch_one(state.db())
+    .await?)
+}
+
+pub async fn count_pending_inbox(state: &AppState, project_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM inbox WHERE project_id = ? AND status = 'pending'",
+    )
+    .bind(project_id)
+    .fetch_one(state.db())
+    .await?)
+}
+
+pub async fn row_exists(state: &AppState, table: &str, id: &str) -> bool {
+    let sql = format!("SELECT COUNT(*) FROM {table} WHERE id = ?");
+    sqlx::query_scalar::<_, i64>(&sql)
+        .bind(id)
+        .fetch_one(state.db())
+        .await
+        .map(|c| c > 0)
+        .unwrap_or(false)
+}
+
+pub async fn latest_team_revision(state: &AppState, team_id: &str) -> Result<i64> {
+    let rev: Option<i64> = sqlx::query_scalar("SELECT revision FROM teams WHERE id = ?")
+        .bind(team_id)
+        .fetch_optional(state.db())
+        .await?;
+    Ok(rev.unwrap_or(1))
+}
+
+#[allow(dead_code)]
+pub async fn rows_to_json(pool: &SqlitePool, sql: &str, project_id: &str) -> Result<Vec<Value>> {
+    let rows = sqlx::query(sql).bind(project_id).fetch_all(pool).await?;
+    let mut out = Vec::new();
+    for r in rows {
+        let mut obj = serde_json::Map::new();
+        for (i, col) in r.columns().iter().enumerate() {
+            let val: Option<String> = r.try_get(i).ok();
+            obj.insert(col.name().to_string(), json!(val));
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
