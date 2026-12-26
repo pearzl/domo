@@ -8,6 +8,7 @@ import { Icon } from '../components/Icon';
 import { DirectoryPicker } from '../components/DirectoryPicker';
 import { DomoAvatar } from '../components/DomoAvatar';
 import { useSpeechRecognition } from '../hooks/useSpeech';
+import { useAutoListenPref } from '../voicePrefs';
 import { clearStoredDraft, readStoredDraft, resolveDraftTeamId } from '../domo';
 import {
   Avatar,
@@ -388,12 +389,22 @@ function CreateProjectModal({
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [voiceText, setVoiceText] = useState('');
+  const [pendingEdited, setPendingEdited] = useState(false);
   const [aiFilling, setAiFilling] = useState(false);
   const [aiReply, setAiReply] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiFilled, setAiFilled] = useState<string[]>([]);
+  const [autoListen] = useAutoListenPref();
   const aiFillingRef = useRef(false);
+  const composingRef = useRef(false);
+  const userTouchedRef = useRef<Set<string>>(new Set());
   const initialTeamNameRef = useRef(typeof draft0.team_name === 'string' ? draft0.team_name : '');
+
+  const voice = useSpeechRecognition({
+    lang: 'zh-CN',
+    disabled: aiFilling || pending,
+    onTranscript: (text) => setVoiceText(text),
+  });
 
   const selectedTeam = teams.find((t) => t.id === teamId);
 
@@ -411,12 +422,13 @@ function CreateProjectModal({
   }, [teams, teamId]);
 
   const markEdited = (key: string) => {
+    userTouchedRef.current.add(key);
     setAiFilled((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : prev));
   };
 
-  const askDomo = async (raw?: string) => {
+  const askDomo = async (raw?: string): Promise<boolean> => {
     const text = (raw ?? voiceText).trim();
-    if (!text || aiFillingRef.current) return;
+    if (!text || aiFillingRef.current) return false;
     aiFillingRef.current = true;
     setAiFilling(true);
     setAiError(null);
@@ -441,62 +453,180 @@ function CreateProjectModal({
           },
         },
       });
-      setAiReply((res.reply || '').trim() || '已经帮你整理好了。');
       const d = res.project_draft || {};
       const filled: string[] = [];
-      const applyText = (key: string, value: unknown, setter: (v: string) => void) => {
+      const preserved: string[] = [];
+      const touched = userTouchedRef.current;
+      const canOverwrite = (key: string, current: string) =>
+        current.trim() === '' || !touched.has(key) || aiFilled.includes(key);
+      const applyText = (
+        key: string,
+        label: string,
+        value: unknown,
+        current: string,
+        setter: (v: string) => void,
+      ) => {
         if (typeof value === 'string' && value.trim()) {
+          if (!canOverwrite(key, current)) {
+            preserved.push(label);
+            return;
+          }
           setter(value.trim());
           filled.push(key);
         }
       };
-      applyText('name', d.name, setName);
-      applyText('goal', d.goal, setGoal);
-      applyText('background', d.background, setBackground);
-      applyText('expected_outcome', d.expected_outcome, setExpectedOutcome);
-      applyText('constraints', d.constraints, setConstraints);
-      applyText('guardrails', d.guardrails, setGuardrails);
+      applyText('name', '项目名称', d.name, name, setName);
+      applyText('goal', '项目目标', d.goal, goal, setGoal);
+      applyText('background', '背景说明', d.background, background, setBackground);
+      applyText('expected_outcome', '期望成果', d.expected_outcome, expectedOutcome, setExpectedOutcome);
+      applyText('constraints', '约束条件', d.constraints, constraints, setConstraints);
+      applyText('guardrails', '把关规则', d.guardrails, guardrails, setGuardrails);
       if (d.budget_limit_usd !== undefined && d.budget_limit_usd !== null && String(d.budget_limit_usd).trim() !== '') {
         const n = Number(d.budget_limit_usd);
         if (Number.isFinite(n) && n > 0) {
-          setBudget(String(n));
-          filled.push('budget_limit_usd');
+          if (!canOverwrite('budget_limit_usd', budget)) {
+            preserved.push('预算上限');
+          } else {
+            setBudget(String(n));
+            filled.push('budget_limit_usd');
+          }
         }
       }
       const resolvedTeam = resolveDraftTeamId(d, teams);
       if (resolvedTeam) {
-        setTeamId(resolvedTeam);
-        filled.push('team_id');
+        if (!canOverwrite('team_id', teamId)) {
+          preserved.push('执行团队');
+        } else {
+          setTeamId(resolvedTeam);
+          filled.push('team_id');
+        }
       }
       if (typeof d.workspace_path === 'string' && d.workspace_path.trim()) {
-        setWorkspacePath(d.workspace_path.trim());
-        filled.push('workspace_path');
+        if (!canOverwrite('workspace_path', workspacePath)) {
+          preserved.push('工作区路径');
+        } else {
+          setWorkspacePath(d.workspace_path.trim());
+          filled.push('workspace_path');
+        }
       }
-      setAiFilled(filled);
+      setAiFilled((prev) => {
+        const untouched = prev.filter((k) => !filled.includes(k) && !touched.has(k));
+        return Array.from(new Set([...untouched, ...filled]));
+      });
+      let reply = (res.reply || '').trim() || '已经帮你整理好了。';
+      if (preserved.length > 0) {
+        reply += `\n已保留你手动填写的 ${preserved.length} 项内容（${preserved.join('、')}），未静默覆盖。`;
+      }
+      setAiReply(reply);
       if (filled.length > 0) {
         toast(`Domo 已帮你填写了 ${filled.length} 项内容`);
+      } else if (preserved.length > 0) {
+        toast(`已保留你手填的 ${preserved.length} 项内容`);
       }
+      // 成功后清空语音区并回到空闲；失败路径由 catch 保留转写与待确认态
+      setVoiceText('');
+      setPendingEdited(false);
+      voice.reset();
+      return true;
     } catch (e) {
       setAiError(errorMessage(e));
+      return false;
     } finally {
       aiFillingRef.current = false;
       setAiFilling(false);
     }
   };
 
-  const speech = useSpeechRecognition({
-    lang: 'zh-CN',
-    onTranscript: (text) => setVoiceText(text),
-    onDone: (text) => {
-      const clean = text.trim();
-      if (!clean) return;
-      setVoiceText(clean);
-      void askDomo(clean);
-    },
-  });
+  const isRecording =
+    voice.phase === 'starting' || voice.phase === 'listening' || voice.phase === 'processing';
+  const isPending = voice.phase === 'pending';
+
+  useEffect(() => {
+    if (voice.phase === 'pending') setPendingEdited(false);
+  }, [voice.phase]);
+
+  // Esc 取消录音并丢弃（录音中失焦不自动中断；普通表单字段聚焦不触发自动收音）
+  useEffect(() => {
+    if (!isRecording) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        voice.cancel();
+        setPendingEdited(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isRecording, voice]);
+
+  const startManualVoice = () => {
+    if (!voice.supported || aiFilling || pending) return;
+    if (voice.phase === 'starting' || voice.phase === 'listening') {
+      voice.finish();
+      return;
+    }
+    if (voice.phase === 'processing' || isPending) return;
+    voice.start({ baseText: voiceText });
+  };
+
+  const onVoiceFocus = () => {
+    if (composingRef.current) return;
+    if (!autoListen || aiFilling || pending || !voice.supported || voice.autoBlocked) return;
+    if (voice.phase !== 'idle') return;
+    // 仅空输入/语音区聚焦自动收音，不覆盖已输入内容
+    if (voiceText.length > 0) return;
+    voice.startAuto({ baseText: '' });
+  };
+
+  const cancelVoice = () => {
+    if (!isRecording) return;
+    voice.cancel();
+    setPendingEdited(false);
+  };
+
+  const discardVoice = () => {
+    if (!isPending) return;
+    voice.discard();
+    setPendingEdited(false);
+  };
+
+  const restartVoice = () => {
+    if (!isPending) return;
+    voice.restart();
+    setPendingEdited(false);
+  };
+
+  const confirmVoice = async () => {
+    if (!isPending || aiFilling || pending) return;
+    const text = voiceText.trim();
+    if (!text) return;
+    await askDomo(text);
+  };
+
+  const onVoiceKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || composingRef.current) return;
+    if (isRecording) {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (voice.phase === 'starting' || voice.phase === 'listening') voice.finish();
+      }
+      return;
+    }
+    if (isPending && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+    }
+  };
 
   const closeModal = () => {
-    if (!pending && !aiFilling) onClose();
+    if (pending || aiFilling) return;
+    if (isRecording) {
+      voice.cancel();
+      setPendingEdited(false);
+    } else if (isPending) {
+      voice.discard();
+      setPendingEdited(false);
+    }
+    onClose();
   };
 
   const submit = async (e: FormEvent) => {
@@ -569,11 +699,11 @@ function CreateProjectModal({
       subtitle="说出你的想法让 Domo 帮你填，或者逐项补充：目标、约束、工作区与要服务的团队"
       size="lg"
       onClose={() => {
-        if (!pickerOpen && !pending && !aiFilling) onClose();
+        if (!pickerOpen) closeModal();
       }}
       footer={
         <>
-          <button type="button" className="btn btn-secondary" onClick={closeModal} disabled={pending}>
+          <button type="button" className="btn btn-secondary" onClick={closeModal} disabled={pending || aiFilling}>
             取消
           </button>
           <button
@@ -602,9 +732,15 @@ function CreateProjectModal({
         </div>
       ) : null}
 
-      <div className={cx('domo-fill-panel', speech.listening && 'is-listening', aiFilling && 'is-thinking')}>
+      <div
+        className={cx(
+          'domo-fill-panel',
+          isRecording && 'is-listening',
+          (aiFilling || isPending) && 'is-thinking',
+        )}
+      >
         <div className="domo-fill-head">
-          <DomoAvatar size={40} active={aiFilling || speech.listening} listening={speech.listening} />
+          <DomoAvatar size={40} active={aiFilling || isRecording} listening={isRecording} />
           <div className="domo-fill-text">
             <div className="domo-fill-title">直接说想法，让 Domo 帮你填写</div>
             <div className="domo-fill-sub">
@@ -617,52 +753,152 @@ function CreateProjectModal({
             className="textarea domo-fill-input"
             rows={2}
             value={voiceText}
-            onChange={(e) => setVoiceText(e.target.value)}
-            readOnly={speech.listening}
+            onChange={(e) => {
+              setVoiceText(e.target.value);
+              if (isPending) setPendingEdited(true);
+            }}
+            onKeyDown={onVoiceKeyDown}
+            onFocus={onVoiceFocus}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              setVoiceText(e.currentTarget.value);
+              if (isPending) setPendingEdited(true);
+            }}
+            readOnly={isRecording || aiFilling || pending}
             placeholder={
-              speech.listening
-                ? '正在聆听…说完后点击麦克风停止，Domo 会自动填写下面的表单'
-                : '点击麦克风说出项目想法，或在这里输入想法后点「让 Domo 填写」'
+              isRecording
+                ? voice.phase === 'starting'
+                  ? '正在开启麦克风…'
+                  : voice.phase === 'processing'
+                    ? '正在整理语音…'
+                    : '正在聆听…说完后点「完成收音」，确认后才会填写表单'
+                : isPending
+                  ? '语音转写草稿，可编辑；确认后才会交给 Domo 填写…'
+                  : autoListen && voice.supported && !voice.autoBlocked
+                    ? '聚焦空输入框会自动开始收音；也可直接输入想法，或点击麦克风说话'
+                    : '点击麦克风说出项目想法，或在这里输入想法后点「让 Domo 填写」'
             }
           />
           <div className="domo-fill-actions">
             <button
               type="button"
-              className={cx('voice-btn', speech.listening && 'is-listening')}
-              onClick={speech.toggle}
-              disabled={aiFilling || pending}
+              className={cx('voice-btn', isRecording && 'is-listening')}
+              onClick={startManualVoice}
+              disabled={aiFilling || pending || !voice.supported || isPending || voice.phase === 'processing'}
               title={
-                speech.supported
-                  ? speech.listening
-                    ? '停止语音输入并让 Domo 填写'
-                    : '开始语音输入'
-                  : '当前浏览器不支持语音识别，可直接输入文字'
+                !voice.supported
+                  ? '当前浏览器不支持语音识别，可直接输入文字'
+                  : isRecording
+                    ? '完成收音'
+                    : isPending
+                      ? '请先处理暂存的语音转写'
+                      : '开始语音输入'
               }
-              aria-label={speech.listening ? '停止语音输入' : '开始语音输入'}
-              aria-pressed={speech.listening}
+              aria-label={isRecording ? '完成收音' : '开始语音输入'}
+              aria-pressed={isRecording}
             >
-              <Icon name={speech.listening ? 'stop' : 'mic'} size={18} />
+              <Icon name={isRecording ? 'stop' : 'mic'} size={18} />
             </button>
-            <button
-              type="button"
-              className="btn btn-ai btn-sm"
-              onClick={() => void askDomo()}
-              disabled={aiFilling || pending || speech.listening || !voiceText.trim()}
-            >
-              {aiFilling ? <Spinner size={14} /> : <Icon name="sparkles" size={14} />}
-              {aiFilling ? 'Domo 正在整理…' : '让 Domo 填写'}
-            </button>
+            {!isRecording && !isPending ? (
+              <button
+                type="button"
+                className="btn btn-ai btn-sm"
+                onClick={() => void askDomo()}
+                disabled={aiFilling || pending || !voiceText.trim()}
+              >
+                {aiFilling ? <Spinner size={14} /> : <Icon name="sparkles" size={14} />}
+                {aiFilling ? 'Domo 正在整理…' : '让 Domo 填写'}
+              </button>
+            ) : null}
           </div>
         </div>
-        {speech.listening ? (
-          <div className="domo-fill-status">正在聆听…说完后点击麦克风停止，Domo 会自动整理并填写表单。</div>
+
+        {isRecording ? (
+          <div className="domo-voice-actions domo-fill-voice-actions" role="status" aria-live="polite">
+            <span className="domo-voice-status">
+              {voice.phase === 'starting'
+                ? '正在请求麦克风权限…'
+                : voice.phase === 'processing'
+                  ? '正在整理语音…'
+                  : `正在聆听… 说完后点「完成收音」${voice.transcript ? ` · ${voice.transcript}` : ''}`}
+            </span>
+            <div className="domo-voice-buttons">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={cancelVoice}>
+                <Icon name="x" size={14} /> 取消并丢弃
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={voice.finish}
+                disabled={voice.phase === 'processing'}
+              >
+                {voice.phase === 'processing' ? <Spinner size={13} /> : <Icon name="check" size={14} />}
+                完成收音
+              </button>
+            </div>
+          </div>
         ) : null}
+
+        {isPending ? (
+          <div className="domo-voice-actions is-pending domo-fill-voice-actions" role="status" aria-live="polite">
+            <span className="domo-voice-tag">
+              <Icon name="mic" size={13} />
+              {pendingEdited ? '已编辑 · 待确认' : '语音转写 · 待确认'}
+            </span>
+            <div className="domo-voice-buttons">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={discardVoice}
+                disabled={aiFilling || pending}
+              >
+                取消并丢弃
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={restartVoice}
+                disabled={aiFilling || pending}
+              >
+                重新录制
+              </button>
+              <button
+                type="button"
+                className="btn btn-ai btn-sm"
+                onClick={() => void confirmVoice()}
+                disabled={aiFilling || pending || !voiceText.trim()}
+              >
+                {aiFilling ? <Spinner size={14} /> : <Icon name="sparkles" size={14} />}
+                {aiFilling ? 'Domo 正在整理…' : '确认并交给 Domo 填写'}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {aiFilling ? (
-          <div className="domo-fill-status">Domo 正在理解你的想法并填写表单，可能需要几秒钟…</div>
+          <div className="domo-fill-status">Domo 正在整理并填写表单，可能需要几秒钟…（不会覆盖你已手填的非空字段）</div>
         ) : null}
-        {speech.error ? <ErrorBanner message={speech.error} onClose={speech.clearError} /> : null}
+        {voice.notice ? (
+          <div className="domo-voice-notice domo-fill-notice" role="status" aria-live="polite">
+            <Icon name="info" size={14} />
+            <span>{voice.notice}</span>
+            <button type="button" className="icon-btn icon-btn-sm" onClick={voice.dismissNotice} title="关闭提示">
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        ) : null}
+        {voice.error ? (
+          <ErrorBanner
+            message={voice.error}
+            onClose={voice.clearError}
+            onRetry={() => voice.start({ baseText: voiceText })}
+          />
+        ) : null}
         {aiError ? <ErrorBanner message={aiError} onClose={() => setAiError(null)} /> : null}
-        {!speech.supported && !speech.error ? (
+        {!voice.supported && !voice.error ? (
           <div className="domo-fill-hint">
             当前浏览器不支持语音识别，可以直接在上面的输入框里打字，再点「让 Domo 填写」。推荐使用 Chrome / Edge 体验语音输入。
           </div>

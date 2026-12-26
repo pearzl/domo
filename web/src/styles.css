@@ -7305,6 +7305,16 @@ button.decision-option:hover:not(:disabled) {
   flex: 1;
 }
 
+.domo-fill-voice-actions {
+  padding: 8px 0 0;
+  border-top: 0;
+  background: transparent;
+}
+
+.domo-fill-notice {
+  margin: 0;
+}
+
 .domo-side {
   position: sticky;
   top: 16px;
