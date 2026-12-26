@@ -1,0 +1,176 @@
+/* 统一语音输入（按住录音、松开即停）组件样式 */
+
+.voice-mic-btn {
+  cursor: pointer;
+  -webkit-touch-callout: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
+.voice-mic-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.voice-input-listening {
+  border-color: #ef4444 !important;
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14) !important;
+  background: #fff8f8 !important;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.voice-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.voice-feedback:empty {
+  display: none;
+}
+
+.voice-feedback.is-domo {
+  margin: 0 14px 8px;
+}
+
+.voice-feedback.is-conv {
+  margin-top: 2px;
+}
+
+.voice-status-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  background: #fff5f5;
+  color: #991b1b;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.voice-rec-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: voice-pulse 1.4s ease-in-out infinite;
+}
+
+.voice-status-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.voice-cancel-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(153, 27, 27, 0.25);
+  background: #fff;
+  color: #991b1b;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.voice-cancel-btn:hover {
+  background: #fee2e2;
+}
+
+.voice-transcribed-row,
+.voice-notice-row,
+.voice-error-row,
+.voice-degrade-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.voice-transcribed-row {
+  background: #eef6ff;
+  border: 1px solid rgba(59, 130, 246, 0.2);
+  color: #1d4ed8;
+}
+
+.voice-notice-row {
+  background: #f5f7ff;
+  color: var(--ink-2);
+}
+
+.voice-error-row {
+  background: #fef2f2;
+  border: 1px solid rgba(220, 38, 38, 0.22);
+  color: #b91c1c;
+}
+
+.voice-degrade-hint {
+  background: var(--surface-2);
+  color: var(--ink-3);
+}
+
+.voice-transcribed-row > span,
+.voice-notice-row > span,
+.voice-error-row > span,
+.voice-degrade-hint > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.voice-row-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+}
+
+.voice-row-close:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.05);
+}
+
+/* 各输入框内的麦克风按钮尺寸对齐 */
+.chat-composer .voice-mic-btn,
+.conv-input-row .voice-mic-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.chat-composer .voice-mic-btn {
+  margin-bottom: 0;
+}
+
+.conv-input-row .voice-mic-btn {
+  align-self: flex-end;
+  margin-bottom: 0;
+}
+
+.domo-fill-actions .voice-mic-btn {
+  width: 40px;
+  height: 40px;
+}
+
+.domo-fill-input-row .voice-feedback {
+  margin-top: 0;
+}

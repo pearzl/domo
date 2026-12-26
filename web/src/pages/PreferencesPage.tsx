@@ -7,7 +7,6 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Icon } from '../components/Icon';
 import { MemoryBudgetBar } from '../components/MemoryBudgetBar';
 import { isSpeechSupported } from '../hooks/useSpeech';
-import { useAutoListenPref } from '../voicePrefs';
 import {
   Chip,
   EmptyState,
@@ -73,7 +72,6 @@ function AuditWarnings({ warnings }: { warnings: string[] }) {
 
 export function PreferencesPage() {
   const toast = useToast();
-  const [autoListen, setAutoListen] = useAutoListenPref();
   const speechSupported = useMemo(() => isSpeechSupported(), []);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [teams, setTeams] = useState<TeamWithRoles[]>([]);
@@ -498,34 +496,21 @@ export function PreferencesPage() {
               </h3>
               <span className="muted small">仅保存在本机浏览器</span>
             </div>
-            <label
-              className={`voice-setting-row ${!speechSupported ? 'is-disabled' : ''}`}
-              htmlFor="pref-voice-auto-listen"
-            >
+            <div className={`voice-setting-row ${!speechSupported ? 'is-disabled' : ''}`}>
               <span className="voice-setting-info">
-                <span className="voice-setting-title">聚焦输入框时自动开始收音</span>
+                <span className="voice-setting-title">按住说话，松开即停（不再聚焦自动录音）</span>
                 <span className="muted small">
-                  开启后，点击/聚焦 Domo 对话输入框或新建项目的 Domo 语音填写区会自动开始收音；识别结果仍需你确认后才会发送或填写。
+                  单击输入框可直接定位光标并打字；按住输入框或麦克风约 0.3 秒开始录音，松开立即停止并把转写文字填入输入框。转写后仍可编辑，不会自动发送，可直接手动删除不需要的文字。支持键盘空格长按与触屏长按。
                 </span>
               </span>
-              <input
-                id="pref-voice-auto-listen"
-                type="checkbox"
-                role="switch"
-                className="voice-setting-switch"
-                checked={autoListen}
-                onChange={(e) => setAutoListen(e.target.checked)}
-                disabled={!speechSupported}
-                aria-describedby="pref-voice-auto-listen-hint"
-              />
-            </label>
-            <div className="voice-setting-notes" id="pref-voice-auto-listen-hint">
+            </div>
+            <div className="voice-setting-notes">
               <span>
-                <Icon name="shield" size={13} /> 结束录音后必须确认才会发送/填写（不可关闭）。
+                <Icon name="shield" size={13} /> 录音中不会发送；Esc 可取消本次录音并恢复录音前文字。
               </span>
               {speechSupported ? (
                 <span>
-                  <Icon name="info" size={13} /> 继续使用浏览器原生语音识别；麦克风权限由浏览器管理，首次录音时会请求授权。
+                  <Icon name="info" size={13} /> 继续使用浏览器原生语音识别；麦克风权限由浏览器管理，首次录音时会请求授权，拒绝后可直接输入文字。
                 </span>
               ) : (
                 <span className="voice-setting-warn">

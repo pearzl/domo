@@ -7,6 +7,8 @@ import { Modal } from './Modal';
 import { MessageItem } from './MessageItem';
 import { EmptyState, ErrorBanner, Spinner } from './ui';
 import { Icon } from './Icon';
+import { VoiceFeedback, VoiceMicButton } from './VoiceInput';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { cx, formatDateTime, relativeTime, sortByTimeAsc } from '../util';
 
 export interface DiscussionsTabProps {
@@ -222,6 +224,14 @@ function ConversationViewer({
   const taRef = useRef<HTMLTextAreaElement>(null);
   const didScroll = useRef(false);
 
+  const voice = useVoiceInput({
+    lang: 'zh-CN',
+    value: text,
+    onValueChange: setText,
+    disabled: sending || archived,
+  });
+  const isRecording = voice.isRecording;
+
   const lastId = msgs.length > 0 ? msgs[msgs.length - 1].id : '';
   useEffect(() => {
     const el = scrollRef.current;
@@ -246,7 +256,7 @@ function ConversationViewer({
 
   const send = async () => {
     const content = text.trim();
-    if (!content || sending || archived) return;
+    if (!content || sending || archived || isRecording) return;
     setSending(true);
     setError(null);
     try {
@@ -257,6 +267,7 @@ function ConversationViewer({
         body,
       );
       setText('');
+      voice.clearVoiceFeedback();
       await onRefetch();
     } catch (e) {
       setError(errorMessage(e));
@@ -266,6 +277,7 @@ function ConversationViewer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (voice.handleKeyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       if (e.nativeEvent.isComposing) return;
       e.preventDefault();
@@ -349,27 +361,43 @@ function ConversationViewer({
             </div>
           ) : null}
           <div className="conv-input-row">
+            <VoiceMicButton voice={voice} />
             <textarea
               ref={taRef}
-              className="textarea conv-input"
+              className={cx('textarea conv-input', isRecording && 'voice-input-listening')}
               rows={2}
-              placeholder={`在「${title}」中发言…`}
+              placeholder={
+                isRecording
+                  ? voice.isStarting
+                    ? '正在开启麦克风…'
+                    : voice.isProcessing
+                      ? '正在整理语音…'
+                      : '正在聆听…松开即停止（录音中不会发送）'
+                  : `在「${title}」中发言…（单击可打字；按住约 0.3 秒说话，松开即停）`
+              }
               value={text}
+              {...voice.inputProps}
               onChange={(e) => setText(e.target.value)}
               onKeyDown={onKeyDown}
               disabled={sending}
+              readOnly={isRecording}
               aria-label="输入讨论消息"
             />
             <button
               type="button"
               className="btn btn-primary conv-send"
               onClick={() => void send()}
-              disabled={sending || !text.trim()}
+              disabled={sending || isRecording || !text.trim()}
             >
               {sending ? <Spinner size={14} /> : <Icon name="send" size={14} />}
               发送
             </button>
           </div>
+          <VoiceFeedback
+            voice={voice}
+            className="is-conv"
+            transcribedText="语音已转写并填入输入框，可继续编辑；点击发送后才会发出。"
+          />
           {mentioned.length > 0 ? (
             <div className="mention-hint">将提及：{mentioned.map((n) => `@${n}`).join('、')}</div>
           ) : null}
@@ -404,6 +432,14 @@ function NewThreadModal({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const voice = useVoiceInput({
+    lang: 'zh-CN',
+    value: content,
+    onValueChange: setContent,
+    disabled: pending,
+  });
+  const isRecording = voice.isRecording;
+
   const toggleMention = (name: string) => {
     setMentions((prev) => (prev.includes(name) ? prev.filter((n) => n !== name) : [...prev, name]));
   };
@@ -419,7 +455,7 @@ function NewThreadModal({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (pending) return;
+    if (pending || isRecording) return;
     if (!topic.trim()) {
       setError('请填写话题名称');
       return;
@@ -454,7 +490,7 @@ function NewThreadModal({
           <button type="button" className="btn btn-secondary" onClick={onClose} disabled={pending}>
             取消
           </button>
-          <button type="submit" form="new-thread-form" className="btn btn-primary" disabled={pending}>
+          <button type="submit" form="new-thread-form" className="btn btn-primary" disabled={pending || isRecording}>
             {pending ? <Spinner size={14} /> : <Icon name="message-plus" size={15} />}
             开启话题
           </button>
@@ -476,13 +512,29 @@ function NewThreadModal({
         </div>
         <div className="field field-full">
           <label htmlFor="thread-content">首条消息（可选）</label>
-          <textarea
-            id="thread-content"
-            className="textarea"
-            rows={4}
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            placeholder="说明话题背景、希望谁参与、期望产出什么…"
+          <div className="conv-input-row">
+            <VoiceMicButton voice={voice} />
+            <textarea
+              id="thread-content"
+              className={cx('textarea conv-input', isRecording && 'voice-input-listening')}
+              rows={4}
+              value={content}
+              {...voice.inputProps}
+              onChange={(e) => setContent(e.target.value)}
+              onKeyDown={(e) => {
+                voice.handleKeyDown(e);
+              }}
+              readOnly={isRecording}
+              placeholder={
+                isRecording
+                  ? '正在聆听…松开即停止（录音中不会提交）'
+                  : '说明话题背景、希望谁参与、期望产出什么…（单击可打字；按住约 0.3 秒说话）'
+              }
+            />
+          </div>
+          <VoiceFeedback
+            voice={voice}
+            transcribedText="语音已转写并填入输入框，可继续编辑；点击「开启话题」后才会提交。"
           />
         </div>
         {members.length > 0 ? (

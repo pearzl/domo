@@ -5,6 +5,8 @@ import { api, errorMessage } from '../api';
 import { MessageItem } from './MessageItem';
 import { Avatar, EmptyState, Spinner, numOrZero } from './ui';
 import { Icon } from './Icon';
+import { VoiceFeedback, VoiceMicButton } from './VoiceInput';
+import { useVoiceInput } from '../hooks/useVoiceInput';
 import { cx, sortByTimeAsc } from '../util';
 
 export interface AssistantChatProps {
@@ -78,6 +80,14 @@ export function AssistantChat({
   const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
   const convId = assistantConv?.id || '';
   const hasMessages = chatMessages.length > 0;
+
+  const voice = useVoiceInput({
+    lang: 'zh-CN',
+    value: text,
+    onValueChange: setText,
+    disabled: sending || archived,
+  });
+  const isRecording = voice.isRecording;
 
   const distanceToBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight;
 
@@ -215,12 +225,13 @@ export function AssistantChat({
 
   const send = async () => {
     const content = text.trim();
-    if (!content || sending || archived) return;
+    if (!content || sending || archived || isRecording) return;
     setSending(true);
     setError(null);
     try {
       await api.post(`/projects/${encodeURIComponent(project.id)}/messages`, { content });
       setText('');
+      voice.clearVoiceFeedback();
       nearBottomRef.current = true;
       setShowNewMessages(false);
       await onRefetch();
@@ -234,6 +245,7 @@ export function AssistantChat({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (voice.handleKeyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       if (e.nativeEvent.isComposing) return;
       e.preventDefault();
@@ -361,33 +373,50 @@ export function AssistantChat({
           </div>
         ) : (
           <>
-            <div className={cx('chat-composer', sending && 'is-sending')}>
+            <div className={cx('chat-composer', sending && 'is-sending', isRecording && 'is-listening')}>
+              <VoiceMicButton voice={voice} />
               <textarea
                 ref={taRef}
-                className="chat-input"
+                className={cx('chat-input', isRecording && 'voice-input-listening')}
                 rows={1}
-                placeholder={paused ? '项目已暂停，你仍可以留言，团队将在继续后处理…' : `给${assistantName}发消息，Enter 发送，Shift + Enter 换行`}
+                placeholder={
+                  isRecording
+                    ? voice.isStarting
+                      ? '正在开启麦克风…'
+                      : voice.isProcessing
+                        ? '正在整理语音…'
+                        : '正在聆听…松开即停止（录音中不会发送）'
+                    : paused
+                      ? '项目已暂停，你仍可以留言，团队将在继续后处理…'
+                      : `给${assistantName}发消息（单击可直接打字；按住约 0.3 秒说话，松开即停）`
+                }
                 value={text}
+                {...voice.inputProps}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={onKeyDown}
                 disabled={sending}
+                readOnly={isRecording}
                 aria-label="发送给团队助理的消息"
               />
               <button
                 type="button"
                 className="btn btn-primary chat-send"
                 onClick={() => void send()}
-                disabled={sending || !text.trim()}
+                disabled={sending || isRecording || !text.trim()}
               >
                 {sending ? <Spinner size={14} /> : <Icon name="send" size={15} />}
                 发送
               </button>
             </div>
+            <VoiceFeedback
+              voice={voice}
+              transcribedText="语音已转写并填入输入框，可继续编辑；点击发送后才会发给团队助理。"
+            />
             <div className="chat-hint-row">
               <span>
                 {paused
                   ? '项目当前已暂停，助理可能不会立即响应；点击顶部「继续」恢复运行。'
-                  : '你的消息会直接发送给团队助理，不会打断正在执行的成员。'}
+                  : '你的消息会直接发送给团队助理，不会打断正在执行的成员；单击输入框可打字，按住约 0.3 秒说话、松开即停。'}
               </span>
               <span className="chat-kbd">Enter 发送 · Shift + Enter 换行</span>
             </div>
