@@ -66,6 +66,22 @@ pub async fn member_message(
         return Err(ApiError::bad("消息内容不能为空"));
     }
     let target = collab::resolve_member_target(&state, &me, input.to.as_deref()).await?;
+    // 小助通过工具发到助理对话（用户可见会话）的消息与自动交付同走 H2 长度硬闸门+详情。
+    let (content, refs) = if me.kind == "assistant" && target.kind == "assistant" {
+        let project = collab::get_project(&state, &me.project_id).await?;
+        let (gated, refs) = collab::gate_reply(
+            &state,
+            &project,
+            &me,
+            &content,
+            collab::assistant_reply_limit(),
+            "assistant.reply_trimmed",
+        )
+        .await;
+        (gated, Some(refs))
+    } else {
+        (content, None)
+    };
     let message = collab::post_message(
         &state,
         NewMessage {
@@ -78,7 +94,7 @@ pub async fn member_message(
             title: input.title.filter(|t| !t.trim().is_empty()),
             content,
             mentions: input.mentions,
-            refs: None,
+            refs,
             allow_triggers: true,
         },
     )
@@ -160,6 +176,22 @@ pub async fn member_reply(
     if conv.project_id != me.project_id {
         return Err(ApiError::bad("会话不属于本项目"));
     }
+    // 小助通过工具回复助理对话（用户可见会话）同样走 H2 长度硬闸门+详情。
+    let (content, refs) = if me.kind == "assistant" && conv.kind == "assistant" {
+        let project = collab::get_project(&state, &me.project_id).await?;
+        let (gated, refs) = collab::gate_reply(
+            &state,
+            &project,
+            &me,
+            &content,
+            collab::assistant_reply_limit(),
+            "assistant.reply_trimmed",
+        )
+        .await;
+        (gated, Some(refs))
+    } else {
+        (content, None)
+    };
     let message = collab::post_message(
         &state,
         NewMessage {
@@ -172,7 +204,7 @@ pub async fn member_reply(
             title: input.title.filter(|t| !t.trim().is_empty()),
             content,
             mentions: input.mentions,
-            refs: None,
+            refs,
             allow_triggers: true,
         },
     )
@@ -259,6 +291,7 @@ pub async fn member_artifact(
             content: input.content,
             url: input.url,
             target: input.target,
+            silent: false,
         },
     )
     .await?;

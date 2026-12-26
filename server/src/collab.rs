@@ -694,6 +694,9 @@ pub struct ShareArtifactInput {
     pub content: Option<String>,
     pub url: Option<String>,
     pub target: Option<String>,
+    /// true：仅登记/写入产物并返回，不写活动事件、不广播、不向会话发产物卡片（自动详情文档用）
+    #[serde(default)]
+    pub silent: bool,
 }
 
 pub async fn share_artifact(
@@ -701,6 +704,7 @@ pub async fn share_artifact(
     member_id: &str,
     input: ShareArtifactInput,
 ) -> Result<Artifact> {
+    let silent = input.silent;
     let member = get_member(state, member_id).await?;
     let project = get_project(state, &member.project_id).await?;
     let path = input
@@ -712,15 +716,17 @@ pub async fn share_artifact(
     let mut preview = input.content.clone();
     if let (Some(rel), Some(content)) = (path.as_deref(), input.content.as_deref()) {
         let full = write_workspace_file(&project, rel, content)?;
-        emit_event(
-            state,
-            Some(&project.id),
-            Some(member_id),
-            "file_change",
-            &format!("写入文件 {}", rel),
-            json!({"path": rel, "absolute_path": full.to_string_lossy()}),
-        )
-        .await;
+        if !silent {
+            emit_event(
+                state,
+                Some(&project.id),
+                Some(member_id),
+                "file_change",
+                &format!("写入文件 {}", rel),
+                json!({"path": rel, "absolute_path": full.to_string_lossy()}),
+            )
+            .await;
+        }
         preview = Some(truncate_chars(content, MAX_PREVIEW));
     } else if let Some(rel) = path.as_deref() {
         if let Ok(rel_clean) = sanitize_relative_path(rel) {
@@ -795,54 +801,212 @@ pub async fn share_artifact(
         .fetch_one(state.db())
         .await?;
 
-    emit_event(
-        state,
-        Some(&project.id),
-        Some(member_id),
-        "artifact.shared",
-        &format!("{} 共享产物「{}」", member.name, artifact.title),
-        json!({"artifact_id": artifact.id, "path": artifact.path, "kind": artifact.kind}),
-    )
-    .await;
-    state.broadcast(Some(&project.id), "artifact", json!({"artifact_id": artifact.id}));
-
-    let target_conv = match input.target.as_deref().unwrap_or("channel") {
-        "" | "channel" => Some(ensure_conversation(state, &project.id, "channel").await?),
-        "assistant" => Some(ensure_conversation(state, &project.id, "assistant").await?),
-        other => get_conversation(state, other).await.ok().filter(|c| c.project_id == project.id),
-    };
-    if let Some(conv) = target_conv {
-        let content = if description.trim().is_empty() {
-            match &path {
-                Some(p) => format!("产物：{}（{}）", artifact.title, p),
-                None => format!("产物：{}", artifact.title),
-            }
-        } else {
-            description.clone()
-        };
-        let _ = post_message(
+    if !silent {
+        emit_event(
             state,
-            NewMessage {
-                project_id: project.id.clone(),
-                conversation_id: conv.id,
-                sender_type: "member".to_string(),
-                sender_member_id: Some(member_id.to_string()),
-                sender_name: Some(member.name.clone()),
-                kind: "artifact".to_string(),
-                title: Some(artifact.title.clone()),
-                content,
-                mentions: None,
-                refs: Some(json!({
-                    "artifact_id": artifact.id,
-                    "path": artifact.path,
-                    "artifact_kind": artifact.kind
-                })),
-                allow_triggers: true,
-            },
+            Some(&project.id),
+            Some(member_id),
+            "artifact.shared",
+            &format!("{} 共享产物「{}」", member.name, artifact.title),
+            json!({"artifact_id": artifact.id, "path": artifact.path, "kind": artifact.kind}),
         )
         .await;
+        state.broadcast(Some(&project.id), "artifact", json!({"artifact_id": artifact.id}));
+
+        let target_conv = match input.target.as_deref().unwrap_or("channel") {
+            "" | "channel" => Some(ensure_conversation(state, &project.id, "channel").await?),
+            "assistant" => Some(ensure_conversation(state, &project.id, "assistant").await?),
+            other => get_conversation(state, other).await.ok().filter(|c| c.project_id == project.id),
+        };
+        if let Some(conv) = target_conv {
+            let content = if description.trim().is_empty() {
+                match &path {
+                    Some(p) => format!("产物：{}（{}）", artifact.title, p),
+                    None => format!("产物：{}", artifact.title),
+                }
+            } else {
+                description.clone()
+            };
+            let _ = post_message(
+                state,
+                NewMessage {
+                    project_id: project.id.clone(),
+                    conversation_id: conv.id,
+                    sender_type: "member".to_string(),
+                    sender_member_id: Some(member_id.to_string()),
+                    sender_name: Some(member.name.clone()),
+                    kind: "artifact".to_string(),
+                    title: Some(artifact.title.clone()),
+                    content,
+                    mentions: None,
+                    refs: Some(json!({
+                        "artifact_id": artifact.id,
+                        "path": artifact.path,
+                        "artifact_kind": artifact.kind
+                    })),
+                    allow_triggers: true,
+                },
+            )
+            .await;
+        }
     }
     Ok(artifact)
+}
+
+const INLINE_DETAIL_MAX_CHARS: usize = 1500;
+
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn take_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// 在句界内截断（优先完整句子，过短则保留首段并加省略号），返回（可见正文, 溢出部分）。
+fn truncate_at_sentence(text: &str, max_chars: usize) -> (String, String) {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return (trimmed.to_string(), String::new());
+    }
+    let min_cut = (max_chars / 2).max(1);
+    let mut boundary: Option<usize> = None;
+    for i in min_cut..=max_chars.min(chars.len()) {
+        if matches!(chars[i - 1], '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n') {
+            boundary = Some(i);
+        }
+    }
+    let (visible, cut) = match boundary {
+        Some(cut) => {
+            let v: String = chars[..cut].iter().collect();
+            (v.trim_end().to_string(), cut)
+        }
+        None => {
+            let cut = max_chars.saturating_sub(1).max(1);
+            let v: String = chars[..cut].iter().collect();
+            let mut v = v.trim_end().to_string();
+            v.push('…');
+            (v, cut)
+        }
+    };
+    let overflow = trimmed
+        .char_indices()
+        .nth(cut)
+        .map(|(idx, _)| trimmed[idx..].trim().to_string())
+        .unwrap_or_default();
+    (visible, overflow)
+}
+
+pub fn assistant_reply_limit() -> usize {
+    std::env::var("DOMO_ASSISTANT_REPLY_MAX_CHARS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300)
+}
+
+/// H2/H5 交付硬闸门：超长按句截断；溢出 <=1500 字放 refs.detail_markdown，更长写产物文档并引用（静默，不广播/不触发）。
+pub async fn gate_reply(
+    state: &AppState,
+    project: &Project,
+    member: &Member,
+    output: &str,
+    limit: usize,
+    trim_event: &str,
+) -> (String, Value) {
+    let original = output.trim();
+    let original_chars = char_count(original);
+    if original_chars <= limit {
+        return (
+            original.to_string(),
+            json!({
+                "reply_meta": {
+                    "trimmed": false,
+                    "original_chars": original_chars,
+                    "delivered_chars": original_chars,
+                    "kind": "summary"
+                }
+            }),
+        );
+    }
+    let (visible, overflow) = truncate_at_sentence(original, limit);
+    let visible_chars = char_count(&visible);
+    let overflow_chars = char_count(&overflow);
+    let mut refs = json!({
+        "reply_meta": {
+            "trimmed": true,
+            "original_chars": original_chars,
+            "delivered_chars": visible_chars,
+            "overflow_chars": overflow_chars,
+            "kind": "summary",
+            "detail": "none"
+        }
+    });
+    let mut detail = "none".to_string();
+    if overflow_chars > 0 {
+        if overflow_chars <= INLINE_DETAIL_MAX_CHARS {
+            refs["detail_markdown"] = json!(overflow);
+            detail = "inline".to_string();
+        } else {
+            let ts = now().replace(|c: char| !c.is_ascii_alphanumeric(), "");
+            let rel = format!(
+                "domo-output/assistant/details/reply-{}-{}.md",
+                member.role_key, ts
+            );
+            let title = format!(
+                "{}回复详情（{}）",
+                if member.kind == "assistant" { "小助".to_string() } else { member.name.clone() },
+                ts
+            );
+            let saved = share_artifact(
+                state,
+                &member.id,
+                ShareArtifactInput {
+                    title: title.clone(),
+                    kind: Some("doc".to_string()),
+                    path: Some(rel.clone()),
+                    description: Some(format!("自动截断保留的回复完整内容（原 {} 字）", original_chars)),
+                    content: Some(overflow.clone()),
+                    url: None,
+                    target: None,
+                    silent: true,
+                },
+            )
+            .await;
+            match saved {
+                Ok(artifact) => {
+                    refs["artifact_ids"] = json!([artifact.id]);
+                    refs["detail_path"] = json!(rel);
+                    refs["detail_title"] = json!(title);
+                    refs["detail_markdown"] = json!(take_chars(&overflow, INLINE_DETAIL_MAX_CHARS));
+                    detail = "artifact".to_string();
+                }
+                Err(error) => {
+                    tracing::warn!("保存回复详情文档失败，降级为内联详情: {error:#}");
+                    refs["detail_markdown"] = json!(overflow);
+                    detail = "inline".to_string();
+                }
+            }
+        }
+    }
+    refs["reply_meta"]["detail"] = json!(detail);
+    let _ = emit_event(
+        state,
+        Some(&project.id),
+        Some(&member.id),
+        trim_event,
+        &format!("{} 回复超长，已按长度硬上限裁剪并保留详情", member.name),
+        json!({
+            "original_chars": original_chars,
+            "delivered_chars": visible_chars,
+            "overflow_chars": overflow_chars,
+            "detail": detail,
+            "detail_path": refs.get("detail_path").cloned().unwrap_or(Value::Null),
+        }),
+    )
+    .await;
+    (visible, refs)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
