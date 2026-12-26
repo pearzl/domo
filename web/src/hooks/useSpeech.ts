@@ -423,10 +423,12 @@ export function useSpeechRecognition(options?: UseSpeechOptions): UseSpeechResul
         clearTimers();
         detachRecognition();
         if (auto) {
+          autoBlockedRef.current = true;
           if (mountedRef.current) {
             setError(null);
             setErrorCode(null);
-            setNotice('已切换到手动语音：点击麦克风开始说话。');
+            setNotice('已切换到手动语音：点击麦克风开始说话（自动收音已暂停，手动录音成功后可恢复）。');
+            setAutoBlocked(true);
           }
           setPhaseSafe('idle');
         } else {

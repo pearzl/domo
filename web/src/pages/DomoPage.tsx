@@ -3,6 +3,7 @@ import type { KeyboardEvent } from 'react';
 import { api, errorMessage } from '../api';
 import { DomoAvatar } from '../components/DomoAvatar';
 import { Icon } from '../components/Icon';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ErrorBanner, LoadingBlock, Spinner } from '../components/ui';
 import { useSpeechRecognition } from '../hooks/useSpeech';
 import { useAutoListenPref } from '../voicePrefs';
@@ -37,6 +38,7 @@ export function DomoPage() {
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [pendingEdited, setPendingEdited] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [teams, setTeams] = useState<TeamWithRoles[]>([]);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
@@ -185,19 +187,34 @@ export function DomoPage() {
     if (voice.phase === 'pending') setPendingEdited(false);
   }, [voice.phase]);
 
-  // Esc 在收音/整理阶段取消并丢弃（录音中失焦不自动中断；Esc 全局生效）
+  // Esc 在收音/整理阶段触发取消；有转写时先轻确认（录音中失焦不自动中断）
   useEffect(() => {
     if (!isRecording) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        voice.cancel();
-        setPendingEdited(false);
+        if (confirmDiscard) return;
+        requestCancelVoice();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isRecording, voice]);
+  }, [isRecording, confirmDiscard, voice]);
+
+  const performCancelVoice = () => {
+    voice.cancel();
+    setPendingEdited(false);
+    setConfirmDiscard(false);
+  };
+
+  const requestCancelVoice = () => {
+    if (!isRecording) return;
+    if (voice.transcript.trim()) {
+      setConfirmDiscard(true);
+      return;
+    }
+    performCancelVoice();
+  };
 
   const startManualVoice = () => {
     if (!voice.supported || sending) return;
@@ -220,8 +237,7 @@ export function DomoPage() {
 
   const cancelVoice = () => {
     if (!isRecording) return;
-    voice.cancel();
-    setPendingEdited(false);
+    requestCancelVoice();
   };
 
   const discardVoice = () => {
@@ -695,6 +711,22 @@ export function DomoPage() {
           </div>
         </aside>
       </div>
+
+      {confirmDiscard ? (
+        <ConfirmDialog
+          title="丢弃本次录音？"
+          confirmLabel="丢弃"
+          cancelLabel="继续录音"
+          danger
+          onClose={() => setConfirmDiscard(false)}
+          onConfirm={performCancelVoice}
+        >
+          <p>本次已转写的语音内容将被丢弃，不会发送给 Domo。</p>
+          {voice.transcript.trim() ? (
+            <div className="decision-confirm-text">{voice.transcript.trim()}</div>
+          ) : null}
+        </ConfirmDialog>
+      ) : null}
     </div>
   );
 }

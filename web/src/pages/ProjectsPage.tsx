@@ -4,6 +4,7 @@ import type { DomoChatResponse, ProjectCard, ProjectDraft, TeamWithRoles } from 
 import { api, errorMessage } from '../api';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Icon } from '../components/Icon';
 import { DirectoryPicker } from '../components/DirectoryPicker';
 import { DomoAvatar } from '../components/DomoAvatar';
@@ -390,6 +391,7 @@ function CreateProjectModal({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [voiceText, setVoiceText] = useState('');
   const [pendingEdited, setPendingEdited] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [aiFilling, setAiFilling] = useState(false);
   const [aiReply, setAiReply] = useState<string | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -545,19 +547,34 @@ function CreateProjectModal({
     if (voice.phase === 'pending') setPendingEdited(false);
   }, [voice.phase]);
 
-  // Esc 取消录音并丢弃（录音中失焦不自动中断；普通表单字段聚焦不触发自动收音）
+  // Esc 取消录音；有转写时先轻确认（录音中失焦不自动中断；普通表单字段聚焦不触发自动收音）
   useEffect(() => {
     if (!isRecording) return;
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        voice.cancel();
-        setPendingEdited(false);
+        if (confirmDiscard) return;
+        requestCancelVoice();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isRecording, voice]);
+  }, [isRecording, confirmDiscard, voice]);
+
+  const performCancelVoice = () => {
+    voice.cancel();
+    setPendingEdited(false);
+    setConfirmDiscard(false);
+  };
+
+  const requestCancelVoice = () => {
+    if (!isRecording) return;
+    if (voice.transcript.trim()) {
+      setConfirmDiscard(true);
+      return;
+    }
+    performCancelVoice();
+  };
 
   const startManualVoice = () => {
     if (!voice.supported || aiFilling || pending) return;
@@ -580,8 +597,7 @@ function CreateProjectModal({
 
   const cancelVoice = () => {
     if (!isRecording) return;
-    voice.cancel();
-    setPendingEdited(false);
+    requestCancelVoice();
   };
 
   const discardVoice = () => {
@@ -694,6 +710,7 @@ function CreateProjectModal({
     ) : null;
 
   return (
+    <>
     <Modal
       title="新建项目"
       subtitle="说出你的想法让 Domo 帮你填，或者逐项补充：目标、约束、工作区与要服务的团队"
@@ -1116,5 +1133,22 @@ function CreateProjectModal({
         />
       ) : null}
     </Modal>
+
+    {confirmDiscard ? (
+      <ConfirmDialog
+        title="丢弃本次录音？"
+        confirmLabel="丢弃"
+        cancelLabel="继续录音"
+        danger
+        onClose={() => setConfirmDiscard(false)}
+        onConfirm={performCancelVoice}
+      >
+        <p>本次已转写的语音内容将被丢弃，不会交给 Domo 填写表单。</p>
+        {voice.transcript.trim() ? (
+          <div className="decision-confirm-text">{voice.transcript.trim()}</div>
+        ) : null}
+      </ConfirmDialog>
+    ) : null}
+    </>
   );
 }
