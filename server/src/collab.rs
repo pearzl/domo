@@ -211,7 +211,7 @@ pub async fn enqueue_inbox(
             Some(project_id),
             Some(member_id),
             "chain.stop",
-            "自动协作链超过最大深度，已停止继续唤醒",
+            "自动协作已达本次任务轮次上限，已暂停自动继续（新消息仍可继续推进）",
             json!({"depth": depth, "max_depth": max_depth, "trigger": trigger_type}),
         )
         .await;
