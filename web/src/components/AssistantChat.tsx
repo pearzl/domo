@@ -384,8 +384,8 @@ export function AssistantChat({
                     ? voice.isStarting
                       ? '正在开启麦克风…'
                       : voice.isProcessing
-                        ? '正在整理语音…'
-                        : '正在聆听…松开即停止（录音中不会发送）'
+                        ? '正在识别…'
+                        : '正在聆听… 松开结束'
                     : paused
                       ? '项目已暂停，你仍可以留言，团队将在继续后处理…'
                       : `给${assistantName}发消息（单击可直接打字；按住约 0.3 秒说话，松开即停）`

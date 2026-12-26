@@ -498,15 +498,15 @@ export function PreferencesPage() {
             </div>
             <div className={`voice-setting-row ${!speechSupported ? 'is-disabled' : ''}`}>
               <span className="voice-setting-info">
-                <span className="voice-setting-title">按住说话，松开即停（不再聚焦自动录音）</span>
+                <span className="voice-setting-title">按住输入框或麦克风按钮说话，松开结束并填入文字</span>
                 <span className="muted small">
-                  单击输入框可直接定位光标并打字；按住输入框或麦克风约 0.3 秒开始录音，松开立即停止并把转写文字填入输入框。转写后仍可编辑，不会自动发送，可直接手动删除不需要的文字。支持键盘空格长按与触屏长按。
+                  按住输入框或麦克风按钮约 0.3 秒开始录音，松开结束并填入文字；不会自动发送，可直接编辑或手动删除转写文字。支持鼠标按住、触屏长按；键盘聚焦麦克风后按住空格/Enter。单击输入框只聚焦定位光标并正常打字，不会自动录音。
                 </span>
               </span>
             </div>
             <div className="voice-setting-notes">
               <span>
-                <Icon name="shield" size={13} /> 录音中不会发送；Esc 可取消本次录音并恢复录音前文字。
+                <Icon name="shield" size={13} /> 旧「聚焦自动收音」设置已移除，历史偏好值不再生效；录音中按 Esc 可中止本次录音。
               </span>
               {speechSupported ? (
                 <span>

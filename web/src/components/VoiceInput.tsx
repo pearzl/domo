@@ -13,10 +13,10 @@ export interface VoiceMicButtonProps {
 export function VoiceMicButton({ voice, className, hint }: VoiceMicButtonProps) {
   const recording = voice.isRecording;
   const title = !voice.supported
-    ? '当前浏览器不支持语音识别，可直接输入文字'
+    ? '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）'
     : recording
-      ? '松开即停止录音'
-      : hint || '按住说话，松开即停（单击输入框可直接打字）';
+      ? '松开结束录音'
+      : hint || '按住说话，松开结束';
   return (
     <button
       type="button"
@@ -24,7 +24,7 @@ export function VoiceMicButton({ voice, className, hint }: VoiceMicButtonProps) 
       {...voice.micProps}
       disabled={voice.micDisabled}
       title={title}
-      aria-label={recording ? '松开停止录音' : '按住说话，松开停止'}
+      aria-label={recording ? '松开结束录音' : '按住说话，松开结束'}
       aria-pressed={recording}
     >
       <Icon name={recording ? 'stop' : 'mic'} size={18} />
@@ -45,8 +45,8 @@ export function VoiceFeedback({ voice, className, transcribedText }: VoiceFeedba
   const statusText = voice.isStarting
     ? '正在请求麦克风权限…'
     : voice.isProcessing
-      ? '正在整理语音…'
-      : '正在聆听…松开鼠标/按键即停止（不会自动发送，Esc 取消）';
+      ? '正在识别…'
+      : '正在聆听… 松开结束';
   const hasContent = recording || voice.transcribed || Boolean(voice.notice) || Boolean(voice.error);
   if (!hasContent) {
     return (
@@ -54,7 +54,7 @@ export function VoiceFeedback({ voice, className, transcribedText }: VoiceFeedba
         {!voice.supported ? (
           <div className="voice-degrade-hint" role="note">
             <Icon name="info" size={14} />
-            <span>当前浏览器不支持语音识别，可直接输入文字；推荐使用 Chrome / Edge。</span>
+            <span>当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）</span>
           </div>
         ) : null}
       </div>
@@ -66,17 +66,6 @@ export function VoiceFeedback({ voice, className, transcribedText }: VoiceFeedba
         <div className="voice-status-bar" role="status">
           <span className="voice-rec-dot" aria-hidden="true" />
           <span className="voice-status-text">{statusText}</span>
-          <button
-            type="button"
-            className="voice-cancel-btn"
-            onClick={(e) => {
-              e.stopPropagation();
-              voice.cancel();
-            }}
-          >
-            <Icon name="x" size={13} />
-            取消
-          </button>
         </div>
       ) : null}
       {!recording && voice.transcribed ? (
@@ -103,7 +92,7 @@ export function VoiceFeedback({ voice, className, transcribedText }: VoiceFeedba
       {voice.error ? (
         <div className="voice-error-row" role="alert">
           <Icon name="alert" size={15} />
-          <span>{voice.error} 你也可以直接输入文字。</span>
+          <span>{voice.error}</span>
           <button
             type="button"
             className="voice-row-close"

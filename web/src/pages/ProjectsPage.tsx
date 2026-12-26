@@ -689,8 +689,8 @@ function CreateProjectModal({
                 ? voice.isStarting
                   ? '正在开启麦克风…'
                   : voice.isProcessing
-                    ? '正在整理语音…'
-                    : '正在聆听…松开即停止（录音中不会提交）'
+                    ? '正在识别…'
+                    : '正在聆听… 松开结束'
                 : voice.supported
                   ? '单击可直接输入想法；按住输入框或麦克风约 0.3 秒说话，松开即停'
                   : '可直接输入项目想法后点「让 Domo 填写」'

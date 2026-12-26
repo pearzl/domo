@@ -371,8 +371,8 @@ function ConversationViewer({
                   ? voice.isStarting
                     ? '正在开启麦克风…'
                     : voice.isProcessing
-                      ? '正在整理语音…'
-                      : '正在聆听…松开即停止（录音中不会发送）'
+                      ? '正在识别…'
+                      : '正在聆听… 松开结束'
                   : `在「${title}」中发言…（单击可打字；按住约 0.3 秒说话，松开即停）`
               }
               value={text}
@@ -527,8 +527,12 @@ function NewThreadModal({
               readOnly={isRecording}
               placeholder={
                 isRecording
-                  ? '正在聆听…松开即停止（录音中不会提交）'
-                  : '说明话题背景、希望谁参与、期望产出什么…（单击可打字；按住约 0.3 秒说话）'
+                  ? voice.isStarting
+                    ? '正在开启麦克风…'
+                    : voice.isProcessing
+                      ? '正在识别…'
+                      : '正在聆听… 松开结束'
+                  : '说明话题背景、希望谁参与、期望产出什么…（单击可打字；按住约 0.3 秒说话，松开结束）'
               }
             />
           </div>

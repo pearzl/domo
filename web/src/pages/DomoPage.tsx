@@ -381,8 +381,8 @@ export function DomoPage() {
                   ? voice.isStarting
                     ? '正在开启麦克风…'
                     : voice.isProcessing
-                      ? '正在整理语音…'
-                      : '正在聆听…松开即停止（录音中不会发送）'
+                      ? '正在识别…'
+                      : '正在聆听… 松开结束'
                   : voice.supported
                     ? '和 Domo 说点什么…（单击可直接打字；按住约 0.3 秒说话，松开即停）'
                     : '和 Domo 说点什么，例如：帮我看看团队配置，或我想新建一个项目…'
@@ -412,7 +412,7 @@ export function DomoPage() {
               : voice.phase === 'listening'
                 ? '正在录音：松开鼠标/按键即停止并保留转写文字；录音中不会发送，Esc 可取消。'
                 : voice.phase === 'processing'
-                  ? '正在整理语音…'
+                  ? '正在识别…'
                   : voice.supported
                     ? '单击输入框可直接打字；按住输入框或麦克风约 0.3 秒录音，松开即停；转写留在输入框可编辑，不会自动发送。Enter 发送，Shift+Enter 换行。'
                     : '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）。'}

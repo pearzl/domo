@@ -80,11 +80,11 @@ export function speechErrorMessage(code?: string): string {
     case 'service-not-allowed':
       return '无法使用麦克风：请在浏览器地址栏允许麦克风权限后重试，或直接输入文字。';
     case 'audio-capture':
-      return '没有检测到可用的麦克风设备，请检查设备或直接输入文字。';
+      return '没有检测到可用的麦克风，请连接设备后重试，或直接输入文字。';
     case 'no-speech':
-      return '没有听到声音，请靠近麦克风重试。';
+      return '没有听清，请再说一次，或直接输入文字';
     case 'network':
-      return '语音识别服务暂时不可用（需要网络连接），可以直接输入文字。';
+      return '语音识别服务暂时不可用（需要网络），可直接输入文字。';
     case 'aborted':
       return '语音输入已取消。';
     case 'language-not-supported':
@@ -228,11 +228,11 @@ export function useSpeechRecognition(options?: UseSpeechOptions): UseSpeechResul
       if (voiceText) {
         let msg = '';
         if (reason === 'limit') {
-          msg = '已达到单次录音上限，已为你暂存，请确认。';
+          msg = '已达到单次录音上限，已停止并填入文字，可编辑后发送。';
         } else if (err && err !== 'no-speech') {
-          msg = '识别中断，已保留当前内容，请确认。';
+          msg = '识别中断，已保留已转写内容，可编辑或删除。';
         } else if (reason === 'timeout') {
-          msg = '正在整理语音…已保留当前内容，请确认。';
+          msg = '已保留已转写内容，可编辑后发送。';
         }
         if (mountedRef.current) {
           setNotice(msg || null);
@@ -296,7 +296,7 @@ export function useSpeechRecognition(options?: UseSpeechOptions): UseSpeechResul
       if (mountedRef.current) {
         setError(null);
         setErrorCode(null);
-        setNotice('未识别到语音内容，请重试或直接输入文字。');
+        setNotice('没有听清，请再说一次，或直接输入文字');
       }
       setPhaseSafe('idle');
     },
@@ -310,7 +310,7 @@ export function useSpeechRecognition(options?: UseSpeechOptions): UseSpeechResul
       if (phaseRef.current === 'processing' || phaseRef.current === 'listening' || phaseRef.current === 'starting') {
         finalizePending(finishRequestedRef.current ? 'finish' : limitReachedRef.current ? 'limit' : 'timeout');
       }
-    }, 5000);
+    }, 1500);
   }, [finalizePending]);
 
   const internalStart = useCallback(
