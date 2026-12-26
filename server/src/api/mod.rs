@@ -21,7 +21,9 @@ mod member;
 mod memories;
 mod project_items;
 mod projects;
+mod quotas;
 mod teams;
+mod usage;
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -106,6 +108,23 @@ pub fn router() -> Router<AppState> {
         .route("/api/teams/{id}/revisions", get(teams::list_revisions))
         .route("/api/teams/{id}/rollback", post(teams::rollback_team))
         .route("/api/teams/suggest", post(teams::suggest_team))
+        // Usage statistics / quotas / prices
+        .route("/api/usage/summary", get(usage::usage_summary))
+        .route("/api/usage/records", get(usage::usage_records))
+        .route("/api/usage/options", get(usage::usage_options))
+        .route("/api/usage/prices", get(usage::list_prices).post(usage::create_price))
+        .route("/api/usage/prices/reset", post(usage::reset_prices))
+        .route(
+            "/api/usage/prices/{id}",
+            patch(usage::update_price).delete(usage::delete_price),
+        )
+        .route("/api/quotas", get(quotas::list_quotas).post(quotas::create_quota))
+        .route("/api/quotas/cycle-preview", get(quotas::cycle_preview))
+        .route("/api/quotas/audit", get(quotas::quota_audit))
+        .route(
+            "/api/quotas/{id}",
+            patch(quotas::update_quota).delete(quotas::delete_quota),
+        )
         // Global memories / preferences
         .route("/api/memories", get(memories::list_memories).post(memories::create_memory))
         .route(

@@ -228,6 +228,16 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>)
     if existing.is_builtin {
         return Err(ApiError::bad("内置 Agent 不可删除"));
     }
+    let quota_refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quotas WHERE agent_profile_id = ?")
+        .bind(&id)
+        .fetch_one(state.db())
+        .await
+        .unwrap_or(0);
+    if quota_refs > 0 {
+        return Err(ApiError::bad(format!(
+            "该 Agent 仍被 {quota_refs} 条额度配置引用，请先删除相关额度后再删除 Agent"
+        )));
+    }
     sqlx::query("UPDATE team_roles SET agent_profile_id = NULL WHERE agent_profile_id = ?")
         .bind(&id)
         .execute(state.db())
