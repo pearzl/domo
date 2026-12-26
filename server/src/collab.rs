@@ -1375,12 +1375,80 @@ pub async fn post_report(
     Ok(msg)
 }
 
+pub const MEMORY_INJECT_MAX_ITEMS: usize = 30;
+pub const MEMORY_INJECT_MAX_CHARS: usize = 4000;
+
+/// 精炼记忆注入项：只给 id/scope/category/content/source/updated_at，不注入历史版本与审计字段。
+pub fn memory_injection_item(memory: &Memory, content_override: Option<&str>) -> Value {
+    json!({
+        "id": memory.id,
+        "scope": memory.scope,
+        "category": memory.category,
+        "content": content_override.unwrap_or(&memory.content),
+        "source": memory.source,
+        "updated_at": memory.updated_at,
+    })
+}
+
+/// 仅选取 active 记忆，并按条数/字数预算截断（保持传入顺序）。
+/// 返回 (注入项, 注入字数, 是否截断)。
+pub fn select_memory_injection(
+    memories: &[Memory],
+    max_items: usize,
+    max_chars: usize,
+) -> (Vec<Value>, usize, bool) {
+    let mut out: Vec<Value> = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for memory in memories.iter().filter(|m| m.status == "active") {
+        if out.len() >= max_items {
+            truncated = true;
+            break;
+        }
+        let chars = memory.content.chars().count();
+        if used + chars > max_chars {
+            let remaining = max_chars.saturating_sub(used);
+            if out.is_empty() && remaining > 0 {
+                let clipped: String = memory.content.chars().take(remaining).collect();
+                let clipped_len = clipped.chars().count();
+                out.push(memory_injection_item(memory, Some(&clipped)));
+                used += clipped_len;
+            }
+            truncated = true;
+            break;
+        }
+        out.push(memory_injection_item(memory, None));
+        used += chars;
+    }
+    (out, used, truncated)
+}
+
+pub fn memory_full_item(memory: &Memory) -> Value {
+    json!({
+        "id": memory.id,
+        "project_id": memory.project_id,
+        "team_id": memory.team_id,
+        "scope": memory.scope,
+        "category": memory.category,
+        "content": memory.content,
+        "source": memory.source,
+        "updated_by": memory.updated_by,
+        "status": memory.status,
+        "superseded_by": memory.superseded_by,
+        "archived_at": memory.archived_at,
+        "pinned": memory.pinned,
+        "created_at": memory.created_at,
+        "updated_at": memory.updated_at,
+    })
+}
+
 pub async fn build_state_snapshot(
     state: &AppState,
     project_id: &str,
     member_id: Option<&str>,
     conversation_id: Option<&str>,
     limit: Option<i64>,
+    include_archived: bool,
 ) -> Result<Value> {
     let project = get_project(state, project_id).await?;
     let members = list_members(state, project_id).await?;
@@ -1406,13 +1474,65 @@ pub async fn build_state_snapshot(
     .bind(project_id)
     .fetch_all(state.db())
     .await?;
-    let memories = sqlx::query_as::<_, Memory>(
-        "SELECT * FROM memories WHERE (scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user' ORDER BY scope, updated_at DESC",
+    let all_memories = sqlx::query_as::<_, Memory>(
+        "SELECT * FROM memories
+         WHERE ((scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user')
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'superseded' THEN 1 ELSE 2 END,
+                  CASE scope WHEN 'user' THEN 0 WHEN 'project' THEN 1 WHEN 'team' THEN 2 ELSE 3 END,
+                  CASE category WHEN '用户偏好' THEN 0 WHEN '约束条件' THEN 1 WHEN '已定决策' THEN 2 WHEN '协作约定' THEN 3 WHEN '产物索引' THEN 4 ELSE 5 END,
+                  updated_at DESC",
     )
     .bind(project_id)
     .bind(&project.team_id)
     .fetch_all(state.db())
     .await?;
+    let active_count = all_memories.iter().filter(|m| m.status == "active").count();
+    let active_chars: usize = all_memories
+        .iter()
+        .filter(|m| m.status == "active")
+        .map(|m| m.content.chars().count())
+        .sum();
+    let archived_count = all_memories.iter().filter(|m| m.status == "archived").count();
+    let last_governance_at = all_memories
+        .iter()
+        .map(|m| m.updated_at.clone())
+        .max();
+    let (injected_memories, injected_chars, truncated) =
+        select_memory_injection(&all_memories, MEMORY_INJECT_MAX_ITEMS, MEMORY_INJECT_MAX_CHARS);
+    let injected_count = injected_memories.len();
+    let (memories_payload, summary_injected_count, summary_injected_chars, summary_truncated) =
+        if include_archived {
+            (
+                all_memories.iter().map(memory_full_item).collect::<Vec<_>>(),
+                active_count,
+                active_chars,
+                false,
+            )
+        } else {
+            (
+                injected_memories,
+                injected_count,
+                injected_chars,
+                truncated,
+            )
+        };
+    let mut memory_summary = json!({
+        "active_count": active_count,
+        "active_chars": active_chars,
+        "archived_count": archived_count,
+        "injected_count": summary_injected_count,
+        "injected_chars": summary_injected_chars,
+        "truncated": summary_truncated,
+        "last_governance_at": last_governance_at,
+    });
+    if summary_truncated {
+        if let Some(obj) = memory_summary.as_object_mut() {
+            obj.insert(
+                "note".to_string(),
+                json!("记忆已截断，完整列表用 domo_list_state 查询（include_archived=true）"),
+            );
+        }
+    }
     let conversations = sqlx::query_as::<_, Conversation>(
         "SELECT * FROM conversations WHERE project_id = ? ORDER BY updated_at DESC",
     )
@@ -1520,7 +1640,8 @@ pub async fn build_state_snapshot(
         "work_items": work_items,
         "artifacts": artifacts,
         "decisions": decisions,
-        "memories": memories,
+        "memories": memories_payload,
+        "memory_summary": memory_summary,
         "conversations": recent_conversations,
         "focused_conversation_messages": focused_messages,
         "guardrails_hint": "用户明确声明的把关规则必须遵守；对外副作用动作（推送、发布、部署、删除工作区外文件、付费等）默认需要用户确认。",

@@ -577,6 +577,7 @@ async fn process_member_turn(
         Some(&member_id),
         focus_conversation.as_deref(),
         Some(60),
+        false,
     )
     .await
     .unwrap_or_else(|_| json!({}));

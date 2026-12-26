@@ -12,6 +12,7 @@ use crate::state::AppState;
 pub struct StateQuery {
     pub conversation_id: Option<String>,
     pub limit: Option<i64>,
+    pub include_archived: Option<bool>,
 }
 
 pub async fn member_state(
@@ -26,6 +27,7 @@ pub async fn member_state(
         Some(&me.id),
         query.conversation_id.as_deref(),
         query.limit,
+        query.include_archived.unwrap_or(false),
     )
     .await?;
     ok(snapshot)

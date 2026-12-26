@@ -142,14 +142,11 @@ async fn build_world(state: &AppState) -> Result<(Vec<Value>, Vec<Value>, Vec<Va
         .collect();
 
     let memories = sqlx::query_as::<_, Memory>(
-        "SELECT * FROM memories WHERE scope = 'user' ORDER BY updated_at DESC LIMIT 20",
+        "SELECT * FROM memories WHERE scope = 'user' AND status = 'active' ORDER BY pinned DESC, updated_at DESC LIMIT 60",
     )
     .fetch_all(state.db())
     .await?;
-    let memories_json: Vec<Value> = memories
-        .iter()
-        .map(|m| json!({ "category": m.category, "content": m.content, "source": m.source }))
-        .collect();
+    let (memories_json, _, _) = crate::collab::select_memory_injection(&memories, 15, 3000);
 
     Ok((teams_json, agents_json, projects_json, memories_json))
 }

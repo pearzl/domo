@@ -12,12 +12,13 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "domo_list_state",
-            "description": "查看项目当前状态：项目简报、成员、计划事项、产物、未决与历史决策、记忆以及最近对话。开始工作前或需要全局信息时调用。",
+            "description": "查看项目当前状态：项目简报、成员、计划事项、产物、未决与历史决策、记忆以及最近对话。默认只返回 active 精炼记忆（受注入预算限制）及 memory_summary；传 include_archived=true 可查看全量/已替代/已归档记忆。开始工作前或需要全局信息时调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversation_id": {"type": "string", "description": "可选：聚焦查看某个会话的完整最近消息"},
-                    "limit": {"type": "integer", "description": "每个会话返回的最近消息条数（默认 40）"}
+                    "limit": {"type": "integer", "description": "每个会话返回的最近消息条数（默认 40）"},
+                    "include_archived": {"type": "boolean", "description": "可选：true 时返回全量记忆（含 superseded/archived），用于治理与按需查询；默认 false 仅返回 active 精炼记忆"}
                 }
             }
         }),
@@ -210,6 +211,13 @@ async fn call_tool(env: &Env, name: &str, args: &Value) -> Result<Value, String>
             }
             if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {
                 params.push(format!("limit={limit}"));
+            }
+            if args
+                .get("include_archived")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                params.push("include_archived=true".to_string());
             }
             if !params.is_empty() {
                 path.push('?');
