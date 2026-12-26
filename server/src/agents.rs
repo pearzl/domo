@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -187,11 +188,18 @@ async fn run_turn_inner(
     let obs_arc = collector.clone();
     let callbacks = spec.callbacks.clone();
     let obs_cb = callbacks.clone();
+    // 轮次边界（H1）：load_session 会通过 session/update 回放历史会话消息；
+    // 只有本轮 PromptRequest 发出后的通知才属于本轮输出/思考/工具调用。
+    let prompt_started = Arc::new(AtomicBool::new(false));
+    let prompt_started_notif = prompt_started.clone();
 
     let client = Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                if !prompt_started_notif.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 {
                     let mut c = obs_arc.lock().unwrap();
                     let sid = notification.session_id.to_string();
@@ -379,6 +387,14 @@ async fn run_turn_inner(
                         .await;
                 }
                 let _ = loaded;
+                // load_session 历史回放完成后再开启本轮收集，并清空回放期可能残留的缓冲。
+                {
+                    let mut c = collector.lock().unwrap();
+                    c.output.clear();
+                    c.thoughts.clear();
+                    c.tool_calls.clear();
+                }
+                prompt_started.store(true, Ordering::SeqCst);
                 let prompt_text = spec.prompt.clone();
                 let prompt_result = connection
                     .send_request(PromptRequest::new(
@@ -587,6 +603,11 @@ fn process_codex_line(line: &str, spec: &TurnSpec, state: &mut CodexState) {
             if let Some(id) = value.get("thread_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
                 state.session_id = Some(id.to_string());
             }
+        }
+        "turn.started" => {
+            // resume 续跑时把历史回放与本轮输出隔离（H1）。
+            state.output.clear();
+            state.thoughts.clear();
         }
         "item.started" | "item.updated" | "item.completed" => {
             let Some(item) = value.get("item") else { return };
