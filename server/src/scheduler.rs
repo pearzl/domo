@@ -277,8 +277,8 @@ async fn check_budget(state: &AppState, project: &Project) -> anyhow::Result<boo
             pause_project_for_budget(state, project, &decision).await?;
             return Ok(false);
         }
-        // 已批准但预算仍然超过上限（例如用户随后调低预算上限）：不再新卡，等待调整预算。
-        return Ok(false);
+        // 最近一次预算审批是已应用的「追加预算并继续」，但预算再次超过上限：
+        // 继续落到下方发起一张新的预算审批（同项目 open 审批已在上方去重拦截）。
     }
 
     let assistant = match collab::assistant_member(state, &project.id).await {
