@@ -170,6 +170,9 @@ export interface Member {
   mcp: string[];
   knowledge: string;
   status: MemberStatus | string;
+  /** 展示态：合并运行状态与名下进行中/阻塞任务（后端 member_views_with_work 计算） */
+  display_status?: MemberStatus | string;
+  active_tasks?: Array<{ id: string; title: string; status: string }>;
   current_work: string;
   last_active_at?: string | null;
   sort_order: number;

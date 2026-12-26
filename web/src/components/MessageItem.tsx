@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { ReactNode } from 'react';
 import type { Artifact, Decision, Member, Message } from '../types';
 import { Avatar, Chip } from './ui';
@@ -194,6 +195,15 @@ export function MessageItem({
   const isReport = !isDecision && (kind === 'delivery' || kind === 'progress' || kind === 'report' || kind === 'decision_result');
   const isArtifact = !isDecision && !kindIsReport(kind) && (kind === 'artifact' || refs.artifact_id != null);
   const content = message.content || '';
+  const detailMarkdown = typeof refs.detail_markdown === 'string' ? refs.detail_markdown.trim() : '';
+  const detailPanelId = useId().replace(/:/g, '');
+  const contentChars = Array.from(content).length;
+  const isMemberChat = roleClass === 'assistant' || roleClass === 'member';
+  // H6 存量超长消息兜底：无详情结构的旧拼接长消息默认只展示前 300 字摘要，按需展开全文。
+  const isLegacyLong =
+    collapsible && isMemberChat && contentChars > 300 && !detailMarkdown && artifactIds.length === 0;
+  const historyExpanded = !!expanded;
+  const legacySummary = isLegacyLong ? `${Array.from(content).slice(0, 300).join('').trimEnd()}…` : '';
 
   const renderMarkdown = (text: string, limit: number, enableAt: number, className?: string) => {
     const md = <Markdown text={text} />;
@@ -251,7 +261,58 @@ export function MessageItem({
     }
     const bubble = (
       <div className="msg-bubble">
-        {content ? renderMarkdown(content, 220, 240) : null}
+        {content ? (
+          collapsible && isMemberChat ? (
+            isLegacyLong ? (
+              <>
+                <div className="msg-summary" id={`${detailPanelId}-history`}>
+                  <Markdown text={historyExpanded ? content : legacySummary} />
+                </div>
+                <div className="collapsible-bar">
+                  <button
+                    type="button"
+                    className="collapsible-toggle"
+                    aria-expanded={historyExpanded}
+                    aria-controls={`${detailPanelId}-history`}
+                    onClick={() => onToggleExpanded?.(message.id, !historyExpanded)}
+                  >
+                    <span>
+                      {historyExpanded
+                        ? '收起完整历史内容 ▴'
+                        : `查看完整历史内容（约 ${contentChars.toLocaleString()} 字）`}
+                    </span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <Markdown text={content} />
+                {detailMarkdown ? (
+                  <>
+                    <div className="collapsible-bar detail-bar">
+                      <button
+                        type="button"
+                        className="collapsible-toggle"
+                        aria-expanded={historyExpanded}
+                        aria-controls={`${detailPanelId}-detail`}
+                        onClick={() => onToggleExpanded?.(message.id, !historyExpanded)}
+                      >
+                        <span>{historyExpanded ? '收起详情 ▴' : '查看详情 ▾'}</span>
+                      </button>
+                    </div>
+                    {historyExpanded ? (
+                      <div className="msg-detail" id={`${detailPanelId}-detail`}>
+                        <Markdown text={detailMarkdown} />
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </>
+            )
+          ) : (
+            renderMarkdown(content, 220, 240)
+          )
+        ) : null}
         {!content && message.title ? <div className="msg-bubble-title">{message.title}</div> : null}
         {artifactIds.length > 0 ? (
           <ArtifactChips ids={artifactIds} artifacts={artifacts} onOpenArtifact={onOpenArtifact} />

@@ -64,7 +64,8 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
       <p className="tab-lead">项目成员来自绑定的团队快照，各自拥有独立的会话与上下文。点击成员卡片查看完整职责。</p>
       <div className="member-list">
         {sorted.map((m) => {
-          const statusMeta = memberStatusMeta(m.status);
+          const effectiveStatus = m.display_status || m.status;
+          const statusMeta = memberStatusMeta(effectiveStatus);
           const isPending = !!pending[m.id];
           const isAssistant = m.kind === 'assistant';
           const stopped = m.status === 'stopped';
@@ -95,7 +96,16 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
                   </div>
                   <div className="member-title">{m.title || (isAssistant ? '团队接口人' : '团队成员')}</div>
                 </div>
-                <span className={`chip chip-${statusMeta.tone} member-status ${m.status === 'working' ? 'is-working' : ''}`}>
+                <span
+                  className={`chip chip-${statusMeta.tone} member-status ${effectiveStatus === 'working' ? 'is-working' : ''}`}
+                  title={
+                    m.status === 'working' || effectiveStatus === 'working'
+                      ? effectiveStatus === 'working' && m.status !== 'working'
+                        ? '名下有进行中任务（当前未在执行轮次）'
+                        : undefined
+                      : undefined
+                  }
+                >
                   <span className="status-dot" />
                   {statusMeta.label}
                 </span>
@@ -103,7 +113,7 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
 
               {m.current_work ? (
                 <div className="member-current">
-                  <span className="member-current-label">{m.status === 'working' ? '当前工作' : '最近任务'}</span>
+                  <span className="member-current-label">{effectiveStatus === 'working' ? '当前工作' : '最近任务'}</span>
                   <span className="member-current-text">{m.current_work}</span>
                 </div>
               ) : null}
@@ -206,7 +216,7 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
         >
           <div className="detail-status-row">
             {(() => {
-              const meta = memberStatusMeta(detail.status);
+              const meta = memberStatusMeta(detail.display_status || detail.status);
               return (
                 <span className={`chip chip-${meta.tone}`}>
                   <span className="status-dot" />

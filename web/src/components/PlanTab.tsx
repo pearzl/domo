@@ -10,6 +10,7 @@ import {
   WORK_STATUS_ORDER,
   cx,
   formatDateTime,
+  memberStatusMeta,
   priorityMeta,
   relativeTime,
   workStatusMeta,
@@ -91,6 +92,12 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                   {group.items.map((item) => {
                     const pm = priorityMeta(item.priority);
                     const owner = memberName(item.owner_member_id);
+                    const ownerMember = item.owner_member_id
+                      ? members.find((x) => String(x.id) === String(item.owner_member_id))
+                      : undefined;
+                    const ownerStatusMeta = ownerMember
+                      ? memberStatusMeta(ownerMember.display_status || ownerMember.status)
+                      : null;
                     const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -124,6 +131,11 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                             <span className="plan-owner">
                               <Icon name="user" size={12} />
                               {owner}
+                              {ownerStatusMeta && item.status !== 'done' && item.status !== 'cancelled' ? (
+                                <span className={`plan-owner-status tone-${ownerStatusMeta.tone}`}>
+                                  · {ownerStatusMeta.label}
+                                </span>
+                              ) : null}
                             </span>
                           ) : (
                             <span className="plan-owner is-empty">未指派</span>

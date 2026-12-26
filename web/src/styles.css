@@ -2636,6 +2636,31 @@ body.workspace-resizing .split-handle {
   font-size: 11px;
 }
 
+/* 回复分层：摘要 + 按需详情 / 存量长消息兜底 */
+.msg-detail {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2, var(--surface));
+  max-height: 360px;
+  overflow: auto;
+}
+
+.detail-bar {
+  justify-content: flex-start;
+}
+
+.msg-summary {
+  min-width: 0;
+}
+
+.plan-owner-status {
+  margin-left: 4px;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
 /* 长消息 / 报告正文折叠 */
 
 .collapsible-body {
