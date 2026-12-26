@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react';
-import type { FormEvent, KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties, FormEvent, KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
 import type { Member, WorkItem } from '../types';
 import { api, errorMessage } from '../api';
 import { useToast } from './Toast';
@@ -26,12 +27,97 @@ export interface PlanTabProps {
 export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabProps) {
   const [editing, setEditing] = useState<WorkItem | null>(null);
   const [creating, setCreating] = useState(false);
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailStyle, setDetailStyle] = useState<CSSProperties | null>(null);
+  const detailAnchorRef = useRef<HTMLElement | null>(null);
+  const detailCloseTimerRef = useRef<number | null>(null);
 
   const memberName = (owner?: string | null): string => {
     if (!owner) return '';
     const m = members.find((x) => String(x.id) === String(owner));
     return m ? m.name : owner;
   };
+
+  const clearDetailClose = useCallback(() => {
+    if (detailCloseTimerRef.current !== null) {
+      window.clearTimeout(detailCloseTimerRef.current);
+      detailCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const positionDetail = useCallback((anchor: HTMLElement) => {
+    if (typeof window === 'undefined') return;
+    const rect = anchor.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const pad = 8;
+    const gap = 8;
+    const width = Math.min(Math.max(280, Math.min(rect.width, 420)), Math.max(240, vw - pad * 2));
+    let left: number;
+    if (rect.left - gap - width >= pad) {
+      left = rect.left - gap - width;
+    } else if (rect.right + gap + width <= vw - pad) {
+      left = rect.right + gap;
+    } else {
+      left = Math.max(pad, Math.min(rect.left, vw - width - pad));
+    }
+    const maxTop = Math.max(pad, vh - pad - 320);
+    const top = Math.max(pad, Math.min(rect.top, maxTop));
+    const maxHeight = Math.max(120, vh - top - pad);
+    setDetailStyle({
+      position: 'fixed',
+      top,
+      left,
+      width,
+      maxHeight,
+      overflowY: 'auto',
+      overscrollBehavior: 'contain',
+      zIndex: 1000,
+    });
+  }, []);
+
+  const openDetail = useCallback(
+    (itemId: string, anchor: HTMLElement) => {
+      clearDetailClose();
+      detailAnchorRef.current = anchor;
+      positionDetail(anchor);
+      setDetailId(itemId);
+    },
+    [clearDetailClose, positionDetail],
+  );
+
+  const scheduleCloseDetail = useCallback(() => {
+    clearDetailClose();
+    detailCloseTimerRef.current = window.setTimeout(() => {
+      detailCloseTimerRef.current = null;
+      setDetailId(null);
+    }, 140);
+  }, [clearDetailClose]);
+
+  useEffect(() => {
+    if (!detailId) return;
+    const onScrollOrResize = () => {
+      const anchor = detailAnchorRef.current;
+      if (anchor && anchor.isConnected) positionDetail(anchor);
+      else setDetailId(null);
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        clearDetailClose();
+        setDetailId(null);
+      }
+    };
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [detailId, positionDetail, clearDetailClose]);
+
+  useEffect(() => () => clearDetailClose(), [clearDetailClose]);
 
   const groups = useMemo(() => {
     const keys: string[] = [...WORK_STATUS_ORDER];
@@ -49,6 +135,54 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
     const todo = workItems.filter((w) => w.status === 'todo').length;
     return { done, active, todo, total: workItems.length };
   }, [workItems]);
+
+  const detailItem = detailId ? workItems.find((w) => w.id === detailId) || null : null;
+
+  const renderItemDetails = (item: WorkItem) => {
+    const pm = priorityMeta(item.priority);
+    const owner = memberName(item.owner_member_id);
+    const ownerMember = item.owner_member_id
+      ? members.find((x) => String(x.id) === String(item.owner_member_id))
+      : undefined;
+    const ownerStatusMeta = ownerMember
+      ? memberStatusMeta(ownerMember.display_status || ownerMember.status)
+      : null;
+    return (
+      <>
+        <div className="plan-item-detail-chips">
+          <Chip tone={pm.tone}>{pm.label}</Chip>
+        </div>
+        {item.description ? <p className="plan-item-desc">{item.description}</p> : null}
+        {item.note ? (
+          <div className="plan-item-note">
+            <Icon name="message" size={12} />
+            <span>{item.note}</span>
+          </div>
+        ) : null}
+        <div className="plan-item-meta">
+          {owner ? (
+            <span className="plan-owner">
+              <Icon name="user" size={12} />
+              {owner}
+              {ownerStatusMeta && item.status !== 'done' && item.status !== 'cancelled' ? (
+                <span className={`plan-owner-status tone-${ownerStatusMeta.tone}`}>
+                  · {ownerStatusMeta.label}
+                </span>
+              ) : null}
+            </span>
+          ) : (
+            <span className="plan-owner is-empty">未指派</span>
+          )}
+          <span className="plan-updated" title={formatDateTime(item.updated_at)}>
+            更新于 {relativeTime(item.updated_at)}
+          </span>
+          <span className="plan-edit-hint">
+            <Icon name="edit" size={12} /> 编辑
+          </span>
+        </div>
+      </>
+    );
+  };
 
   return (
     <div className="tab-body plan-tab">
@@ -101,11 +235,15 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                     const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
                       if (e.target !== e.currentTarget) return;
                       if (e.key === 'Escape') {
+                        clearDetailClose();
+                        setDetailId(null);
                         e.currentTarget.blur();
                         return;
                       }
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
+                        clearDetailClose();
+                        setDetailId(null);
                         setEditing(item);
                       }
                     };
@@ -115,45 +253,24 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                         className={cx('plan-item', (item.status === 'done' || item.status === 'cancelled') && 'is-closed')}
                         role="button"
                         tabIndex={0}
-                        onClick={() => setEditing(item)}
+                        onClick={() => {
+                          clearDetailClose();
+                          setDetailId(null);
+                          setEditing(item);
+                        }}
+                        onMouseEnter={(e) => openDetail(item.id, e.currentTarget)}
+                        onMouseLeave={scheduleCloseDetail}
+                        onFocus={(e) => {
+                          if (e.target === e.currentTarget) openDetail(item.id, e.currentTarget);
+                        }}
+                        onBlur={(e) => {
+                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) scheduleCloseDetail();
+                        }}
                         onKeyDown={onKey}
                         aria-label={`编辑事项：${item.title}`}
                       >
                         <div className="plan-item-top">
                           <span className="plan-item-title">{item.title || '未命名事项'}</span>
-                        </div>
-                        <div className="plan-item-details" role="tooltip">
-                          <div className="plan-item-detail-chips">
-                            <Chip tone={pm.tone}>{pm.label}</Chip>
-                          </div>
-                          {item.description ? <p className="plan-item-desc">{item.description}</p> : null}
-                          {item.note ? (
-                            <div className="plan-item-note">
-                              <Icon name="message" size={12} />
-                              <span>{item.note}</span>
-                            </div>
-                          ) : null}
-                          <div className="plan-item-meta">
-                            {owner ? (
-                              <span className="plan-owner">
-                                <Icon name="user" size={12} />
-                                {owner}
-                                {ownerStatusMeta && item.status !== 'done' && item.status !== 'cancelled' ? (
-                                  <span className={`plan-owner-status tone-${ownerStatusMeta.tone}`}>
-                                    · {ownerStatusMeta.label}
-                                  </span>
-                                ) : null}
-                              </span>
-                            ) : (
-                              <span className="plan-owner is-empty">未指派</span>
-                            )}
-                            <span className="plan-updated" title={formatDateTime(item.updated_at)}>
-                              更新于 {relativeTime(item.updated_at)}
-                            </span>
-                            <span className="plan-edit-hint">
-                              <Icon name="edit" size={12} /> 编辑
-                            </span>
-                          </div>
                         </div>
                       </div>
                     );
@@ -164,6 +281,21 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
           })}
         </div>
       )}
+
+      {detailItem && detailStyle
+        ? createPortal(
+            <div
+              className="plan-item-details is-floating"
+              role="tooltip"
+              style={detailStyle}
+              onMouseEnter={clearDetailClose}
+              onMouseLeave={scheduleCloseDetail}
+            >
+              {renderItemDetails(detailItem)}
+            </div>,
+            document.body,
+          )
+        : null}
 
       {creating || editing ? (
         <WorkItemModal
