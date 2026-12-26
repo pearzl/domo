@@ -126,7 +126,6 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{id}/resume", post(projects::resume_project))
         .route("/api/projects/{id}/archive", post(projects::archive_project))
         .route("/api/projects/{id}/update-team", post(projects::update_project_team))
-        .route("/api/projects/{id}/git", get(projects::project_git))
         .route("/api/projects/{id}/messages", post(project_items::send_message))
         .route(
             "/api/projects/{id}/conversations/{cid}/messages",
@@ -342,39 +341,6 @@ pub async fn decorate_project(state: &AppState, project: &Project) -> Value {
         obj.insert("assistant_name".into(), json!(assistant_name));
     }
     value
-}
-
-pub fn git_info(workspace: &str) -> Value {
-    let git_dir = std::path::Path::new(workspace).join(".git");
-    let inside = collab::call_workspace_git(workspace, &["rev-parse", "--is-inside-work-tree"])
-        .map(|s| s.trim() == "true")
-        .unwrap_or(false);
-    let is_git = git_dir.exists() && inside;
-    if !is_git {
-        return json!({
-            "is_git": false,
-            "branch": "",
-            "status": "",
-            "log": "",
-            "diff_stat": ""
-        });
-    }
-    let branch = collab::call_workspace_git(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let status = collab::call_workspace_git(workspace, &["status", "--short"]).unwrap_or_default();
-    let log = collab::call_workspace_git(workspace, &["log", "--oneline", "-10"])
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "暂无提交".to_string());
-    let diff_stat = collab::call_workspace_git(workspace, &["diff", "--stat"]).unwrap_or_default();
-    json!({
-        "is_git": true,
-        "branch": branch,
-        "status": status,
-        "log": log,
-        "diff_stat": diff_stat
-    })
 }
 
 pub fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {

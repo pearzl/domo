@@ -57,8 +57,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "projects",
         &[
             "id", "name", "goal", "background", "expected_outcome", "constraints",
-            "workspace_path", "baseline_branch", "status", "delivery_submitted", "team_id",
-            "team_name", "team_revision", "team_snapshot", "guardrails", "budget_limit_usd",
+            "workspace_path", "status", "delivery_submitted", "team_id", "team_name",
+            "team_revision", "team_snapshot", "guardrails", "budget_limit_usd",
             "budget_used_usd", "created_at", "updated_at", "last_activity_at",
         ],
     ),
@@ -321,7 +321,6 @@ CREATE TABLE IF NOT EXISTS projects (
   expected_outcome TEXT NOT NULL DEFAULT '',
   constraints TEXT NOT NULL DEFAULT '',
   workspace_path TEXT NOT NULL DEFAULT '',
-  baseline_branch TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'active',
   delivery_submitted INTEGER NOT NULL DEFAULT 0,
   team_id TEXT NOT NULL,

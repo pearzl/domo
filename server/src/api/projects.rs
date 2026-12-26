@@ -1,13 +1,12 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::process::Command;
 
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{cancel_member_token, cancel_project_tokens, decorate_project, git_info, ok, ApiError, ApiResult};
+use super::{cancel_member_token, cancel_project_tokens, decorate_project, ok, ApiError, ApiResult};
 use crate::api::teams::team_json;
 use crate::collab;
 use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Memory, Message, Project, Team, WorkItem};
@@ -172,7 +171,6 @@ pub struct ProjectCreate {
     pub workspace_path: Option<String>,
     pub guardrails: Option<String>,
     pub budget_limit_usd: Option<f64>,
-    pub init_git: Option<bool>,
 }
 
 pub async fn list_projects(State(state): State<AppState>) -> ApiResult {
@@ -257,17 +255,10 @@ pub async fn create_project(
         .strip_prefix(r"\\?\")
         .map(|s| s.to_string())
         .unwrap_or(ws_string);
-    let init_git = input.init_git.unwrap_or(false);
-    if init_git {
-        let _ = Command::new("git")
-            .arg("init")
-            .current_dir(&ws_string)
-            .output();
-    }
     let ts = now();
     let team_snapshot_text = snapshot.to_string();
     sqlx::query(
-        "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, baseline_branch, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', 'active', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&project_id)
     .bind(&name)
@@ -491,7 +482,6 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     .fetch_all(state.db())
     .await?;
     let usage = collab::get_usage_summary(&state, &id).await?;
-    let git = git_info(&project.workspace_path);
     ok(json!({
         "project": decorated,
         "latest_team_revision": latest_rev,
@@ -503,8 +493,7 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
         "decisions": decisions,
         "memories": memories,
         "events": events,
-        "usage": usage,
-        "git": git
+        "usage": usage
     }))
 }
 
@@ -623,9 +612,4 @@ pub async fn update_project_team(State(state): State<AppState>, Path(id): Path<S
     state.notify_scheduler();
     let project = collab::get_project(&state, &id).await?;
     ok(json!({ "project": decorate_project(&state, &project).await }))
-}
-
-pub async fn project_git(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let project = collab::get_project(&state, &id).await?;
-    ok(json!(git_info(&project.workspace_path)))
 }

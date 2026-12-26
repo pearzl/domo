@@ -384,7 +384,6 @@ function CreateProjectModal({
   );
   const [guardrails, setGuardrails] = useState(typeof draft0.guardrails === 'string' ? draft0.guardrails : '');
   const [budget, setBudget] = useState(draftBudget);
-  const [initGit, setInitGit] = useState(true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -541,7 +540,6 @@ function CreateProjectModal({
         team_id: teamId,
         workspace_path: workspacePath.trim(),
         guardrails: guardrails.trim(),
-        init_git: initGit,
       };
       if (budgetValue !== undefined) body.budget_limit_usd = budgetValue;
 
@@ -826,16 +824,6 @@ function CreateProjectModal({
           </div>
           <div className="hint">必选。点击「选择文件夹」在弹出的目录选择器里挑选本机文件夹，团队的文件与产物会读写到该目录。</div>
         </div>
-        <div className="field field-full">
-          <label className="checkbox-row" htmlFor="cp-git">
-            <input id="cp-git" type="checkbox" checked={initGit} onChange={(e) => setInitGit(e.target.checked)} />
-            <span>
-              <span className="checkbox-title">初始化 Git 仓库</span>
-              <span className="checkbox-hint">若工作区尚未是 Git 仓库，则自动执行 git init，便于追踪变更与交付。</span>
-            </span>
-          </label>
-        </div>
-
         <div className="form-section-title">边界与预算</div>
         <div className="field field-full">
           <label htmlFor="cp-guardrails">

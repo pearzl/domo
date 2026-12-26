@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { EventItem, GitInfo, ProjectCard, UsageSummary } from '../types';
-import { api, errorMessage } from '../api';
+import { useMemo, useState } from 'react';
+import type { EventItem, ProjectCard, UsageSummary } from '../types';
 import { useToast } from './Toast';
-import { Chip, EmptyState, ErrorBanner, Spinner } from './ui';
+import { Chip, EmptyState } from './ui';
 import { Icon } from './Icon';
 import {
   copyText,
@@ -14,10 +13,8 @@ import {
 } from '../util';
 
 export interface ActivityTabProps {
-  projectId: string;
   project: ProjectCard;
   usage: UsageSummary;
-  git: GitInfo;
   events: EventItem[];
 }
 
@@ -33,39 +30,12 @@ const EVENT_TONE: Record<string, string> = {
   usage: 'primary',
 };
 
-export function ActivityTab({ projectId, project, usage, git, events }: ActivityTabProps) {
+export function ActivityTab({ project, usage, events }: ActivityTabProps) {
   const toast = useToast();
-  const [gitInfo, setGitInfo] = useState<GitInfo>(git);
-  const [gitLoading, setGitLoading] = useState(false);
-  const [gitError, setGitError] = useState<string | null>(null);
   const [copiedPath, setCopiedPath] = useState(false);
-
-  useEffect(() => {
-    setGitInfo(git);
-  }, [git]);
 
   const sortedEvents = useMemo(() => sortByTimeDesc(events, (e) => e.created_at), [events]);
   const byMember = Array.isArray(usage.by_member) ? usage.by_member : [];
-
-  const refreshGit = async () => {
-    if (gitLoading) return;
-    setGitLoading(true);
-    setGitError(null);
-    try {
-      const res = await api.get<GitInfo>(`/projects/${encodeURIComponent(projectId)}/git`);
-      setGitInfo({
-        is_git: !!res?.is_git,
-        branch: res?.branch || '',
-        status: res?.status || '',
-        log: res?.log || '',
-        diff_stat: res?.diff_stat || '',
-      });
-    } catch (e) {
-      setGitError(errorMessage(e));
-    } finally {
-      setGitLoading(false);
-    }
-  };
 
   const copyPath = async () => {
     if (!project.workspace_path) return;
@@ -144,16 +114,12 @@ export function ActivityTab({ projectId, project, usage, git, events }: Activity
         )}
       </section>
 
-      {/* Git 与工作区 */}
+      {/* 工作区 */}
       <section className="activity-section">
         <div className="activity-section-head">
           <h4 className="activity-section-title">
-            <Icon name="git" size={15} /> Git 与工作区
+            <Icon name="folder" size={15} /> 工作区
           </h4>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void refreshGit()} disabled={gitLoading}>
-            {gitLoading ? <Spinner size={13} /> : <Icon name="refresh" size={13} />}
-            刷新
-          </button>
         </div>
 
         <div className="workspace-path-row">
@@ -167,52 +133,6 @@ export function ActivityTab({ projectId, project, usage, git, events }: Activity
             </button>
           ) : null}
         </div>
-
-        {gitError ? <ErrorBanner message={gitError} onRetry={() => void refreshGit()} /> : null}
-
-        {gitInfo.is_git ? (
-          <div className="git-box">
-            <div className="git-chips">
-              <Chip tone="primary" icon="git">
-                分支 {gitInfo.branch || '未知'}
-              </Chip>
-              <Chip tone={gitInfo.status?.trim() ? 'warn' : 'ok'}>
-                {gitInfo.status?.trim() ? '有未提交变更' : '工作树干净'}
-              </Chip>
-            </div>
-            {gitInfo.status?.trim() ? (
-              <div className="git-block">
-                <div className="git-block-label">git status</div>
-                <pre className="git-pre">{gitInfo.status}</pre>
-              </div>
-            ) : null}
-            {gitInfo.diff_stat?.trim() ? (
-              <div className="git-block">
-                <div className="git-block-label">git diff --stat</div>
-                <pre className="git-pre">{gitInfo.diff_stat}</pre>
-              </div>
-            ) : null}
-            {gitInfo.log?.trim() ? (
-              <div className="git-block">
-                <div className="git-block-label">最近提交</div>
-                <pre className="git-pre">{gitInfo.log}</pre>
-              </div>
-            ) : null}
-            {!gitInfo.status?.trim() && !gitInfo.log?.trim() && !gitInfo.diff_stat?.trim() ? (
-              <div className="muted small">仓库暂无变更与提交记录。</div>
-            ) : null}
-          </div>
-        ) : (
-          <div className="git-empty">
-            <Icon name="git" size={16} />
-            <div>
-              <div>当前工作区未启用 Git 仓库。</div>
-              <div className="muted small">
-                创建项目时勾选「初始化 Git 仓库」后，团队的文件变更与提交记录会展示在这里。
-              </div>
-            </div>
-          </div>
-        )}
       </section>
 
       {/* 活动时间线 */}

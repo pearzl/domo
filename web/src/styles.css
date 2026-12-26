@@ -4551,56 +4551,6 @@ button.decision-option:hover:not(:disabled) {
   color: var(--ink);
 }
 
-.git-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.git-chips {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.git-block {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.git-block-label {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--ink-3);
-}
-
-.git-pre {
-  margin: 0;
-  padding: 9px 10px;
-  border-radius: 9px;
-  background: #161b2c;
-  color: #d6dcf0;
-  font-size: 11px;
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 180px;
-  overflow: auto;
-}
-
-.git-empty {
-  padding: 14px 12px;
-  border-radius: 10px;
-  border: 1px dashed var(--line-strong);
-  background: var(--surface-2);
-  color: var(--ink-3);
-  font-size: 12px;
-  text-align: center;
-}
-
 .timeline {
   list-style: none;
   margin: 0;

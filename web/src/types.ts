@@ -299,14 +299,6 @@ export interface UsageSummary {
   by_member: MemberUsage[];
 }
 
-export interface GitInfo {
-  is_git: boolean;
-  branch: string;
-  status: string;
-  log: string;
-  diff_stat: string;
-}
-
 export interface ProjectBundle {
   project: ProjectCard;
   latest_team_revision: number;
@@ -319,7 +311,6 @@ export interface ProjectBundle {
   memories: Memory[];
   events: EventItem[];
   usage: UsageSummary;
-  git: GitInfo;
 }
 
 export interface SseEvent {

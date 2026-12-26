@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { GitInfo, ProjectBundle, ProjectCard, SseEvent, UsageSummary, WorkspaceTab } from '../types';
+import type { ProjectBundle, ProjectCard, SseEvent, UsageSummary, WorkspaceTab } from '../types';
 import { api, errorMessage } from '../api';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
@@ -38,7 +38,6 @@ const TABS: Array<{ key: WorkspaceTab['key']; label: string; icon: string }> = [
 function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): ProjectBundle {
   const p = (raw?.project || {}) as Partial<ProjectCard>;
   const usageRaw = (raw?.usage || {}) as Partial<UsageSummary>;
-  const gitRaw = (raw?.git || {}) as Partial<GitInfo>;
   return {
     project: {
       ...(p as ProjectCard),
@@ -74,13 +73,6 @@ function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): Projec
       total_input_tokens: Number(usageRaw.total_input_tokens ?? 0),
       total_output_tokens: Number(usageRaw.total_output_tokens ?? 0),
       by_member: Array.isArray(usageRaw.by_member) ? usageRaw.by_member : [],
-    },
-    git: {
-      is_git: !!gitRaw.is_git,
-      branch: gitRaw.branch || '',
-      status: gitRaw.status || '',
-      log: gitRaw.log || '',
-      diff_stat: gitRaw.diff_stat || '',
     },
   };
 }
@@ -420,13 +412,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
               <MemoriesTab projectId={projectId} memories={bundle.memories} onRefetch={refetch} />
             ) : null}
             {tab === 'activity' ? (
-              <ActivityTab
-                projectId={projectId}
-                project={project}
-                usage={bundle.usage}
-                git={bundle.git}
-                events={bundle.events}
-              />
+              <ActivityTab project={project} usage={bundle.usage} events={bundle.events} />
             ) : null}
           </div>
         </aside>

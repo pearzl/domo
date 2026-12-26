@@ -1632,19 +1632,6 @@ pub async fn get_usage_summary(state: &AppState, project_id: &str) -> Result<Val
     }))
 }
 
-pub fn call_workspace_git(workspace: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(workspace)
-        .output()
-        .ok()?;
-    if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).to_string())
-    } else {
-        None
-    }
-}
-
 pub async fn count_open_decisions(state: &AppState, project_id: &str) -> Result<i64> {
     Ok(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM decisions WHERE project_id = ? AND status = 'open'",
