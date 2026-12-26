@@ -37,13 +37,14 @@ pub async fn member_project(State(state): State<AppState>, headers: HeaderMap) -
     let me = auth_member(&state, &headers).await?;
     let project = collab::get_project(&state, &me.project_id).await?;
     let members = collab::list_members(&state, &me.project_id).await?;
+    let member_views = collab::member_views_with_work(&state, &me.project_id, &members).await?;
     let conversations: Vec<crate::models::Conversation> = sqlx::query_as(
         "SELECT * FROM conversations WHERE project_id = ? ORDER BY updated_at DESC",
     )
     .bind(&me.project_id)
     .fetch_all(state.db())
     .await?;
-    ok(json!({ "project": project, "members": members, "conversations": conversations }))
+    ok(json!({ "project": project, "members": member_views, "conversations": conversations }))
 }
 
 #[derive(Debug, Deserialize)]

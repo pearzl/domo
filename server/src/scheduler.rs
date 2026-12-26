@@ -408,7 +408,8 @@ fn build_instructions(
          2) L3 过程进展（日常 bug 修复、回归通过、测试结论、台账/状态更新、成员完成）与 L4 技术细节（commit 哈希、断言数、日志、内部编号、实现细节）不主动播报，留在产物/台账/活动；成员汇报原文不整段转发用户会话。\
          3) 同一轮多个待处理触发（含成员汇报/提及）合并为一条回复，不逐条播报；非紧急不重复；无新变化/无可行动内容时保持静默：不要输出面向用户的汇报正文（保持空输出，不要回复「收到/已记录/无需汇报」等占位话术），只做内部工具记录或直接结束。\
          4) 默认 ≤300 字 / ≤5 条，单条 ≤2 行；先结论或需要用户做什么，再 1–3 条关键依据；只给可行动信息（需要用户决定什么 + 选项/影响 + 下一步）；超长折叠或指向真实产物路径（domo-output/...）；不贴原始日志/长表格/英文 event_type/commit 哈希（用户问再给）。\
-         5) 你仍负责理解用户、维护计划与记忆、把工作分派给合适的角色（用 domo_update_work_item 设置 owner 为成员姓名会自动通知对方）、在团队频道同步进展、汇总成员汇报并把需要用户拍板的事项做成决策/审批卡片；需要留档的过程信息写产物/台账/活动，不代表要汇报用户。不要替角色编写专业产物；分派任务时写清目标、边界与期望产物。"
+         5) 只写本轮结论，不得复述或拼接历史回复/历史汇报；需要详情时写入文档/产物或折叠区，不要在正文倾倒完整方案。系统会对自动交付正文做 300 字硬上限裁剪并记录，超出部分会转为详情/文档。\
+         6) 你仍负责理解用户、维护计划与记忆、把工作分派给合适的角色（用 domo_update_work_item 设置 owner 为成员姓名会自动通知对方）、在团队频道同步进展、汇总成员汇报并把需要用户拍板的事项做成决策/审批卡片；需要留档的过程信息写产物/台账/活动，不代表要汇报用户。不要替角色编写专业产物；分派任务时写清目标、边界与期望产物。"
     } else {
         "你只负责自己的岗位工作。优先使用 domo_share_artifact 把真实产物写入项目工作区的 domo-output/ 目录并共享（同时传 path 与完整 content），用 domo_update_work_item 更新你负责的事项状态与备注，完成后向助理提交 domo_post_report（阶段进展用 progress；全部完成或需要汇总时用 report；由团队最后确认交付时可用 delivery）。如果你本轮没有通过工具发送任何消息，你的最终文字回复会自动发到相关会话；请给出简洁结论、产物路径与后续建议。不要编造没有实际写入的文件。"
     };
@@ -970,6 +971,154 @@ async fn finish_turn(
     state.broadcast(Some(&project.id), "project", json!({ "project_id": project.id }));
 }
 
+const INLINE_DETAIL_MAX_CHARS: usize = 1500;
+
+fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn take_chars(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// 在句界内截断（优先完整句子，过短则保留首段并加省略号），返回（可见正文, 溢出部分）。
+fn truncate_at_sentence(text: &str, max_chars: usize) -> (String, String) {
+    let trimmed = text.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return (trimmed.to_string(), String::new());
+    }
+    let min_cut = (max_chars / 2).max(1);
+    let mut boundary: Option<usize> = None;
+    for i in min_cut..=max_chars.min(chars.len()) {
+        if matches!(chars[i - 1], '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n') {
+            boundary = Some(i);
+        }
+    }
+    let (visible, cut) = match boundary {
+        Some(cut) => {
+            let v: String = chars[..cut].iter().collect();
+            let v = v.trim_end().to_string();
+            (v, cut)
+        }
+        None => {
+            let cut = max_chars.saturating_sub(1).max(1);
+            let v: String = chars[..cut].iter().collect();
+            let mut v = v.trim_end().to_string();
+            v.push('…');
+            (v, cut)
+        }
+    };
+    let overflow = trimmed
+        .char_indices()
+        .nth(cut)
+        .map(|(idx, _)| trimmed[idx..].trim().to_string())
+        .unwrap_or_default();
+    (visible, overflow)
+}
+
+/// H2/H5 交付硬闸门：超长按句截断；溢出 <=1500 字放 refs.detail_markdown，更长写产物文档并引用。
+async fn gate_reply(
+    state: &AppState,
+    project: &Project,
+    member: &Member,
+    output: &str,
+    limit: usize,
+    trim_event: &str,
+) -> (String, Value) {
+    let original = output.trim();
+    let original_chars = char_count(original);
+    if original_chars <= limit {
+        return (
+            original.to_string(),
+            json!({
+                "reply_meta": {
+                    "trimmed": false,
+                    "original_chars": original_chars,
+                    "delivered_chars": original_chars,
+                    "kind": "summary"
+                }
+            }),
+        );
+    }
+    let (visible, overflow) = truncate_at_sentence(original, limit);
+    let visible_chars = char_count(&visible);
+    let overflow_chars = char_count(&overflow);
+    let mut refs = json!({
+        "reply_meta": {
+            "trimmed": true,
+            "original_chars": original_chars,
+            "delivered_chars": visible_chars,
+            "overflow_chars": overflow_chars,
+            "kind": "summary",
+            "detail": "none"
+        }
+    });
+    let mut detail = "none".to_string();
+    if overflow_chars > 0 {
+        if overflow_chars <= INLINE_DETAIL_MAX_CHARS {
+            refs["detail_markdown"] = json!(overflow);
+            detail = "inline".to_string();
+        } else {
+            let ts = now().replace(|c: char| !c.is_ascii_alphanumeric(), "");
+            let rel = format!(
+                "domo-output/assistant/details/reply-{}-{}.md",
+                member.role_key, ts
+            );
+            let title = format!(
+                "{}回复详情（{}）",
+                if member.kind == "assistant" { "小助".to_string() } else { member.name.clone() },
+                ts
+            );
+            let saved = collab::share_artifact(
+                state,
+                &member.id,
+                collab::ShareArtifactInput {
+                    title: title.clone(),
+                    kind: Some("doc".to_string()),
+                    path: Some(rel.clone()),
+                    description: Some(format!("自动截断保留的回复完整内容（原 {} 字）", original_chars)),
+                    content: Some(overflow.clone()),
+                    url: None,
+                    target: None,
+                },
+            )
+            .await;
+            match saved {
+                Ok(artifact) => {
+                    refs["artifact_ids"] = json!([artifact.id]);
+                    refs["detail_path"] = json!(rel);
+                    refs["detail_title"] = json!(title);
+                    refs["detail_markdown"] = json!(take_chars(&overflow, INLINE_DETAIL_MAX_CHARS));
+                    detail = "artifact".to_string();
+                }
+                Err(error) => {
+                    tracing::warn!("保存回复详情文档失败，降级为内联详情: {error:#}");
+                    refs["detail_markdown"] = json!(overflow);
+                    detail = "inline".to_string();
+                }
+            }
+        }
+    }
+    refs["reply_meta"]["detail"] = json!(detail);
+    let _ = collab::emit_event(
+        state,
+        Some(&project.id),
+        Some(&member.id),
+        trim_event,
+        &format!("{} 回复超长，已按长度硬上限裁剪并保留详情", member.name),
+        json!({
+            "original_chars": original_chars,
+            "delivered_chars": visible_chars,
+            "overflow_chars": overflow_chars,
+            "detail": detail,
+            "detail_path": refs.get("detail_path").cloned().unwrap_or(Value::Null),
+        }),
+    )
+    .await;
+    (visible, refs)
+}
+
 async fn deliver_final_output(
     state: &AppState,
     project: &Project,
@@ -980,6 +1129,32 @@ async fn deliver_final_output(
 ) {
     if member.kind == "assistant" {
         if let Ok(conv) = collab::ensure_conversation(state, &project.id, "assistant").await {
+            // H3 同轮去重：本轮小助已通过工具向用户会话发过消息，则不再自动追加第二条。
+            let posted: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM messages WHERE project_id = ? AND conversation_id = ? AND sender_member_id = ? AND created_at >= ?",
+            )
+            .bind(&project.id)
+            .bind(&conv.id)
+            .bind(&member.id)
+            .bind(started_ts)
+            .fetch_one(state.db())
+            .await
+            .unwrap_or(0);
+            if posted > 0 {
+                let _ = collab::emit_event(
+                    state,
+                    Some(&project.id),
+                    Some(&member.id),
+                    "assistant.reply_deduped",
+                    "小助本轮已通过工具回复用户，跳过自动交付",
+                    json!({ "posted": posted, "output_chars": char_count(output) }),
+                )
+                .await;
+                return;
+            }
+            let limit = env_limit("DOMO_ASSISTANT_REPLY_MAX_CHARS", 300);
+            let (content, refs) =
+                gate_reply(state, project, member, output, limit, "assistant.reply_trimmed").await;
             let _ = collab::post_message(
                 state,
                 collab::NewMessage {
@@ -990,9 +1165,9 @@ async fn deliver_final_output(
                     sender_name: Some(member.name.clone()),
                     kind: "chat".to_string(),
                     title: None,
-                    content: output.to_string(),
+                    content,
                     mentions: None,
-                    refs: None,
+                    refs: Some(refs),
                     allow_triggers: false,
                 },
             )
@@ -1028,6 +1203,9 @@ async fn deliver_final_output(
             Err(_) => return,
         },
     };
+    let limit = env_limit("DOMO_MEMBER_REPLY_MAX_CHARS", 2000);
+    let (content, refs) =
+        gate_reply(state, project, member, output, limit, "member.reply_trimmed").await;
     let _ = collab::post_message(
         state,
         collab::NewMessage {
@@ -1038,9 +1216,9 @@ async fn deliver_final_output(
             sender_name: Some(member.name.clone()),
             kind: "chat".to_string(),
             title: None,
-            content: output.to_string(),
+            content,
             mentions: None,
-            refs: None,
+            refs: Some(refs),
             allow_triggers: false,
         },
     )

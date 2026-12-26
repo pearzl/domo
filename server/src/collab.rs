@@ -81,6 +81,61 @@ pub async fn list_members(state: &AppState, project_id: &str) -> Result<Vec<Memb
     )
 }
 
+/// 成员展示视图：把原始运行状态与名下进行中/阻塞任务合并，避免“待命但名下有进行中任务”。
+/// 保留 paused/stopped 优先级；working 保持真实运行态；idle 但名下有进行中任务显示为 working。
+pub async fn member_views_with_work(
+    state: &AppState,
+    project_id: &str,
+    members: &[Member],
+) -> Result<Vec<Value>> {
+    let active = sqlx::query_as::<_, WorkItem>(
+        "SELECT * FROM work_items WHERE project_id = ? AND status IN ('in_progress', 'blocked') ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, updated_at DESC",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let mut out = Vec::new();
+    for m in members {
+        let tasks: Vec<&WorkItem> = active
+            .iter()
+            .filter(|w| w.owner_member_id.as_deref() == Some(m.id.as_str()))
+            .collect();
+        let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
+        let display_status = match m.status.as_str() {
+            "paused" | "stopped" | "working" => m.status.clone(),
+            _ if !tasks.is_empty() => "working".to_string(),
+            other => other.to_string(),
+        };
+        if !tasks.is_empty() && m.status != "working" {
+            let titles: Vec<String> = tasks
+                .iter()
+                .take(3)
+                .map(|w| {
+                    format!(
+                        "{}（{}）",
+                        w.title,
+                        if w.status == "blocked" { "阻塞" } else { "进行中" }
+                    )
+                })
+                .collect();
+            let more = if tasks.len() > 3 {
+                format!(" 等 {} 项", tasks.len())
+            } else {
+                String::new()
+            };
+            v["current_work"] = json!(format!("{}{}", titles.join("；"), more));
+        }
+        v["display_status"] = json!(display_status);
+        v["active_tasks"] = json!(tasks
+            .iter()
+            .take(5)
+            .map(|w| json!({ "id": w.id, "title": w.title, "status": w.status }))
+            .collect::<Vec<_>>());
+        out.push(v);
+    }
+    Ok(out)
+}
+
 pub async fn assistant_member(state: &AppState, project_id: &str) -> Result<Member> {
     sqlx::query_as::<_, Member>(
         "SELECT * FROM project_members WHERE project_id = ? AND kind = 'assistant' LIMIT 1",
@@ -1944,13 +1999,16 @@ pub async fn build_state_snapshot(
         let msgs_json: Vec<Value> = ordered
             .iter()
             .map(|m| {
+                let original_chars = m.content.chars().count();
                 json!({
                     "id": m.id,
                     "sender_type": m.sender_type,
                     "sender_name": m.sender_name,
                     "kind": m.kind,
                     "title": m.title,
-                    "content": truncate_chars(&m.content, 2500),
+                    "content": truncate_chars(&m.content, 500),
+                    "original_chars": original_chars,
+                    "truncated": original_chars > 500,
                     "refs": m.refs,
                     "created_at": m.created_at
                 })
@@ -1965,6 +2023,8 @@ pub async fn build_state_snapshot(
             "messages": msgs_json
         }));
     }
+    const SNAPSHOT_MSG_MAX_CHARS: usize = 500;
+    const SNAPSHOT_FOCUSED_TOTAL_CHARS: usize = 12_000;
     let focused_messages: Vec<Value> = if let Some(cid) = conversation_id {
         let msgs = sqlx::query_as::<_, Message>(
             "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?",
@@ -1973,23 +2033,32 @@ pub async fn build_state_snapshot(
         .bind(limit)
         .fetch_all(state.db())
         .await?;
-        let mut ordered = msgs;
-        ordered.reverse();
-        ordered
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "sender_type": m.sender_type,
-                    "sender_name": m.sender_name,
-                    "kind": m.kind,
-                    "title": m.title,
-                    "content": m.content,
-                    "refs": m.refs,
-                    "created_at": m.created_at
-                })
-            })
-            .collect()
+        let mut selected: Vec<Value> = Vec::new();
+        let mut used_chars = 0usize;
+        // 从最新消息向前按预算选取，避免旧长消息（如历史拼接）把上下文撑爆（H4）。
+        for m in msgs.iter() {
+            let content = truncate_chars(&m.content, SNAPSHOT_MSG_MAX_CHARS);
+            let cost = content.chars().count();
+            if !selected.is_empty() && used_chars + cost > SNAPSHOT_FOCUSED_TOTAL_CHARS {
+                break;
+            }
+            used_chars += cost;
+            let original_chars = m.content.chars().count();
+            selected.push(json!({
+                "id": m.id,
+                "sender_type": m.sender_type,
+                "sender_name": m.sender_name,
+                "kind": m.kind,
+                "title": m.title,
+                "content": content,
+                "original_chars": original_chars,
+                "truncated": original_chars > SNAPSHOT_MSG_MAX_CHARS,
+                "refs": m.refs,
+                "created_at": m.created_at
+            }));
+        }
+        selected.reverse();
+        selected
     } else {
         Vec::new()
     };

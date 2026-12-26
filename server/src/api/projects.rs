@@ -456,6 +456,7 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     .bind(&id)
     .fetch_all(state.db())
     .await?;
+    let member_views = collab::member_views_with_work(&state, &id, &members).await?;
     let artifacts = sqlx::query_as::<_, Artifact>(
         "SELECT * FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC",
     )
@@ -485,7 +486,7 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     ok(json!({
         "project": decorated,
         "latest_team_revision": latest_rev,
-        "members": members,
+        "members": member_views,
         "conversations": conversations,
         "messages": messages,
         "work_items": work_items,
