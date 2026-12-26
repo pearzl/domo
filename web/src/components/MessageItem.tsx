@@ -4,6 +4,7 @@ import { Avatar, Chip } from './ui';
 import { Icon } from './Icon';
 import { Markdown } from './Markdown';
 import { DecisionCard } from './DecisionCard';
+import { CollapsibleBody } from './CollapsibleBody';
 import { artifactKindMeta, cx, formatClock, formatDateTime } from '../util';
 
 export interface MessageItemProps {
@@ -15,6 +16,11 @@ export interface MessageItemProps {
   onOpenArtifact: (artifactId: string) => void;
   onRefetch: () => void | Promise<void>;
   compact?: boolean;
+  /** 仅主对话 AssistantChat 启用折叠；DiscussionsTab / compact 保持原样 */
+  collapsible?: boolean;
+  /** 会话层按 message.id 缓存的展开状态 */
+  expanded?: boolean;
+  onToggleExpanded?: (messageId: string, expanded: boolean) => void;
 }
 
 const REPORT_META: Record<string, { label: string; icon: string; tone: string }> = {
@@ -119,6 +125,9 @@ export function MessageItem({
   onOpenArtifact,
   onRefetch,
   compact,
+  collapsible = false,
+  expanded,
+  onToggleExpanded,
 }: MessageItemProps) {
   const member =
     members.find((m) => message.sender_member_id && String(m.id) === String(message.sender_member_id)) ||
@@ -160,6 +169,25 @@ export function MessageItem({
   const isArtifact = !isDecision && !kindIsReport(kind) && (kind === 'artifact' || refs.artifact_id != null);
   const content = message.content || '';
 
+  const renderMarkdown = (text: string, limit: number, enableAt: number, className?: string) => {
+    const md = <Markdown text={text} />;
+    if (!collapsible) {
+      return className ? <div className={className}>{md}</div> : md;
+    }
+    return (
+      <CollapsibleBody
+        limit={limit}
+        enableAt={enableAt}
+        expanded={expanded}
+        onExpandedChange={(next) => onToggleExpanded?.(message.id, next)}
+        charCount={text.length}
+        className={className}
+      >
+        {md}
+      </CollapsibleBody>
+    );
+  };
+
   const head = (
     <div className="msg-head">
       <span className="msg-name">{displayName}</span>
@@ -185,7 +213,7 @@ export function MessageItem({
     }
     const bubble = (
       <div className="msg-bubble">
-        {content ? <Markdown text={content} /> : null}
+        {content ? renderMarkdown(content, 220, 240) : null}
         {!content && message.title ? <div className="msg-bubble-title">{message.title}</div> : null}
         {artifactIds.length > 0 ? (
           <ArtifactChips ids={artifactIds} artifacts={artifacts} onOpenArtifact={onOpenArtifact} />
@@ -211,9 +239,7 @@ export function MessageItem({
       card = (
         <>
           {kind === 'decision_result' && content.trim() ? (
-            <div className="msg-caption">
-              <Markdown text={content} />
-            </div>
+            <div className="msg-caption">{renderMarkdown(content, 220, 240)}</div>
           ) : null}
           <DecisionCard decision={decision} projectId={projectId} onResolved={onRefetch} compact={compact} />
         </>
@@ -250,9 +276,7 @@ export function MessageItem({
           <span className="report-kind">{meta.label}</span>
         </div>
         {message.title ? <h4 className="report-title">{message.title}</h4> : null}
-        <div className="report-body">
-          <Markdown text={content} />
-        </div>
+        {renderMarkdown(content, 240, 260, 'report-body')}
         <ArtifactChips ids={artifactIds} artifacts={artifacts} onOpenArtifact={onOpenArtifact} />
       </div>
     );
@@ -261,9 +285,7 @@ export function MessageItem({
     card = (
       <>
         {content.trim() ? (
-          <div className="msg-caption">
-            <Markdown text={content} />
-          </div>
+          <div className="msg-caption">{renderMarkdown(content, 220, 240)}</div>
         ) : null}
         <ArtifactCard artifact={primaryArtifact} refs={refs} onOpenArtifact={onOpenArtifact} />
         {extraIds.length > 0 ? (

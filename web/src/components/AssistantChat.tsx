@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { ProjectBundle } from '../types';
 import { api, errorMessage } from '../api';
@@ -20,6 +20,16 @@ const SUGGESTIONS = [
   '目前有哪些需要我拍板的事项？',
   '请总结一下已经产出的成果',
 ];
+
+const NEAR_BOTTOM_PX = 120;
+
+function preferredScrollBehavior(): ScrollBehavior {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  } catch {
+    return 'smooth';
+  }
+}
 
 export function AssistantChat({
   bundle,
@@ -54,24 +64,84 @@ export function AssistantChat({
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [expandedMessages, setExpandedMessages] = useState<Set<string>>(() => new Set());
+  const [showNewMessages, setShowNewMessages] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const didInitialScroll = useRef(false);
+  const nearBottomRef = useRef(true);
+  const prevLastIdRef = useRef('');
+  const prevCountRef = useRef(0);
 
   const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
   const convId = assistantConv?.id || '';
 
+  const toggleExpanded = useCallback((messageId: string, next: boolean) => {
+    setExpandedMessages((prev) => {
+      if (prev.has(messageId) === next) return prev;
+      const copy = new Set(prev);
+      if (next) copy.add(messageId);
+      else copy.delete(messageId);
+      return copy;
+    });
+  }, []);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    nearBottomRef.current = true;
+    setShowNewMessages(false);
+  }, []);
+
+  const onMessagesScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+    nearBottomRef.current = near;
+    if (near) setShowNewMessages(false);
+  };
+
+  // 切换会话：回到默认折叠与初始贴底，不显示新消息提示
   useEffect(() => {
     didInitialScroll.current = false;
+    nearBottomRef.current = true;
+    prevLastIdRef.current = '';
+    prevCountRef.current = 0;
+    setShowNewMessages(false);
   }, [convId]);
 
+  // 新消息跟随：距底 ≤120px 自动滚底；向上阅读时只显示「有新消息 ↓」，不强行拉底
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const behavior: ScrollBehavior = didInitialScroll.current ? 'smooth' : 'auto';
-    el.scrollTo({ top: el.scrollHeight, behavior });
-    didInitialScroll.current = true;
-  }, [convId, lastId, chatMessages.length, showWorking]);
+    const prevLastId = prevLastIdRef.current;
+    const prevCount = prevCountRef.current;
+    prevLastIdRef.current = lastId;
+    prevCountRef.current = chatMessages.length;
+    if (!didInitialScroll.current) {
+      didInitialScroll.current = true;
+      el.scrollTop = el.scrollHeight;
+      nearBottomRef.current = true;
+      setShowNewMessages(false);
+      return;
+    }
+    const hasNewMessage = lastId !== prevLastId || chatMessages.length > prevCount;
+    if (nearBottomRef.current) {
+      el.scrollTo({ top: el.scrollHeight, behavior: preferredScrollBehavior() });
+      nearBottomRef.current = true;
+    } else if (hasNewMessage) {
+      setShowNewMessages(true);
+    }
+  }, [convId, lastId, chatMessages.length]);
+
+  // 成员处理中状态出现/消失时，仅在用户本来就靠近底部时跟随
+  useEffect(() => {
+    if (!didInitialScroll.current || !nearBottomRef.current) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: preferredScrollBehavior() });
+  }, [showWorking]);
 
   // 自适应输入框高度
   useEffect(() => {
@@ -95,7 +165,10 @@ export function AssistantChat({
     try {
       await api.post(`/projects/${encodeURIComponent(project.id)}/messages`, { content });
       setText('');
+      nearBottomRef.current = true;
+      setShowNewMessages(false);
       await onRefetch();
+      scrollToBottom(preferredScrollBehavior());
       window.setTimeout(() => taRef.current?.focus(), 30);
     } catch (e) {
       setError(errorMessage(e));
@@ -138,52 +211,67 @@ export function AssistantChat({
         </div>
       </header>
 
-      <div className="chat-messages" ref={scrollRef}>
-        {chatMessages.length === 0 ? (
-          <div className="chat-empty">
-            <EmptyState
-              icon="message"
-              title="还没有对话"
-              hint={
-                archived
-                  ? '这个项目没有留下与团队助理的对话记录。'
-                  : `向${assistantName}说明目标、补充约束，或者问问当前进展。助理会把任务分派给合适的角色，并在需要你拍板时回来找你。`
-              }
-            />
-            {!archived ? (
-              <div className="chat-suggestions">
-                {SUGGESTIONS.map((s) => (
-                  <button
-                    key={s}
-                    type="button"
-                    className="suggestion-chip"
-                    onClick={() => {
-                      setText(s);
-                      taRef.current?.focus();
-                    }}
-                  >
-                    {s}
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div className="msg-list">
-            {chatMessages.map((m) => (
-              <MessageItem
-                key={m.id}
-                message={m}
-                projectId={project.id}
-                members={members}
-                decisions={decisions}
-                artifacts={artifacts}
-                onOpenArtifact={onOpenArtifact}
-                onRefetch={onRefetch}
+      <div className="chat-messages-shell">
+        <div className="chat-messages" ref={scrollRef} onScroll={onMessagesScroll}>
+          {chatMessages.length === 0 ? (
+            <div className="chat-empty">
+              <EmptyState
+                icon="message"
+                title="还没有对话"
+                hint={
+                  archived
+                    ? '这个项目没有留下与团队助理的对话记录。'
+                    : `向${assistantName}说明目标、补充约束，或者问问当前进展。助理会把任务分派给合适的角色，并在需要你拍板时回来找你。`
+                }
               />
-            ))}
-          </div>
-        )}
+              {!archived ? (
+                <div className="chat-suggestions">
+                  {SUGGESTIONS.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className="suggestion-chip"
+                      onClick={() => {
+                        setText(s);
+                        taRef.current?.focus();
+                      }}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div className="msg-list">
+              {chatMessages.map((m) => (
+                <MessageItem
+                  key={m.id}
+                  message={m}
+                  projectId={project.id}
+                  members={members}
+                  decisions={decisions}
+                  artifacts={artifacts}
+                  onOpenArtifact={onOpenArtifact}
+                  onRefetch={onRefetch}
+                  collapsible
+                  expanded={expandedMessages.has(m.id)}
+                  onToggleExpanded={toggleExpanded}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+        {showNewMessages ? (
+          <button
+            type="button"
+            className="chat-new-messages"
+            aria-live="polite"
+            onClick={() => scrollToBottom(preferredScrollBehavior())}
+          >
+            有新消息 ↓
+          </button>
+        ) : null}
       </div>
 
       <footer className="chat-foot">
