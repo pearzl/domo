@@ -100,6 +100,10 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                       : null;
                     const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
                       if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Escape') {
+                        e.currentTarget.blur();
+                        return;
+                      }
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
                         setEditing(item);
@@ -117,35 +121,39 @@ export function PlanTab({ projectId, workItems, members, onRefetch }: PlanTabPro
                       >
                         <div className="plan-item-top">
                           <span className="plan-item-title">{item.title || '未命名事项'}</span>
-                          <Chip tone={pm.tone}>{pm.label}</Chip>
                         </div>
-                        {item.description ? <p className="plan-item-desc">{item.description}</p> : null}
-                        {item.note ? (
-                          <div className="plan-item-note">
-                            <Icon name="message" size={12} />
-                            <span>{item.note}</span>
+                        <div className="plan-item-details" role="tooltip">
+                          <div className="plan-item-detail-chips">
+                            <Chip tone={pm.tone}>{pm.label}</Chip>
                           </div>
-                        ) : null}
-                        <div className="plan-item-meta">
-                          {owner ? (
-                            <span className="plan-owner">
-                              <Icon name="user" size={12} />
-                              {owner}
-                              {ownerStatusMeta && item.status !== 'done' && item.status !== 'cancelled' ? (
-                                <span className={`plan-owner-status tone-${ownerStatusMeta.tone}`}>
-                                  · {ownerStatusMeta.label}
-                                </span>
-                              ) : null}
+                          {item.description ? <p className="plan-item-desc">{item.description}</p> : null}
+                          {item.note ? (
+                            <div className="plan-item-note">
+                              <Icon name="message" size={12} />
+                              <span>{item.note}</span>
+                            </div>
+                          ) : null}
+                          <div className="plan-item-meta">
+                            {owner ? (
+                              <span className="plan-owner">
+                                <Icon name="user" size={12} />
+                                {owner}
+                                {ownerStatusMeta && item.status !== 'done' && item.status !== 'cancelled' ? (
+                                  <span className={`plan-owner-status tone-${ownerStatusMeta.tone}`}>
+                                    · {ownerStatusMeta.label}
+                                  </span>
+                                ) : null}
+                              </span>
+                            ) : (
+                              <span className="plan-owner is-empty">未指派</span>
+                            )}
+                            <span className="plan-updated" title={formatDateTime(item.updated_at)}>
+                              更新于 {relativeTime(item.updated_at)}
                             </span>
-                          ) : (
-                            <span className="plan-owner is-empty">未指派</span>
-                          )}
-                          <span className="plan-updated" title={formatDateTime(item.updated_at)}>
-                            更新于 {relativeTime(item.updated_at)}
-                          </span>
-                          <span className="plan-edit-hint">
-                            <Icon name="edit" size={12} /> 编辑
-                          </span>
+                            <span className="plan-edit-hint">
+                              <Icon name="edit" size={12} /> 编辑
+                            </span>
+                          </div>
                         </div>
                       </div>
                     );

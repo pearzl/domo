@@ -8685,3 +8685,42 @@ button.decision-option:hover:not(:disabled) {
 }
 
 /* END-STYLES */
+
+
+/* 实施-13：计划页信息密度优化 —— 默认仅显示加粗标题，悬停/键盘聚焦显示详情浮层 */
+.plan-item {
+  position: relative;
+}
+
+.plan-item-details {
+  display: none;
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 30;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+  pointer-events: none;
+}
+
+.plan-item:hover .plan-item-details,
+.plan-item:focus-within .plan-item-details,
+.plan-item:focus .plan-item-details {
+  display: block;
+}
+
+.plan-item-detail-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.plan-item-details .plan-item-desc {
+  margin-top: 4px;
+}
