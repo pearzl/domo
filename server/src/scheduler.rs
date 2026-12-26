@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::{self, Callbacks, TurnSpec};
 use crate::collab;
-use crate::models::{new_id, now, AgentProfile, Decision, InboxItem, Member, Project};
+use crate::models::{now, AgentProfile, Decision, InboxItem, Member, Project};
 use crate::state::AppState;
 
 pub fn start(state: AppState) {
@@ -697,7 +697,9 @@ async fn process_member_turn(
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
     let model_name = spec.model.clone();
+    let turn_started = Instant::now();
     let outcome = agents::run_turn(spec, cancel.clone(), Duration::from_secs(timeout_secs)).await;
+    let turn_duration_ms = turn_started.elapsed().as_millis() as i64;
     let _ = std::fs::remove_file(&context_path);
 
     if outcome.cancelled {
@@ -748,33 +750,64 @@ async fn process_member_turn(
         return;
     }
 
-    let context_chars = context_text.len() as i64;
-    let input_tokens = (context_chars / 4).max(1);
-    let output_tokens = (((outcome.output.len() + outcome.thoughts.len()) as i64) / 4).max(1);
-    let cost_usd = input_tokens as f64 * 3.0 / 1_000_000.0 + output_tokens as f64 * 15.0 / 1_000_000.0;
-    let usage_id = new_id("use");
-    let ts = now();
-    let _ = sqlx::query(
-        "INSERT INTO usage (id, project_id, member_id, member_name, model, input_tokens, output_tokens, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    // 估算口径统一为字符数 / 4（至少 1），历史数据不重算。
+    let input_tokens = collab::estimate_usage_tokens(context_text.chars().count());
+    let output_tokens = collab::estimate_usage_tokens(
+        outcome.output.chars().count() + outcome.thoughts.chars().count(),
+    );
+    let usage_status = if outcome.error.is_some() { "error" } else { "ok" };
+    let usage_meta = json!({
+        "timed_out": outcome.timed_out,
+        "triggers": items.iter().map(|i| i.trigger_type.clone()).collect::<Vec<_>>(),
+        "started_at": started_ts,
+    });
+    let usage_write = collab::write_usage(
+        &state,
+        collab::UsageWrite {
+            project_id: &project_id,
+            member_id: Some(&member_id),
+            member_name: &member.name,
+            model: &model_name,
+            input_tokens,
+            output_tokens,
+            source: "project",
+            agent_profile_id: Some(&profile.id),
+            agent_name: &profile.name,
+            role_key: &member.role_key,
+            project_name_snapshot: &project.name,
+            status: usage_status,
+            duration_ms: turn_duration_ms,
+            meta: usage_meta,
+        },
     )
-    .bind(&usage_id)
-    .bind(&project_id)
-    .bind(&member_id)
-    .bind(&member.name)
-    .bind(&model_name)
-    .bind(input_tokens)
-    .bind(output_tokens)
-    .bind(cost_usd)
-    .bind(&ts)
-    .execute(state.db())
     .await;
-    let _ = sqlx::query("UPDATE projects SET budget_used_usd = budget_used_usd + ?, last_activity_at = ? WHERE id = ?")
-        .bind(cost_usd)
-        .bind(&ts)
-        .bind(&project_id)
-        .execute(state.db())
-        .await;
-    state.broadcast(Some(&project_id), "usage", json!({ "usage_id": usage_id, "member_id": member_id, "cost_usd": cost_usd }));
+    match usage_write {
+        Ok(written) => {
+            let ts = now();
+            let _ = sqlx::query(
+                "UPDATE projects SET budget_used_usd = budget_used_usd + ?, last_activity_at = ? WHERE id = ?",
+            )
+            .bind(written.cost_usd)
+            .bind(&ts)
+            .bind(&project_id)
+            .execute(state.db())
+            .await;
+            state.broadcast(
+                Some(&project_id),
+                "usage",
+                json!({
+                    "usage_id": written.id,
+                    "member_id": member_id,
+                    "source": "project",
+                    "agent_profile_id": profile.id,
+                    "cost_usd": written.cost_usd
+                }),
+            );
+        }
+        Err(error) => {
+            tracing::warn!("写入项目成员用量记录失败: {error:#}");
+        }
+    }
 
     finish_turn(
         &state,

@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agents::{self, TurnSpec};
 use crate::api::{ok, ApiError, ApiResult};
+use crate::collab;
 use crate::models::{new_id, now, AgentProfile, Memory, Project, Team, TeamRole};
 use crate::state::AppState;
 
@@ -580,6 +581,61 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
     let _ = std::fs::remove_file(&context_path);
     let elapsed_ms = started.elapsed().as_millis() as i64;
 
+    // 全局 Domo 对话补计量：source=global_domo、project_id 为空串哨兵、不更新任何项目预算；
+    // 无论成功/失败/空输出均在返回前记录已发生的估算消耗。
+    let input_tokens = collab::estimate_usage_tokens(context_payload.to_string().chars().count());
+    let output_tokens = collab::estimate_usage_tokens(
+        outcome.output.chars().count() + outcome.thoughts.chars().count(),
+    );
+    let usage_status = if outcome.error.is_some() || outcome.output.trim().is_empty() {
+        "error"
+    } else {
+        "ok"
+    };
+    let usage_result = collab::write_usage(
+        &state,
+        collab::UsageWrite {
+            project_id: "",
+            member_id: None,
+            member_name: "全局 Domo",
+            model: &model,
+            input_tokens,
+            output_tokens,
+            source: "global_domo",
+            agent_profile_id: Some(&profile.id),
+            agent_name: &profile.name,
+            role_key: "",
+            project_name_snapshot: "",
+            status: usage_status,
+            duration_ms: elapsed_ms,
+            meta: json!({
+                "mode": &mode,
+                "timed_out": outcome.timed_out,
+                "tool_calls": outcome.tool_calls.len(),
+            }),
+        },
+    )
+    .await;
+    let (usage_id, usage_cost_usd) = match usage_result {
+        Ok(written) => {
+            state.broadcast(
+                None,
+                "usage",
+                json!({
+                    "usage_id": written.id,
+                    "source": "global_domo",
+                    "agent_profile_id": profile.id,
+                    "cost_usd": written.cost_usd
+                }),
+            );
+            (Some(written.id), Some(written.cost_usd))
+        }
+        Err(error) => {
+            tracing::warn!("写入全局 Domo 用量记录失败: {error:#}");
+            (None, None)
+        }
+    };
+
     let output = outcome.output.trim().to_string();
     if output.is_empty() {
         let reason = outcome
@@ -605,6 +661,10 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
         "model": model,
         "elapsed_ms": elapsed_ms,
         "tool_calls": outcome.tool_calls.len(),
+        "usage_id": usage_id,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": usage_cost_usd,
     });
 
     let user_id = new_id("dm");
