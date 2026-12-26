@@ -137,6 +137,12 @@ pub fn router() -> Router<AppState> {
             get(crate::domo::list_messages).delete(crate::domo::clear_messages),
         )
         .route("/api/domo/chat", post(crate::domo::chat))
+        .route(
+            "/api/domo/config",
+            get(crate::domo_config::get_config)
+                .put(crate::domo_config::put_config)
+                .delete(crate::domo_config::delete_config),
+        )
         // Local filesystem (directory picker)
         .route("/api/fs/list", get(fs::list_dir))
         .route("/api/fs/mkdir", post(fs::mkdir))

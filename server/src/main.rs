@@ -4,6 +4,7 @@ mod collab;
 mod db;
 mod discovery;
 mod domo;
+mod domo_config;
 mod http_client;
 mod mcp;
 mod models;

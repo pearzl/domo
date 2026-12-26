@@ -467,22 +467,17 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
     let mode = if mode.is_empty() { "chat".to_string() } else { mode };
     let context = input.context.unwrap_or_else(|| json!({}));
 
-    let profile = sqlx::query_as::<_, AgentProfile>(
-        "SELECT * FROM agent_profiles WHERE status = 'ok' ORDER BY rowid ASC LIMIT 1",
-    )
-    .fetch_optional(state.db())
-    .await?
-    .or(sqlx::query_as::<_, AgentProfile>(
-        "SELECT * FROM agent_profiles ORDER BY rowid ASC LIMIT 1",
-    )
-    .fetch_optional(state.db())
-    .await?);
-    let profile = match profile {
-        Some(p) => p,
-        None => {
-            return Err(ApiError::bad(
-                "还没有可用的 Agent。请先在「Agent 接入」页完成检测，让 Domo 接入真实 Agent。",
-            ))
+    // 统一走 Domo 专属配置解析（默认首个可用 Agent / 已保存 Agent + 模型），异常时不静默回退。
+    let resolved = crate::domo_config::resolve_domo_config(&state).await?;
+    let (profile, model) = match (resolved.state.as_str(), resolved.agent.clone()) {
+        ("ok", Some(profile)) => (profile, resolved.model.clone()),
+        _ => {
+            return Err(ApiError {
+                status: axum::http::StatusCode::CONFLICT,
+                message: resolved.reason.unwrap_or_else(|| {
+                    "Domo 当前配置不可用，请到「Domo 助理」页重新配置 Agent 与模型".to_string()
+                }),
+            })
         }
     };
 
@@ -541,16 +536,6 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
         .as_array()
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    let models: Vec<String> = profile
-        .models
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let model = if !profile.default_model.trim().is_empty() {
-        profile.default_model.trim().to_string()
-    } else {
-        models.first().cloned().unwrap_or_default()
-    };
     let mcp_env = vec![
         ("DOMO_API_URL".to_string(), api_url),
         ("DOMO_LOCAL_TOKEN".to_string(), state.inner.local_token.clone()),
