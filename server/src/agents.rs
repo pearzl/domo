@@ -304,18 +304,29 @@ async fn run_turn_inner(
                 {
                     if init.agent_capabilities.load_session {
                         match connection
-                            .send_request(LoadSessionRequest::new(
-                                prev.to_string(),
-                                &spec.cwd,
-                            ))
+                            .send_request(
+                                LoadSessionRequest::new(prev.to_string(), &spec.cwd)
+                                    .mcp_servers(mcp_servers.clone()),
+                            )
                             .block_task()
                             .await
                         {
                             Ok(_) => {
                                 loaded = true;
+                                tracing::info!(
+                                    session_id = %prev,
+                                    mcp_servers = mcp_servers.len(),
+                                    "ACP load_session 恢复成功（已附带 mcp_servers）"
+                                );
                                 prev.to_string()
                             }
-                            Err(_) => {
+                            Err(error) => {
+                                tracing::warn!(
+                                    session_id = %prev,
+                                    mcp_servers = mcp_servers.len(),
+                                    error = %error,
+                                    "ACP load_session 恢复失败，回退新建会话并重新注入 mcp_servers"
+                                );
                                 connection
                                     .send_request(
                                         NewSessionRequest::new(&spec.cwd)
