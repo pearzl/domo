@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { ProjectBundle } from '../types';
 import { api, errorMessage } from '../api';
@@ -70,11 +70,16 @@ export function AssistantChat({
   const taRef = useRef<HTMLTextAreaElement>(null);
   const didInitialScroll = useRef(false);
   const nearBottomRef = useRef(true);
+  const followingBottomRef = useRef(false);
+  const followTimerRef = useRef<number | null>(null);
   const prevLastIdRef = useRef('');
   const prevCountRef = useRef(0);
 
   const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
   const convId = assistantConv?.id || '';
+  const hasMessages = chatMessages.length > 0;
+
+  const distanceToBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight;
 
   const toggleExpanded = useCallback((messageId: string, next: boolean) => {
     setExpandedMessages((prev) => {
@@ -91,28 +96,66 @@ export function AssistantChat({
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior });
     nearBottomRef.current = true;
+    followingBottomRef.current = true;
+    if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+    followTimerRef.current = window.setTimeout(() => {
+      followingBottomRef.current = false;
+      followTimerRef.current = null;
+    }, 700);
     setShowNewMessages(false);
   }, []);
 
   const onMessagesScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+    const near = distanceToBottom(el) <= NEAR_BOTTOM_PX;
     nearBottomRef.current = near;
-    if (near) setShowNewMessages(false);
+    if (near) {
+      followingBottomRef.current = false;
+      setShowNewMessages(false);
+    }
   };
 
   // 切换会话：回到默认折叠与初始贴底，不显示新消息提示
   useEffect(() => {
     didInitialScroll.current = false;
     nearBottomRef.current = true;
+    followingBottomRef.current = false;
+    if (followTimerRef.current !== null) {
+      window.clearTimeout(followTimerRef.current);
+      followTimerRef.current = null;
+    }
     prevLastIdRef.current = '';
     prevCountRef.current = 0;
     setShowNewMessages(false);
   }, [convId]);
 
-  // 新消息跟随：距底 ≤120px 自动滚底；向上阅读时只显示「有新消息 ↓」，不强行拉底
   useEffect(() => {
+    return () => {
+      if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+    };
+  }, []);
+
+  // 高度变化（展开/收起长消息、拖动改宽、容器高度变化）时重新计算距底距离，避免 nearBottomRef 过期
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const recompute = () => {
+      if (followingBottomRef.current) return;
+      const near = distanceToBottom(el) <= NEAR_BOTTOM_PX;
+      nearBottomRef.current = near;
+      if (near) setShowNewMessages(false);
+    };
+    const ro = new ResizeObserver(recompute);
+    ro.observe(el);
+    const list = el.querySelector('.msg-list');
+    if (list) ro.observe(list);
+    return () => ro.disconnect();
+  }, [convId, hasMessages]);
+
+  // 新消息跟随：按当前 DOM 重新计算距底距离（扣除刚追加的新消息高度，得到用户阅读位置）；
+  // 距底 ≤120px 自动滚底；向上阅读时只显示「有新消息 ↓」，不强行拉底。
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
     const prevLastId = prevLastIdRef.current;
@@ -123,25 +166,38 @@ export function AssistantChat({
       didInitialScroll.current = true;
       el.scrollTop = el.scrollHeight;
       nearBottomRef.current = true;
+      followingBottomRef.current = false;
       setShowNewMessages(false);
       return;
     }
+    const addedCount = Math.max(0, chatMessages.length - prevCount);
     const hasNewMessage = lastId !== prevLastId || chatMessages.length > prevCount;
+    if (hasNewMessage) {
+      let addedHeight = 0;
+      if (addedCount > 0) {
+        const list = el.querySelector('.msg-list');
+        const children = list ? Array.from(list.children) : [];
+        for (let i = Math.max(0, children.length - addedCount); i < children.length; i += 1) {
+          const node = children[i] as HTMLElement;
+          addedHeight += node.getBoundingClientRect().height;
+        }
+      }
+      nearBottomRef.current = el.scrollHeight - addedHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+    } else {
+      nearBottomRef.current = distanceToBottom(el) <= NEAR_BOTTOM_PX;
+    }
     if (nearBottomRef.current) {
-      el.scrollTo({ top: el.scrollHeight, behavior: preferredScrollBehavior() });
-      nearBottomRef.current = true;
+      scrollToBottom(preferredScrollBehavior());
     } else if (hasNewMessage) {
       setShowNewMessages(true);
     }
-  }, [convId, lastId, chatMessages.length]);
+  }, [convId, lastId, chatMessages.length, scrollToBottom]);
 
   // 成员处理中状态出现/消失时，仅在用户本来就靠近底部时跟随
   useEffect(() => {
     if (!didInitialScroll.current || !nearBottomRef.current) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: preferredScrollBehavior() });
-  }, [showWorking]);
+    scrollToBottom(preferredScrollBehavior());
+  }, [showWorking, scrollToBottom]);
 
   // 自适应输入框高度
   useEffect(() => {
