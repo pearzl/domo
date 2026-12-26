@@ -111,6 +111,10 @@ export interface Memory {
   content: string;
   source: string;
   updated_by: string;
+  status?: 'active' | 'superseded' | 'archived' | string;
+  superseded_by?: string | null;
+  archived_at?: string | null;
+  pinned?: boolean;
   created_at: string;
   updated_at: string;
 }
