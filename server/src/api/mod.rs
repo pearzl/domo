@@ -159,6 +159,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{id}/update-team", post(projects::update_project_team))
         .route("/api/projects/{id}/messages", post(project_items::send_message))
         .route(
+            "/api/projects/{id}/requirements",
+            post(crate::requirement_handoff::submit_requirement),
+        )
+        .route(
             "/api/projects/{id}/conversations/{cid}/messages",
             post(project_items::post_to_conversation),
         )

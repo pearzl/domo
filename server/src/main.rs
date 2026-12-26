@@ -8,6 +8,7 @@ mod domo_config;
 mod http_client;
 mod mcp;
 mod models;
+mod requirement_handoff;
 mod scheduler;
 mod state;
 

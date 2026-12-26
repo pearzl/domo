@@ -486,6 +486,20 @@ fn global_tool_defs() -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "domo_submit_requirement",
+            "description": "把用户的新需求/反馈/缺陷/进展追问转交到某个已存在的目标项目：写入该项目工作项（需求记录）并通知项目助理。不会修改团队配置、不会递增团队版本、不会改动项目绑定的团队版本。仅在能唯一确定目标项目时调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string", "description": "目标项目 ID（先用 domo_list_projects 确认唯一目标）" },
+                    "content": { "type": "string", "description": "用户原始需求/反馈内容，保持原意完整" },
+                    "title": { "type": "string", "description": "可选：简短需求标题" },
+                    "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "description": "可选优先级，默认 normal" }
+                },
+                "required": ["project_id", "content"]
+            }
+        }),
+        json!({
             "name": "domo_create_team",
             "description": "创建一个新团队。可以同时提供 roles 数组配置角色（包含 assistant 团队助理）；如果不提供 roles，系统会自动补上默认团队助理。",
             "inputSchema": {
@@ -503,7 +517,7 @@ fn global_tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "domo_update_team",
-            "description": "更新团队的基本信息（名称、简介、约定、共享知识）；也可以传 roles 整体替换角色列表。只修改角色建议改用 domo_update_team_role。",
+            "description": "更新团队的基本信息（名称、简介、约定、共享知识）；也可以传 roles 整体替换角色列表。只修改角色建议改用 domo_update_team_role。禁止用本工具记录用户的新需求/反馈/缺陷/进展追问（不要写入 knowledge/note，也不要借此递增团队版本）；这些内容请改用 domo_submit_requirement 转交到目标项目。团队配置仅用于角色、职责、长期协作约定等稳定变更。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -511,7 +525,7 @@ fn global_tool_defs() -> Vec<Value> {
                     "name": { "type": "string", "description": "新名称" },
                     "description": { "type": "string", "description": "新简介" },
                     "conventions": { "type": "string", "description": "团队约定" },
-                    "knowledge": { "type": "string", "description": "团队共享知识" },
+                    "knowledge": { "type": "string", "description": "团队共享知识（仅长期稳定的团队知识；不得写入用户需求/反馈/进展追问/待办，需求请用 domo_submit_requirement）" },
                     "roles": { "type": "array", "items": { "type": "object", "properties": role_props.clone() }, "description": "可选：完整角色列表（会替换现有角色）" },
                     "note": { "type": "string", "description": "版本备注" }
                 },
@@ -645,6 +659,22 @@ fn parse_patch_response(result: Result<(u16, Value), anyhow::Error>) -> Value {
     }
 }
 
+fn looks_like_requirement_content(text: &str) -> bool {
+    const MARKERS: [&str; 10] = [
+        "待处理迭代需求",
+        "进展追问",
+        "角色调整",
+        "用户反馈",
+        "用户原话",
+        "新需求",
+        "需求转交",
+        "请团队助理纳入",
+        "迭代需求",
+        "记录用户反馈",
+    ];
+    MARKERS.iter().any(|marker| text.contains(marker))
+}
+
 async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<Value, String> {
     if env.base_url.is_empty() {
         return Err("DOMO_API_URL 缺失，无法访问 DOMO 服务".to_string());
@@ -660,6 +690,29 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
         "domo_list_projects" => Ok(parse_patch_response(
             http_client::get_json(&env.url("/api/projects"), None).await,
         )),
+        "domo_submit_requirement" => {
+            let project_id =
+                arg_str(args, "project_id").ok_or_else(|| "缺少目标项目 project_id".to_string())?;
+            let content =
+                arg_str(args, "content").ok_or_else(|| "缺少需求内容 content".to_string())?;
+            let mut body = serde_json::Map::new();
+            body.insert("content".to_string(), json!(content));
+            if let Some(title) = arg_str(args, "title") {
+                body.insert("title".to_string(), json!(title));
+            }
+            if let Some(priority) = arg_str(args, "priority") {
+                body.insert("priority".to_string(), json!(priority));
+            }
+            Ok(parse_patch_response(
+                http_client::post_json_local(
+                    &env.url(&format!("/api/projects/{project_id}/requirements")),
+                    None,
+                    env.local(),
+                    &Value::Object(body),
+                )
+                .await,
+            ))
+        }
         "domo_get_team" => {
             let team_id = arg_str(args, "team_id").ok_or_else(|| "缺少 team_id".to_string())?;
             Ok(parse_patch_response(
@@ -690,6 +743,13 @@ async fn call_global_tool(env: &GlobalEnv, name: &str, args: &Value) -> Result<V
         }
         "domo_update_team" => {
             let team_id = arg_str(args, "team_id").ok_or_else(|| "缺少 team_id".to_string())?;
+            if let Some(knowledge) = arg_str(args, "knowledge") {
+                if looks_like_requirement_content(&knowledge) {
+                    return Ok(mcp_err(
+                        "团队共享知识仅用于长期稳定的团队知识，不能用 domo_update_team 记录用户需求/反馈/缺陷/进展追问（会无谓递增团队版本）。请改用 domo_submit_requirement 将需求转交到目标项目。",
+                    ));
+                }
+            }
             let mut body = serde_json::Map::new();
             for key in ["name", "description", "conventions", "knowledge", "note"] {
                 if let Some(v) = arg_str(args, key) {
