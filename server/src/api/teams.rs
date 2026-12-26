@@ -73,7 +73,7 @@ fn normalize_string_list(value: &Value) -> Value {
             }
         }
         Value::String(text) => {
-            for part in text.split(|c| c == ',' || c == '，' || c == '\n' || c == ';' || c == '；') {
+            for part in text.split([',', '，', '\n', ';', '；']) {
                 let t = part.trim();
                 if !t.is_empty() {
                     out.push(t.to_string());
@@ -90,10 +90,11 @@ fn normalize_role_key(raw: &str, idx: usize) -> String {
     for ch in raw.trim().to_lowercase().chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch);
-        } else if ch == '-' || ch == '_' || ch.is_whitespace() {
-            if !out.ends_with('_') && !out.is_empty() {
-                out.push('_');
-            }
+        } else if (ch == '-' || ch == '_' || ch.is_whitespace())
+            && !out.ends_with('_')
+            && !out.is_empty()
+        {
+            out.push('_');
         }
     }
     let trimmed = out.trim_matches('_').to_string();
@@ -272,7 +273,7 @@ pub async fn prepare_roles(
             skills: normalize_string_list(&r.skills),
             mcp: normalize_string_list(&r.mcp),
             knowledge: r.knowledge,
-            sort_order: idx as i64,
+            sort_order: r.sort_order.unwrap_or(idx as i64),
         });
     }
     Ok(out)
@@ -732,6 +733,7 @@ pub struct SuggestInput {
     pub goal: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn role_suggestion(
     role_key: &str,
     kind: &str,
@@ -809,7 +811,7 @@ pub async fn suggest_team(
             "负责把项目目标转化为清晰的产品方案与验收标准。",
             "梳理用户场景与核心问题；输出需求说明、范围边界与验收标准；在分歧时给出产品判断。",
             "从用户价值和场景出发，明确取舍；写清要做什么、不做什么、如何验收。",
-            &format!("交付物：domo-output/product-spec.md，围绕「{}」说明目标、场景、范围、功能要点和验收标准。", snippet),
+            &format!("交付物：output/product-spec.md，围绕「{}」说明目标、场景、范围、功能要点和验收标准。", snippet),
             aid,
             &model,
             1,
@@ -822,7 +824,7 @@ pub async fn suggest_team(
             "负责交互流程与界面原型，保证方案可用、清晰、一致。",
             "设计核心流程与关键页面；输出可预览的 HTML 原型；关注信息层级、状态反馈与异常态。",
             "先保证核心路径可用，再打磨细节；原型要能直接在浏览器中打开体验。",
-            "交付物：domo-output/prototype.html，一个可直接打开的交互原型，并附设计说明。",
+            "交付物：output/prototype.html，一个可直接打开的交互原型，并附设计说明。",
             aid,
             &model,
             2,
@@ -835,7 +837,7 @@ pub async fn suggest_team(
             "负责技术方案与实现，确保交付物可运行、可维护。",
             "评估技术可行性与约束；给出实现方案并落地代码或文档；修复测试发现的问题；说明验证方式。",
             "先给方案与风险，再动手实现；小步提交并说明如何验证。",
-            "交付物：domo-output/dev-notes.md（技术方案、实现说明与验证步骤），必要时在 domo-output/src/ 下写示例代码。",
+            "交付物：output/dev-notes.md（技术方案、实现说明与验证步骤），必要时在 output/src/ 下写示例代码。",
             aid,
             &model,
             3,
@@ -848,7 +850,7 @@ pub async fn suggest_team(
             "负责验证交付物是否满足目标与验收标准，暴露风险。",
             "根据目标与方案设计测试场景；检查产物的完整性与可验证性；发现问题直接反馈并跟踪闭环。",
             "以事实和可复现步骤说话；问题先分级再反馈；验证通过后给出明确结论。",
-            "交付物：domo-output/test-report.md，包含测试范围、用例、结果、遗留风险。",
+            "交付物：output/test-report.md，包含测试范围、用例、结果、遗留风险。",
             aid,
             &model,
             4,
@@ -861,7 +863,7 @@ pub async fn suggest_team(
             "负责交付后的上线、推广与运营落地考虑，补齐用户视角。",
             "梳理发布与运营准备事项；给出推广、反馈收集与迭代建议；识别需要用户确认的对外动作。",
             "面向真实使用场景，关注可执行动作与指标；对外发布必须提请用户确认。",
-            "交付物：domo-output/ops-plan.md，包含发布检查清单、推广与反馈收集建议。",
+            "交付物：output/ops-plan.md，包含发布检查清单、推广与反馈收集建议。",
             aid,
             &model,
             5,
@@ -878,7 +880,7 @@ pub async fn suggest_team(
             "负责资料调研、竞品分析与关键假设验证。",
             "收集并整理可靠信息；对比竞品与替代方案；输出结构化调研结论与证据来源。",
             "区分事实与推断，标注来源；结论服务于决策。",
-            "交付物：domo-output/research.md，包含调研范围、关键发现、竞品对比与建议。",
+            "交付物：output/research.md，包含调研范围、关键发现、竞品对比与建议。",
             aid,
             &model,
             6,
@@ -893,7 +895,7 @@ pub async fn suggest_team(
             "负责指标定义、数据口径与验证。",
             "明确核心指标与计算口径；设计数据验证方法；输出分析结论与看板建议。",
             "口径先行，数字可复核；结论附带数据和假设。",
-            "交付物：domo-output/data-notes.md，包含指标定义、口径、验证方法与结论。",
+            "交付物：output/data-notes.md，包含指标定义、口径、验证方法与结论。",
             aid,
             &model,
             6,
@@ -903,7 +905,7 @@ pub async fn suggest_team(
     let suggestion = json!({
         "description": format!("为「{}」组建的一支小而完整的团队，覆盖产品、设计、研发、测试与运营，由团队助理对用户负责。", team_name),
         "conventions": "以项目目标、约束与用户的把关规则为准。角色之间直接、简洁地用自然语言沟通，结论和进展同步到团队频道；交付必须引用可验证的真实产物；遇到需要用户拍板或超出授权边界的事项，交给助理发起决策请求。",
-        "knowledge": format!("当前建议面向的项目目标：{}。所有交付物写入项目工作区的 domo-output/ 目录，并在消息中引用路径。回复用户时先给结论，再给关键依据。", snippet),
+        "knowledge": format!("当前建议面向的项目目标：{}。所有交付物写入项目工作区的 output/ 目录，并在消息中引用路径。回复用户时先给结论，再给关键依据。", snippet),
         "roles": roles
     });
     ok(json!({ "suggestion": suggestion }))

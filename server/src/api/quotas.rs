@@ -52,12 +52,6 @@ fn parse_as_of(raw: Option<&str>) -> Result<DateTime<Local>, ApiError> {
     )))
 }
 
-fn local_date_from_utc(value: &str) -> Option<NaiveDate> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|dt| dt.with_timezone(&Local).date_naive())
-}
-
 fn local_start_utc(date: NaiveDate) -> Result<String, ApiError> {
     let naive = date
         .and_hms_opt(0, 0, 0)
@@ -994,10 +988,7 @@ pub async fn quota_audit(
             "subscription" => subscriptions.push(item),
             "project_token" => {
                 if let Some(pid) = quota.project_id.as_deref() {
-                    if quota.enabled && !project_quota_map.contains_key(pid) {
-                        project_quota_map.insert(pid.to_string(), quota);
-                        project_computed_map.insert(pid.to_string(), (computed.clone(), period.clone()));
-                    } else if !project_quota_map.contains_key(pid) {
+                    if !project_quota_map.contains_key(pid) {
                         project_quota_map.insert(pid.to_string(), quota);
                         project_computed_map.insert(pid.to_string(), (computed.clone(), period.clone()));
                     }

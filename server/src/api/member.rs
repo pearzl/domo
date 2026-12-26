@@ -4,8 +4,9 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{auth_member, ok, ApiError, ApiResult};
+use super::{auth_member, ok, read_artifact_body, ApiError, ApiResult};
 use crate::collab::{self, NewMessage, ShareArtifactInput};
+use crate::models::{Artifact, Decision, WorkItem};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -13,6 +14,13 @@ pub struct StateQuery {
     pub conversation_id: Option<String>,
     pub limit: Option<i64>,
     pub include_archived: Option<bool>,
+    pub work_item_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub decision_id: Option<String>,
+}
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 pub async fn member_state(
@@ -21,7 +29,7 @@ pub async fn member_state(
     Query(query): Query<StateQuery>,
 ) -> ApiResult {
     let me = auth_member(&state, &headers).await?;
-    let snapshot = collab::build_state_snapshot(
+    let mut snapshot = collab::build_state_snapshot(
         &state,
         &me.project_id,
         Some(&me.id),
@@ -30,6 +38,68 @@ pub async fn member_state(
         query.include_archived.unwrap_or(false),
     )
     .await?;
+    if let Some(wid) = non_empty(&query.work_item_id) {
+        let item = sqlx::query_as::<_, WorkItem>(
+            "SELECT * FROM work_items WHERE id = ? AND project_id = ?",
+        )
+        .bind(wid)
+        .bind(&me.project_id)
+        .fetch_optional(state.db())
+        .await?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert(
+                "work_item_detail".to_string(),
+                item.map(|v| json!(v))
+                    .unwrap_or_else(|| json!({"error": "工作项不存在或不属于当前项目"})),
+            );
+        }
+    }
+    if let Some(aid) = non_empty(&query.artifact_id) {
+        let artifact = sqlx::query_as::<_, Artifact>(
+            "SELECT * FROM artifacts WHERE id = ? AND project_id = ?",
+        )
+        .bind(aid)
+        .bind(&me.project_id)
+        .fetch_optional(state.db())
+        .await?;
+        let detail = if let Some(a) = artifact {
+            let project = collab::get_project(&state, &me.project_id).await?;
+            let content = read_artifact_body(&state, &a, &project).await;
+            json!({
+                "id": a.id,
+                "title": a.title,
+                "kind": a.kind,
+                "path": a.path,
+                "description": a.description,
+                "content": content,
+                "url": a.url,
+                "version": a.version,
+                "created_at": a.created_at,
+                "updated_at": a.updated_at
+            })
+        } else {
+            json!({"error": "产物不存在或不属于当前项目"})
+        };
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("artifact_detail".to_string(), detail);
+        }
+    }
+    if let Some(did) = non_empty(&query.decision_id) {
+        let decision = sqlx::query_as::<_, Decision>(
+            "SELECT * FROM decisions WHERE id = ? AND project_id = ?",
+        )
+        .bind(did)
+        .bind(&me.project_id)
+        .fetch_optional(state.db())
+        .await?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert(
+                "decision_detail".to_string(),
+                decision.map(|v| json!(v))
+                    .unwrap_or_else(|| json!({"error": "决策不存在或不属于当前项目"})),
+            );
+        }
+    }
     ok(snapshot)
 }
 

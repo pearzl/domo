@@ -329,7 +329,7 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
         text.to_string()
     } else {
         let mut out: String = text.chars().take(max).collect();
-        out.push_str("…");
+        out.push('…');
         out
     }
 }
@@ -408,7 +408,7 @@ pub fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
     .to_string()
 }
 
-pub async fn read_artifact_body(state: &AppState, artifact: &Artifact, project: &Project) -> String {
+pub async fn read_artifact_body(_state: &AppState, artifact: &Artifact, project: &Project) -> String {
     if let Some(path) = &artifact.path {
         if let Ok(clean) = collab::sanitize_relative_path(path) {
             let full = std::path::PathBuf::from(&project.workspace_path).join(clean);

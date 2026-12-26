@@ -37,6 +37,13 @@ pub async fn list_memories(
             .fetch_all(state.db())
             .await?
         }
+        Some("domo") => {
+            sqlx::query_as::<_, Memory>(
+                "SELECT * FROM memories WHERE scope = 'domo' ORDER BY updated_at DESC",
+            )
+            .fetch_all(state.db())
+            .await?
+        }
         Some("team") => {
             if let Some(team_id) = &query.team_id {
                 sqlx::query_as::<_, Memory>(
@@ -129,6 +136,10 @@ pub async fn create_memory(
     let (memory, hints) = match scope.as_str() {
         "user" => {
             collab::add_memory_with_hints(&state, None, "user", &category, &content, &source, "我")
+                .await?
+        }
+        "domo" => {
+            collab::add_memory_with_hints(&state, None, "domo", &category, &content, &source, "我")
                 .await?
         }
         "team" => {

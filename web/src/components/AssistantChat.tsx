@@ -7,7 +7,7 @@ import { Avatar, EmptyState, Spinner, numOrZero } from './ui';
 import { Icon } from './Icon';
 import { VoiceFeedback, VoiceMicButton } from './VoiceInput';
 import { useVoiceInput } from '../hooks/useVoiceInput';
-import { cx, sortByTimeAsc } from '../util';
+import { cx, isSilentAssistantNotice, sortByTimeAsc } from '../util';
 
 export interface AssistantChatProps {
   bundle: ProjectBundle;
@@ -50,9 +50,22 @@ export function AssistantChat({
 
   const chatMessages = useMemo(() => {
     if (!assistantConv) return [];
-    const list = messages.filter((m) => String(m.conversation_id) === String(assistantConv.id));
+    const list = messages.filter((m) => {
+      if (String(m.conversation_id) !== String(assistantConv.id)) return false;
+      // 历史存量占位话术（内部进展已归档/本轮无需你操作等）不再展示给用户；
+      // 仅过滤助理纯聊天消息，带决策/产物的消息始终保留。
+      const fromAssistant = assistantMember
+        ? String(m.sender_member_id || '') === String(assistantMember.id)
+        : m.sender_type === 'member' && m.sender_name === assistantName;
+      if (!fromAssistant) return true;
+      if ((m.kind || 'chat') !== 'chat') return true;
+      const refs = m.refs && typeof m.refs === 'object' ? (m.refs as Record<string, unknown>) : null;
+      const artifactIds = Array.isArray(refs?.artifact_ids) ? refs?.artifact_ids : [];
+      if (refs?.decision_id || refs?.artifact_id || artifactIds.length > 0) return true;
+      return !isSilentAssistantNotice(m.content);
+    });
     return sortByTimeAsc(list, (m) => m.created_at);
-  }, [assistantConv, messages]);
+  }, [assistantConv, assistantMember, assistantName, messages]);
 
   const openDecisionCount = useMemo(() => {
     const fromList = decisions.filter((d) => d.status !== 'resolved').length;

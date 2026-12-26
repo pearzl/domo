@@ -155,6 +155,10 @@ impl FromRow<'_, SqliteRow> for TeamRevision {
     }
 }
 
+pub fn default_output_dir() -> String {
+    "output".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
@@ -164,6 +168,8 @@ pub struct Project {
     pub expected_outcome: String,
     pub constraints: String,
     pub workspace_path: String,
+    #[serde(default = "default_output_dir")]
+    pub output_dir: String,
     pub status: String,
     pub delivery_submitted: bool,
     pub team_id: String,
@@ -188,6 +194,12 @@ impl FromRow<'_, SqliteRow> for Project {
             expected_outcome: row.try_get("expected_outcome")?,
             constraints: row.try_get("constraints")?,
             workspace_path: row.try_get("workspace_path")?,
+            output_dir: row
+                .try_get::<String, _>("output_dir")
+                .ok()
+                .map(|s| s.trim().trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(default_output_dir),
             status: row.try_get("status")?,
             delivery_submitted: row.try_get("delivery_submitted")?,
             team_id: row.try_get("team_id")?,
@@ -201,6 +213,18 @@ impl FromRow<'_, SqliteRow> for Project {
             updated_at: row.try_get("updated_at")?,
             last_activity_at: row.try_get("last_activity_at")?,
         })
+    }
+}
+
+impl Project {
+    /// 本项目产物相对目录名（相对项目工作区，历史项目可能为 domo-output）。
+    pub fn output_dir_name(&self) -> String {
+        let name = self.output_dir.trim().trim_matches('/');
+        if name.is_empty() {
+            default_output_dir()
+        } else {
+            name.to_string()
+        }
     }
 }
 
@@ -322,6 +346,9 @@ pub struct WorkItem {
     pub owner_member_id: Option<String>,
     pub priority: String,
     pub note: String,
+    /// 等待/阻塞对象：'' | user（需要用户处理）| team（团队内部依赖）| external（外部条件）
+    #[serde(default)]
+    pub waiting_on: String,
     pub created_by: Option<String>,
     pub created_at: String,
     pub updated_at: String,

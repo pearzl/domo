@@ -193,7 +193,7 @@ impl UsageTotals {
     pub(crate) fn total_tokens(&self) -> i64 {
         self.input_tokens + self.output_tokens
     }
-    pub(crate) fn to_json(&self) -> Value {
+    pub(crate) fn to_json(self) -> Value {
         json!({
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,

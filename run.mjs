@@ -22,10 +22,30 @@ function run(cmd, args, cwd) {
   }
 }
 
-// 1) 前端构建产物
+// 递归取目录/文件中最新的修改时间；忽略构建产物与依赖目录。
+function newestMtime(target, ignoreNames = new Set()) {
+  if (!existsSync(target)) return 0;
+  const info = statSync(target);
+  if (!info.isDirectory()) return info.mtimeMs;
+  let newest = 0;
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
+    if (ignoreNames.has(entry.name)) continue;
+    const childNewest = newestMtime(join(target, entry.name), ignoreNames);
+    if (childNewest > newest) newest = childNewest;
+  }
+  return newest;
+}
+
+// 1) 前端构建产物：缺失或任何前端源码/配置比产物新时重新构建。
 const webIndex = join(webDir, 'dist', 'index.html');
-if (!existsSync(webIndex)) {
-  console.log('未找到前端构建产物，正在构建 web/ ...');
+const newestWebSrc = newestMtime(webDir, new Set(['node_modules', 'dist']));
+const needsWebBuild = !existsSync(webIndex) || statSync(webIndex).mtimeMs < newestWebSrc;
+if (needsWebBuild) {
+  console.log(
+    existsSync(webIndex)
+      ? '前端源码有更新，正在构建 web/ ...'
+      : '未找到前端构建产物，正在构建 web/ ...',
+  );
   if (!existsSync(join(webDir, 'node_modules'))) {
     run('npm', ['install'], webDir);
   }
@@ -38,12 +58,11 @@ const candidates = [
   join(serverDir, 'target', 'debug', exeName),
 ];
 let exe = candidates.find((p) => existsSync(p));
-const srcDir = join(serverDir, 'src');
 const newestSrc = Math.max(
-  ...['main.rs', 'scheduler.rs', 'discovery.rs', 'collab.rs', 'agents.rs', 'mcp.rs', 'db.rs', 'models.rs'].map((f) => {
-    const p = join(srcDir, f);
-    return existsSync(p) ? statSync(p).mtimeMs : 0;
-  }),
+  newestMtime(join(serverDir, 'src')),
+  newestMtime(join(serverDir, 'Cargo.toml')),
+  newestMtime(join(serverDir, 'Cargo.lock')),
+  newestMtime(join(serverDir, 'build.rs')),
 );
 if (!exe || statSync(exe).mtimeMs < newestSrc) {
   console.log('正在构建服务端（cargo build --release）...');

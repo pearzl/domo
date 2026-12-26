@@ -142,12 +142,15 @@ async fn build_world(state: &AppState) -> Result<(Vec<Value>, Vec<Value>, Vec<Va
         })
         .collect();
 
+    // 全局 Domo 只读取跨项目用户偏好与自己私有的 domo 运营记忆；
+    // 项目/团队记忆不会进入全局上下文，反之 domo 记忆也不会注入项目团队。
     let memories = sqlx::query_as::<_, Memory>(
-        "SELECT * FROM memories WHERE scope = 'user' AND status = 'active' ORDER BY pinned DESC, updated_at DESC LIMIT 60",
+        "SELECT * FROM memories WHERE scope IN ('user', 'domo') AND status = 'active' \
+         ORDER BY CASE scope WHEN 'domo' THEN 0 ELSE 1 END, pinned DESC, updated_at DESC LIMIT 80",
     )
     .fetch_all(state.db())
     .await?;
-    let (memories_json, _, _) = crate::collab::select_memory_injection(&memories, 15, 3000);
+    let (memories_json, _, _) = crate::collab::select_memory_injection(&memories, 20, 3600);
 
     Ok((teams_json, agents_json, projects_json, memories_json))
 }
@@ -363,11 +366,20 @@ fn compact_world(teams: &[Value], agents: &[Value], projects: &[Value], memories
             })
         })
         .collect();
+    let user_memories: Vec<&Value> = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(|v| v.as_str()) == Some("user"))
+        .collect();
+    let domo_memories: Vec<&Value> = memories
+        .iter()
+        .filter(|m| m.get("scope").and_then(|v| v.as_str()) == Some("domo"))
+        .collect();
     json!({
         "teams": teams_compact,
         "agents": agents_compact,
         "projects": projects_compact,
-        "user_memories": memories,
+        "user_memories": user_memories,
+        "domo_memories": domo_memories,
     })
 }
 
@@ -433,6 +445,13 @@ fn build_prompt(
          - name：简洁的项目名称；goal：清晰的目标与衡量标准；background：当前情况/已有资料/动机；expected_outcome：希望交付的具体成果；constraints：时间、范围、技术栈、预算等限制；guardrails：授权边界与禁止事项（例如哪些必须经用户确认）；budget_limit_usd：仅当用户明确提到具体预算数字时填数字；team_id：如果用户指定或描述的执行团队能匹配下方团队，填对应团队 id。\n\
          - 不要编造 workspace_path：项目工作区由用户用文件夹选择器自己选择；除非用户明确说出一个本机绝对路径，否则省略该字段。\n\
          - 用户没有提到的字段就不要输出；对同一个字段的更新要覆盖旧值。\n\
+         【项目归属判断（内置规则，必须严格遵守）】\n\
+         - 用户要你转交需求/反馈、修改团队或角色时，必须先判断目标项目/团队。判断优先级：① 用户明确说出的项目名、团队名或 ID；② 用户没说时，结合最近对话主题、已有项目列表（名称/目标/关联团队）和需求内容，判断唯一相关的项目；③ 仍无法唯一判断时，不调用任何写入/转交工具，先回复用户列出候选项目并请其确认。\n\
+         - 严禁默认「当前迭代项目」「最近活跃项目」或历史对话里刚聊过的项目；新对话/新项目与旧项目无关，不能把旧项目规则套到新项目上。\n\
+         - 只有确认唯一目标后才调用对应项目/团队的转交或修改工具；用户需求/反馈一律用 domo_submit_requirement 转交目标项目，不要用 domo_update_team 记录需求；回复里要说明实际转交/修改的是哪个项目或团队。\n\
+         - user_memories 是跨项目通用偏好，domo_memories 是你自己的私有运营记忆；二者都不能当作某个项目的目标、工作区路径或输出目录。某项目专属规则不得写成跨项目用户偏好或记忆，应写进对应项目/团队配置，或直接作为内置提示词处理。\n\
+         - 创建或修改团队时，岗位/团队知识里的产物目录写项目工作区内的相对目录 `output/`，不要写死 `domo-output/`。\n\
+         - 用户要创建新项目但你没有直接创建项目的工具时，只输出 project_draft 让用户确认；不要把新项目需求转交给其他项目的助理。\n\
          【当前时间】{}\n\
          【当前页面】{}\n\
          【页面上下文】{}\n\
@@ -506,7 +525,8 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
         "teams": teams,
         "agents": agents,
         "projects": projects,
-        "user_memories": memories,
+        "user_memories": memories.iter().filter(|m| m.get("scope").and_then(|v| v.as_str()) == Some("user")).collect::<Vec<_>>(),
+        "domo_memories": memories.iter().filter(|m| m.get("scope").and_then(|v| v.as_str()) == Some("domo")).collect::<Vec<_>>(),
         "history": history_rows.iter().map(|(r, c)| json!({ "role": r, "content": c })).collect::<Vec<_>>(),
         "message": message,
     });
@@ -560,11 +580,13 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
     };
 
     let started = Instant::now();
-    let timeout_secs: u64 = std::env::var("DOMO_DOMO_TIMEOUT_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(180);
-    let outcome = agents::run_turn(spec, CancellationToken::new(), Duration::from_secs(timeout_secs)).await;
+    let idle_secs = agents::env_secs("DOMO_TURN_IDLE_TIMEOUT_SECS", 180);
+    let timeout_secs = agents::env_secs("DOMO_DOMO_TIMEOUT_SECS", 300);
+    let timeouts = agents::TurnTimeouts {
+        idle: Duration::from_secs(idle_secs),
+        max_total: Duration::from_secs(timeout_secs),
+    };
+    let outcome = agents::run_turn(spec, CancellationToken::new(), timeouts).await;
     let _ = std::fs::remove_file(&context_path);
     let elapsed_ms = started.elapsed().as_millis() as i64;
 

@@ -26,10 +26,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 
 fn decode_chunked(mut body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = body.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = body.windows(2).position(|w| w == b"\r\n") {
         let size_line = String::from_utf8_lossy(&body[..pos]);
         let size_str = size_line.split(';').next().unwrap_or("").trim();
         let Ok(size) = usize::from_str_radix(size_str, 16) else {
@@ -129,10 +126,6 @@ pub async fn post_json(url: &str, token: Option<&str>, body: &Value) -> Result<(
     request_json("POST", url, token, Some(body)).await
 }
 
-pub async fn patch_json(url: &str, token: Option<&str>, body: &Value) -> Result<(u16, Value)> {
-    request_json("PATCH", url, token, Some(body)).await
-}
-
 pub async fn get_json_local(
     url: &str,
     token: Option<&str>,
@@ -157,20 +150,4 @@ pub async fn patch_json_local(
     body: &Value,
 ) -> Result<(u16, Value)> {
     request_json_with_local("PATCH", url, token, local_token, Some(body)).await
-}
-
-/// Helper for callers that expect a successful JSON payload or an error string.
-pub async fn expect_ok(result: Result<(u16, Value)>, action: &str) -> Result<Value> {
-    match result {
-        Ok((status, value)) if (200..300).contains(&status) => Ok(value),
-        Ok((status, value)) => {
-            let msg = value
-                .get("error")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| value.to_string());
-            Err(anyhow!("{action} 失败（HTTP {status}）: {msg}"))
-        }
-        Err(error) => Err(anyhow!("{action} 失败: {error:#}")),
-    }
 }

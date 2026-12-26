@@ -61,7 +61,7 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
 
   return (
     <div className="tab-body team-tab">
-      <p className="tab-lead">项目成员来自绑定的团队快照，各自拥有独立的会话与上下文。点击成员卡片查看完整职责。</p>
+      <p className="tab-lead">项目成员来自绑定的团队快照，各自拥有独立的会话与上下文。状态说明：工作中=正在执行轮次；推进中=名下有进行中事项；等待你处理=需要你拍板或补充信息；待命=当前没有待执行事项。点击成员卡片查看完整职责。</p>
       <div className="member-list">
         {sorted.map((m) => {
           const effectiveStatus = m.display_status || m.status;
@@ -97,13 +97,13 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
                   <div className="member-title">{m.title || (isAssistant ? '团队接口人' : '团队成员')}</div>
                 </div>
                 <span
-                  className={`chip chip-${statusMeta.tone} member-status ${effectiveStatus === 'working' ? 'is-working' : ''}`}
+                  className={`chip chip-${statusMeta.tone} member-status ${effectiveStatus === 'working' || effectiveStatus === 'assigned' || effectiveStatus === 'waiting_user' ? 'is-working' : ''}`}
                   title={
-                    m.status === 'working' || effectiveStatus === 'working'
-                      ? effectiveStatus === 'working' && m.status !== 'working'
-                        ? '名下有进行中任务（当前未在执行轮次）'
+                    effectiveStatus === 'waiting_user'
+                      ? '名下有等待你拍板/确认/补充信息的事项，需要你处理'
+                      : effectiveStatus === 'assigned'
+                        ? '名下有进行中任务，当前未在执行轮次（可能排队等待下一步调度）'
                         : undefined
-                      : undefined
                   }
                 >
                   <span className="status-dot" />
@@ -113,7 +113,15 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
 
               {m.current_work ? (
                 <div className="member-current">
-                  <span className="member-current-label">{effectiveStatus === 'working' ? '当前工作' : '最近任务'}</span>
+                  <span className="member-current-label">
+                    {effectiveStatus === 'working'
+                      ? '当前工作'
+                      : effectiveStatus === 'waiting_user'
+                        ? '等待你处理'
+                        : effectiveStatus === 'assigned'
+                          ? '名下事项'
+                          : '最近任务'}
+                  </span>
                   <span className="member-current-text">{m.current_work}</span>
                 </div>
               ) : null}

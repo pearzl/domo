@@ -29,6 +29,19 @@ npm run build
 
 服务端启动后访问 <http://127.0.0.1:4310>。启动阶段不会等待外部检测，页面会立即出现；随后服务在后台异步扫描本机已安装的真实 Agent、导入接入配置并并发握手探测，完成后页面自动刷新。示例团队「产品迭代小组」的角色会绑定到检测到的可用 Agent（通常是 OpenCode）。
 
+## 开发与提交检查
+
+仓库自带 Git pre-commit Hook（`.githooks/pre-commit`），提交前强制运行：
+
+- `cargo check --all-targets`（`RUSTFLAGS=-D warnings`，禁止 rustc warning）
+- `cargo clippy --all-targets -- -D warnings`（禁止 clippy warning）
+
+新克隆仓库后执行一次即可启用：
+
+```powershell
+git config core.hooksPath .githooks
+```
+
 ## 真实 Agent 接入与自动发现
 
 打开「Agent 接入」页面即可看到「本机 Agent 自动发现」面板：DOMO 会扫描 PATH 与常见安装目录，列出检测到的 Agent（版本、启动命令、协议类型），点「添加并检测」会执行一次真实握手探测（ACP `initialize` + `session/new`，或 Codex CLI 登录状态检查）。
@@ -111,8 +124,9 @@ npm run build
 | `DOMO_MAX_CHAIN_DEPTH` | `10` | 成员消息触发链最大深度 |
 | `DOMO_MAX_CONCURRENT_TURNS` | `4` | 全局并发执行的成员轮次上限 |
 | `DOMO_MAX_PROJECT_TURNS` | `3` | 单个项目并发轮次上限 |
-| `DOMO_TURN_TIMEOUT_SECS` | `300` | 单次 Agent 轮次超时（秒） |
-| `DOMO_DOMO_TIMEOUT_SECS` | `180` | Domo 单次回复的 Agent 轮次超时（秒） |
+| `DOMO_TURN_TIMEOUT_SECS` | `1800` | 单次 Agent 轮次最大总时长（秒） |
+| `DOMO_TURN_IDLE_TIMEOUT_SECS` | `180` | 轮次连续无新进展的空闲超时（秒）；有输出/工具进展会刷新计时 |
+| `DOMO_DOMO_TIMEOUT_SECS` | `300` | Domo 单次回复的 Agent 轮次最大总时长（秒） |
 | `DOMO_PROBE_TIMEOUT_SECS` | `25` | Agent 探测超时（秒） |
 | `DOMO_EXTRA_AGENTS` | 未设置 | 自定义 Agent 预设 JSON 数组或 JSON 文件路径 |
 | `DOMO_AGENT_SEARCH_PATHS` | 未设置 | 额外扫描可执行文件的目录（PATH 风格，用 `;`/`:` 分隔） |

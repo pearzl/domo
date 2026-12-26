@@ -37,7 +37,7 @@ fn list_value(value: Option<&Value>) -> Value {
                 .collect::<Vec<_>>())
         }
         Some(Value::String(text)) => json!(text
-            .split(|c| c == ',' || c == '，' || c == '\n')
+            .split([',', '，', '\n'])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()),
@@ -258,7 +258,7 @@ pub async fn create_project(
     let ts = now();
     let team_snapshot_text = snapshot.to_string();
     sqlx::query(
-        "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, output_dir, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'output', 'active', 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&project_id)
     .bind(&name)
@@ -301,7 +301,8 @@ pub async fn create_project(
             "constraints": project.constraints,
             "guardrails": project.guardrails,
             "budget_limit_usd": project.budget_limit_usd,
-            "workspace_path": project.workspace_path
+            "workspace_path": project.workspace_path,
+            "output_dir": project.output_dir_name()
         }),
         0,
     )

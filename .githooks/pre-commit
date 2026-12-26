@@ -1,0 +1,17 @@
+#!/bin/sh
+# 提交前强制检查：Rust 侧不允许任何 rustc / clippy warning。
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT/server"
+
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "pre-commit: 未找到 cargo，无法执行 Rust lint 检查。" >&2
+  exit 1
+fi
+
+echo "[pre-commit] cargo check --all-targets (rustc warnings denied)"
+RUSTFLAGS="-D warnings" cargo check --all-targets --quiet
+
+echo "[pre-commit] cargo clippy --all-targets -- -D warnings"
+cargo clippy --all-targets --quiet -- -D warnings

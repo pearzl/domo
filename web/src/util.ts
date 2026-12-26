@@ -151,6 +151,65 @@ export function truncate(s: string, n: number): string {
   return arr.length > n ? `${arr.slice(0, n).join('')}…` : arr.join('');
 }
 
+const SILENT_ASSISTANT_STRONG_MARKERS = [
+  '内部进展已归档',
+  '无需向用户',
+  '无需再次汇报',
+  '无需向用户汇报',
+  '无需向用户播报',
+  '无需向用户同步',
+  '保持静默',
+  '仅内部协调',
+  '内部超时恢复',
+  '本轮无新增',
+  '无新增需你',
+  '无新增需用户',
+  '无新增用户待办',
+  '无新增待办',
+  '已归档，无需',
+];
+
+const SILENT_ASSISTANT_WEAK_MARKERS = [
+  '无需你操作',
+  '无需用户操作',
+  '无需操作',
+  '无需你处理',
+  '无需用户处理',
+  '无需你介入',
+  '无需介入',
+];
+
+const SILENT_ASSISTANT_ACTION_HINTS = [
+  '完成',
+  '交付',
+  '产物',
+  '结果',
+  '需要你',
+  '请你',
+  '决策',
+  '审批',
+  '风险',
+  '失败',
+  '阻塞',
+  '选择',
+];
+
+/**
+ * 识别团队助理产出的“内部进展已归档 / 本轮无需你操作 / 保持静默”类占位话术。
+ * 与后端 scheduler::is_silent_placeholder_output 口径保持一致，用于隐藏历史存量占位消息；
+ * 新消息由后端在自动交付前直接抑制。
+ */
+export function isSilentAssistantNotice(content?: string | null): boolean {
+  const text = (content || '').trim();
+  if (!text) return false;
+  if (Array.from(text).length > 160) return false;
+  if (SILENT_ASSISTANT_STRONG_MARKERS.some((marker) => text.includes(marker))) return true;
+  return (
+    SILENT_ASSISTANT_WEAK_MARKERS.some((marker) => text.includes(marker)) &&
+    !SILENT_ASSISTANT_ACTION_HINTS.some((hint) => text.includes(hint))
+  );
+}
+
 export function splitList(text: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -259,6 +318,8 @@ export function displayStatusMeta(status?: string | null): ToneMeta {
 export const MEMBER_STATUS: Record<string, ToneMeta> = {
   idle: { label: '待命', tone: 'neutral' },
   working: { label: '工作中', tone: 'info' },
+  assigned: { label: '推进中', tone: 'info' },
+  waiting_user: { label: '等待你处理', tone: 'warn' },
   paused: { label: '已暂停', tone: 'warn' },
   stopped: { label: '已停止', tone: 'danger' },
 };
@@ -272,7 +333,7 @@ export const WORK_STATUS_ORDER = ['todo', 'in_progress', 'blocked', 'done', 'can
 export const WORK_STATUS: Record<string, ToneMeta> = {
   todo: { label: '待办', tone: 'muted' },
   in_progress: { label: '进行中', tone: 'info' },
-  blocked: { label: '阻塞', tone: 'danger' },
+  blocked: { label: '阻塞/等待', tone: 'warn' },
   done: { label: '已完成', tone: 'ok' },
   cancelled: { label: '已取消', tone: 'neutral' },
 };

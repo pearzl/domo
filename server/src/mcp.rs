@@ -12,13 +12,16 @@ fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "domo_list_state",
-            "description": "查看项目当前状态：项目简报、成员、计划事项、产物、未决与历史决策、记忆以及最近对话。默认只返回 active 精炼记忆（受注入预算限制）及 memory_summary；传 include_archived=true 可查看全量/已替代/已归档记忆。开始工作前或需要全局信息时调用。",
+            "description": "查看项目当前状态的精简索引：项目简报、成员、计划事项摘要、产物索引、决策、记忆以及会话索引/最后消息摘要。默认只返回 active 精炼记忆（受注入预算限制）及 memory_summary；传 include_archived=true 可查看全量/已替代/已归档记忆。需要完整内容时按需传 conversation_id（某会话最近消息）、work_item_id、artifact_id 或 decision_id。开始工作前或需要全局信息时调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "conversation_id": {"type": "string", "description": "可选：聚焦查看某个会话的完整最近消息"},
-                    "limit": {"type": "integer", "description": "每个会话返回的最近消息条数（默认 40）"},
-                    "include_archived": {"type": "boolean", "description": "可选：true 时返回全量记忆（含 superseded/archived），用于治理与按需查询；默认 false 仅返回 active 精炼记忆"}
+                    "limit": {"type": "integer", "description": "配合 conversation_id 使用：返回的最近消息条数（默认 40，最大 200）"},
+                    "include_archived": {"type": "boolean", "description": "可选：true 时返回全量记忆（含 superseded/archived），用于治理与按需查询；默认 false 仅返回 active 精炼记忆"},
+                    "work_item_id": {"type": "string", "description": "可选：返回指定工作项的完整详情（work_item_detail）"},
+                    "artifact_id": {"type": "string", "description": "可选：返回指定产物的完整内容（artifact_detail）；文件类产物也可直接读取工作区 path"},
+                    "decision_id": {"type": "string", "description": "可选：返回指定决策的完整详情（decision_detail）"}
                 }
             }
         }),
@@ -83,7 +86,7 @@ fn tool_defs() -> Vec<Value> {
                 "properties": {
                     "title": {"type": "string", "description": "产物标题"},
                     "kind": {"type": "string", "description": "产物类型：doc、html、code、report、link、file 等（可省略，按扩展名推断）"},
-                    "path": {"type": "string", "description": "工作区内的相对路径，例如 domo-output/product-spec.md"},
+                    "path": {"type": "string", "description": "工作区内的相对路径，例如 output/product-spec.md（以当前项目输出目录为准）"},
                     "description": {"type": "string", "description": "简要说明"},
                     "content": {"type": "string", "description": "写入工作区文件的完整内容"},
                     "url": {"type": "string", "description": "外部链接（可选）"},
@@ -94,7 +97,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "domo_update_work_item",
-            "description": "创建或更新计划中的工作项（不传 id 则新建）。owner 可填成员姓名/岗位名，或用空字符串清空负责人。",
+            "description": "创建或更新计划中的工作项（不传 id 则新建）。owner 可填成员姓名/岗位名，或用空字符串清空负责人。状态语义：todo=尚未开始；in_progress=正在由团队推进（不要用它表示等待用户）；blocked=当前无法推进，必须在 note 写清原因并用 waiting_on 标明等待谁。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -104,7 +107,8 @@ fn tool_defs() -> Vec<Value> {
                     "status": {"type": "string", "enum": ["todo", "in_progress", "blocked", "done", "cancelled"]},
                     "owner": {"type": "string", "description": "负责人姓名/岗位名/ID，或空字符串"},
                     "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"]},
-                    "note": {"type": "string", "description": "备注/进展说明"}
+                    "note": {"type": "string", "description": "备注/进展说明；blocked 时必须写明具体阻塞原因"},
+                    "waiting_on": {"type": "string", "enum": ["", "user", "team", "external"], "description": "等待/阻塞对象：user=等待用户拍板/确认/提供信息（需要用户处理）；team=等待团队内部依赖/其他成员完成（可自行解除，无需用户干预）；external=等待外部条件；空=不适用。blocked 时必须填写。"}
                 }
             }
         }),
@@ -211,6 +215,14 @@ async fn call_tool(env: &Env, name: &str, args: &Value) -> Result<Value, String>
             if let Some(cid) = args.get("conversation_id").and_then(|v| v.as_str()) {
                 if !cid.is_empty() {
                     params.push(format!("conversation_id={cid}"));
+                }
+            }
+            for key in ["work_item_id", "artifact_id", "decision_id"] {
+                if let Some(value) = args.get(key).and_then(|v| v.as_str()) {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        params.push(format!("{key}={value}"));
+                    }
                 }
             }
             if let Some(limit) = args.get("limit").and_then(|v| v.as_i64()) {

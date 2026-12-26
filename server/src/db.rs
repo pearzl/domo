@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -11,7 +10,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -57,9 +56,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "projects",
         &[
             "id", "name", "goal", "background", "expected_outcome", "constraints",
-            "workspace_path", "status", "delivery_submitted", "team_id", "team_name",
-            "team_revision", "team_snapshot", "guardrails", "budget_limit_usd",
-            "budget_used_usd", "created_at", "updated_at", "last_activity_at",
+            "workspace_path", "output_dir", "status", "delivery_submitted", "team_id",
+            "team_name", "team_revision", "team_snapshot", "guardrails",
+            "budget_limit_usd", "budget_used_usd", "created_at", "updated_at",
+            "last_activity_at",
         ],
     ),
     (
@@ -89,7 +89,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "work_items",
         &[
             "id", "project_id", "title", "description", "status", "owner_member_id", "priority",
-            "note", "created_by", "created_at", "updated_at",
+            "note", "waiting_on", "created_by", "created_at", "updated_at",
         ],
     ),
     (
@@ -255,6 +255,14 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
                     !matches!(*column, "status" | "superseded_by" | "archived_at" | "pinned")
                 });
             }
+            if *table == "projects" && version < 5 {
+                // v0.4 → v0.5 增量迁移会补齐项目级产物目录字段。
+                missing.retain(|column| *column != "output_dir");
+            }
+            if *table == "work_items" && version < 7 {
+                // v0.6 → v0.7 增量迁移会补齐任务等待/阻塞对象字段。
+                missing.retain(|column| *column != "waiting_on");
+            }
             if *table == "usage" && version < 4 {
                 // v0.3 → v0.4 增量迁移会补齐用量快照/来源/价格字段，旧库校验阶段不视为不兼容。
                 missing.retain(|column| {
@@ -304,6 +312,10 @@ pub async fn init_pool(path: &Path) -> Result<SqlitePool> {
 }
 
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
+    let old_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
     let schema = r#"
 CREATE TABLE IF NOT EXISTS agent_profiles (
   id TEXT PRIMARY KEY,
@@ -372,6 +384,7 @@ CREATE TABLE IF NOT EXISTS projects (
   expected_outcome TEXT NOT NULL DEFAULT '',
   constraints TEXT NOT NULL DEFAULT '',
   workspace_path TEXT NOT NULL DEFAULT '',
+  output_dir TEXT NOT NULL DEFAULT 'output',
   status TEXT NOT NULL DEFAULT 'active',
   delivery_submitted INTEGER NOT NULL DEFAULT 0,
   team_id TEXT NOT NULL,
@@ -453,6 +466,7 @@ CREATE TABLE IF NOT EXISTS work_items (
   owner_member_id TEXT,
   priority TEXT NOT NULL DEFAULT 'normal',
   note TEXT NOT NULL DEFAULT '',
+  waiting_on TEXT NOT NULL DEFAULT '',
   created_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -687,6 +701,68 @@ CREATE TABLE IF NOT EXISTS domo_messages (
     )
     .execute(pool)
     .await?;
+    // v0.4 → v0.5：项目产物目录可配置。历史项目保留旧目录 domo-output，避免已有产物路径失效。
+    let has_output_dir: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'output_dir'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_output_dir == 0 {
+        sqlx::query(
+            "ALTER TABLE projects ADD COLUMN output_dir TEXT NOT NULL DEFAULT 'domo-output'",
+        )
+        .execute(pool)
+        .await?;
+    }
+    // v0.6 → v0.7：工作项增加 waiting_on，区分“需要用户处理”和“团队内部依赖等待”。
+    let has_waiting_on: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('work_items') WHERE name = 'waiting_on'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_waiting_on == 0 {
+        sqlx::query("ALTER TABLE work_items ADD COLUMN waiting_on TEXT NOT NULL DEFAULT ''")
+            .execute(pool)
+            .await?;
+    }
+    if old_version < 7 {
+        sqlx::raw_sql(
+            "UPDATE work_items SET waiting_on = 'user'
+               WHERE waiting_on = '' AND status IN ('in_progress', 'blocked')
+                 AND (title LIKE '用户拍板%'
+                      OR note LIKE '%等待用户%' OR note LIKE '%待用户%'
+                      OR note LIKE '%等待你%' OR note LIKE '%用户拍板%'
+                      OR note LIKE '%用户确认%' OR note LIKE '%用户回复%'
+                      OR note LIKE '%请用户%');
+             UPDATE work_items SET status = 'blocked'
+               WHERE status = 'in_progress' AND waiting_on = 'user';
+             UPDATE work_items SET waiting_on = 'team'
+               WHERE waiting_on = '' AND status = 'blocked'
+                 AND (note LIKE '%依赖%' OR note LIKE '%等待%'
+                      OR note LIKE '%内部%' OR note LIKE '%待%');",
+        )
+        .execute(pool)
+        .await?;
+    }
+    // v0.5 → v0.6：清理本应由产品内置能力承担、却曾被写成记忆的条目。
+    // 产品规范（简洁汇报、记忆精炼、Domo 项目归属判断）已内化到内置提示词，不再向用户展示为记忆。
+    if old_version < 6 {
+        sqlx::raw_sql(
+            "UPDATE memories SET scope = 'domo'
+               WHERE scope = 'user' AND source LIKE 'Domo%';
+             DELETE FROM memories
+              WHERE source = '初始默认'
+                 OR source LIKE 'Domo%'
+                 OR content LIKE '项目记忆应精炼%'
+                 OR content LIKE '团队助理汇报要极简%'
+                 OR content LIKE '小助汇报要极简%'
+                 OR content LIKE '%默认视为当前迭代项目的需求%';",
+        )
+        .execute(pool)
+        .await?;
+    }
     let ts = now();
     sqlx::query(
         "INSERT OR IGNORE INTO price_rules (id, model, input_price_per_m, output_price_per_m, created_at, updated_at) VALUES ('price_default', '', 3.0, 15.0, ?, ?)",
@@ -724,7 +800,7 @@ pub async fn seed(pool: &SqlitePool) -> Result<()> {
         let team_id = new_id("team");
         let ts = now();
         let conventions = "以项目目标、约束与用户的把关规则为准。角色之间直接、简洁地用自然语言沟通，结论和进展同步到团队频道；交付必须引用可验证的真实产物；遇到需要用户拍板或超出授权边界的事项，交给助理发起决策请求。";
-        let knowledge = "所有交付物写入项目工作区的 domo-output/ 目录，并在消息中引用路径。回复用户时先给结论，再给关键依据。";
+        let knowledge = "所有交付物写入项目工作区的 output/ 目录，并在消息中引用路径。回复用户时先给结论，再给关键依据。";
         sqlx::query(
             "INSERT INTO teams (id, name, description, conventions, knowledge, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
         )
@@ -751,35 +827,35 @@ pub async fn seed(pool: &SqlitePool) -> Result<()> {
                 "description": "负责把项目目标转化为清晰的产品方案与验收标准。",
                 "responsibilities": "梳理用户场景与核心问题；输出需求说明、范围边界与验收标准；在设计与研发出现分歧时给出产品判断。",
                 "working_style": "从用户价值和场景出发，明确取舍；用简洁的自然语言写清要做什么、不做什么、如何验收。",
-                "knowledge": "交付物：domo-output/product-spec.md，包含目标、用户场景、范围、功能要点和验收标准。"
+                "knowledge": "交付物：output/product-spec.md，包含目标、用户场景、范围、功能要点和验收标准。"
             }),
             json!({
                 "role_key": "design", "kind": "role", "name": "设计师", "title": "体验设计师",
                 "description": "负责交互流程与界面原型，保证方案可用、清晰、一致。",
                 "responsibilities": "设计核心流程与关键页面；输出可预览的 HTML 原型；关注信息层级、状态反馈与空态/异常态。",
                 "working_style": "先保证核心路径可用，再打磨细节；原型要能直接在浏览器中打开体验。",
-                "knowledge": "交付物：domo-output/prototype.html，一个可直接打开的交互原型，并附设计说明。"
+                "knowledge": "交付物：output/prototype.html，一个可直接打开的交互原型，并附设计说明。"
             }),
             json!({
                 "role_key": "dev", "kind": "role", "name": "研发工程师", "title": "研发工程师",
                 "description": "负责技术方案与实现，确保交付物可运行、可维护。",
                 "responsibilities": "评估技术可行性与约束；给出实现方案并落地代码或文档；修复测试发现的问题；说明变更范围与验证方式。",
                 "working_style": "先给方案与风险，再动手实现；小步提交、说明改动与如何验证；遇到需求歧义主动与产品/测试沟通。",
-                "knowledge": "交付物：domo-output/dev-notes.md（技术方案、实现说明与验证步骤），必要时在 domo-output/src/ 下写示例代码。"
+                "knowledge": "交付物：output/dev-notes.md（技术方案、实现说明与验证步骤），必要时在 output/src/ 下写示例代码。"
             }),
             json!({
                 "role_key": "qa", "kind": "role", "name": "测试工程师", "title": "测试工程师",
                 "description": "负责验证交付物是否满足目标与验收标准，暴露风险。",
                 "responsibilities": "根据目标与方案设计测试场景；检查产物的完整性与可验证性；发现的问题直接反馈给对应角色并跟踪闭环。",
                 "working_style": "以事实和可复现步骤说话；问题先分级再反馈；验证通过后给出明确结论。",
-                "knowledge": "交付物：domo-output/test-report.md，包含测试范围、用例、结果、遗留风险。"
+                "knowledge": "交付物：output/test-report.md，包含测试范围、用例、结果、遗留风险。"
             }),
             json!({
                 "role_key": "ops", "kind": "role", "name": "运营", "title": "运营",
                 "description": "负责交付后的上线/推广/运营落地考虑，补齐用户视角。",
                 "responsibilities": "梳理发布与运营准备事项；给出推广、反馈收集与迭代建议；识别对外动作并提醒需要用户确认。",
                 "working_style": "面向真实使用场景，关注可执行的动作与指标；对外发布类动作必须提请用户确认。",
-                "knowledge": "交付物：domo-output/ops-plan.md，包含发布检查清单、推广与反馈收集建议。"
+                "knowledge": "交付物：output/ops-plan.md，包含发布检查清单、推广与反馈收集建议。"
             }),
         ];
 
@@ -842,24 +918,7 @@ pub async fn seed(pool: &SqlitePool) -> Result<()> {
         .await?;
     }
 
-    let mem_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE scope = 'user'")
-        .fetch_one(pool)
-        .await?;
-    if mem_count == 0 {
-        let ts = now();
-        sqlx::query(
-            "INSERT INTO memories (id, scope, category, content, source, updated_by, created_at, updated_at) VALUES (?, 'user', ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(new_id("mem"))
-        .bind("沟通偏好")
-        .bind("汇报先给结论，再给关键依据；不需要把过程日志原样发给我。")
-        .bind("初始默认")
-        .bind("系统")
-        .bind(&ts)
-        .bind(&ts)
-        .execute(pool)
-        .await?;
-    }
+    // 不再预置“初始默认”用户记忆：汇报克制、先结论后依据、记忆精炼等属于产品内置提示词能力。
     let _ = role_json;
     Ok(())
 }

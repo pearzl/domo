@@ -100,7 +100,7 @@ export interface TeamDetailResponse {
   revisions?: TeamRevision[];
 }
 
-export type MemoryScope = 'project' | 'team' | 'user';
+export type MemoryScope = 'project' | 'team' | 'user' | 'domo';
 
 export interface Memory {
   id: string;
@@ -129,6 +129,7 @@ export interface Project {
   expected_outcome: string;
   constraints: string;
   workspace_path: string;
+  output_dir?: string;
   status: ProjectStatus | string;
   delivery_submitted: boolean;
   team_id: string;
@@ -222,6 +223,7 @@ export interface Message {
 
 export type WorkItemStatus = 'todo' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
 export type WorkItemPriority = 'low' | 'normal' | 'high' | 'urgent';
+export type WorkItemWaitingOn = '' | 'user' | 'team' | 'external';
 
 export interface WorkItem {
   id: string;
@@ -232,6 +234,7 @@ export interface WorkItem {
   owner_member_id?: string | null;
   priority: WorkItemPriority | string;
   note: string;
+  waiting_on?: WorkItemWaitingOn | string;
   created_by?: string | null;
   created_at: string;
   updated_at: string;

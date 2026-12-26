@@ -77,7 +77,7 @@ pub async fn list_dir(Query(query): Query<FsListQuery>) -> ApiResult {
         }
         entries.push((name, clean_path(&path)));
     }
-    entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    entries.sort_by_key(|a| a.0.to_lowercase());
     let entries_json: Vec<Value> = entries
         .into_iter()
         .map(|(name, path)| json!({ "name": name, "path": path }))

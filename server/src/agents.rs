@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,18 +8,17 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, LoadSessionRequest,
-    McpCapabilities, McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, StopReason, TextContent, ToolCall, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+    SetSessionConfigOptionRequest, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{Agent, ByteStreams, Client};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::Notify;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 
@@ -111,9 +111,6 @@ pub struct TurnOutcome {
     pub error: Option<String>,
     pub cancelled: bool,
     pub timed_out: bool,
-    pub agent_info: Option<Value>,
-    pub capabilities: Option<Value>,
-    pub loaded_session: bool,
 }
 
 #[derive(Default)]
@@ -128,8 +125,86 @@ struct Collector {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndReason {
     Done,
-    Timeout,
+    IdleTimeout,
+    MaxTimeout,
     Cancelled,
+}
+
+impl EndReason {
+    fn is_timeout(self) -> bool {
+        matches!(self, EndReason::IdleTimeout | EndReason::MaxTimeout)
+    }
+}
+
+/// 轮次超时策略：连续无进展超过 idle 才视为卡死；同时保留最大总时长兜底。
+#[derive(Debug, Clone, Copy)]
+pub struct TurnTimeouts {
+    pub idle: Duration,
+    pub max_total: Duration,
+}
+
+pub fn env_secs(key: &str, default: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+fn timeout_error_message(reason: EndReason, timeouts: TurnTimeouts) -> Option<String> {
+    match reason {
+        EndReason::IdleTimeout => Some(format!(
+            "Agent 执行超时（连续 {} 秒无新进展）",
+            timeouts.idle.as_secs()
+        )),
+        EndReason::MaxTimeout => Some(format!(
+            "Agent 执行超时（超过单轮最大时长 {} 秒）",
+            timeouts.max_total.as_secs()
+        )),
+        _ => None,
+    }
+}
+
+fn touch_activity(activity: &Arc<Mutex<tokio::time::Instant>>) {
+    if let Ok(mut last) = activity.lock() {
+        *last = tokio::time::Instant::now();
+    }
+}
+
+enum WaitOutcome<T> {
+    Completed(T),
+    IdleTimeout,
+    MaxTimeout,
+}
+
+/// 等待 Agent 轮次完成：每次有输出/通知时刷新空闲计时，同时受最大总时长约束。
+async fn wait_with_timeouts<F: Future>(
+    future: F,
+    activity: Arc<Mutex<tokio::time::Instant>>,
+    timeouts: TurnTimeouts,
+) -> WaitOutcome<F::Output> {
+    tokio::pin!(future);
+    let max_deadline = tokio::time::Instant::now() + timeouts.max_total;
+    loop {
+        let last = activity
+            .lock()
+            .map(|t| *t)
+            .unwrap_or_else(|_| tokio::time::Instant::now());
+        let idle_deadline = last + timeouts.idle;
+        let now = tokio::time::Instant::now();
+        if now >= max_deadline {
+            return WaitOutcome::MaxTimeout;
+        }
+        if now >= idle_deadline {
+            return WaitOutcome::IdleTimeout;
+        }
+        let next_deadline = std::cmp::min(idle_deadline, max_deadline);
+        tokio::select! {
+            biased;
+            result = &mut future => return WaitOutcome::Completed(result),
+            _ = tokio::time::sleep_until(next_deadline) => {}
+        }
+    }
 }
 
 fn content_text(block: &ContentBlock) -> Option<String> {
@@ -139,12 +214,16 @@ fn content_text(block: &ContentBlock) -> Option<String> {
     }
 }
 
-pub async fn run_turn(spec: TurnSpec, cancel: CancellationToken, timeout: Duration) -> TurnOutcome {
+pub async fn run_turn(
+    spec: TurnSpec,
+    cancel: CancellationToken,
+    timeouts: TurnTimeouts,
+) -> TurnOutcome {
     let protocol = spec.protocol.trim().to_ascii_lowercase();
     if protocol == "codex_exec" || protocol == "codex" {
-        return run_codex_turn(spec, cancel, timeout).await;
+        return run_codex_turn(spec, cancel, timeouts).await;
     }
-    match run_turn_inner(spec, cancel, timeout).await {
+    match run_turn_inner(spec, cancel, timeouts).await {
         Ok(outcome) => outcome,
         Err(error) => TurnOutcome {
             error: Some(format!("{error:#}")),
@@ -156,7 +235,7 @@ pub async fn run_turn(spec: TurnSpec, cancel: CancellationToken, timeout: Durati
 async fn run_turn_inner(
     spec: TurnSpec,
     cancel: CancellationToken,
-    timeout: Duration,
+    timeouts: TurnTimeouts,
 ) -> Result<TurnOutcome> {
     let mut command = command_for(&spec.program, &spec.args);
     command
@@ -192,11 +271,15 @@ async fn run_turn_inner(
     // 只有本轮 PromptRequest 发出后的通知才属于本轮输出/思考/工具调用。
     let prompt_started = Arc::new(AtomicBool::new(false));
     let prompt_started_notif = prompt_started.clone();
+    let activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let activity_notif = activity.clone();
+    let activity_perm = activity.clone();
 
     let client = Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                touch_activity(&activity_notif);
                 if !prompt_started_notif.load(Ordering::SeqCst) {
                     return Ok(());
                 }
@@ -222,7 +305,7 @@ async fn run_turn_inner(
                                 "id": tc.tool_call_id.to_string(),
                                 "title": tc.title,
                                 "name": tc.name,
-                                "status": serde_json::to_value(&tc.status).ok(),
+                                "status": serde_json::to_value(tc.status).ok(),
                             }));
                         }
                         SessionUpdate::ToolCallUpdate(tu) => {
@@ -249,6 +332,7 @@ async fn run_turn_inner(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
+                touch_activity(&activity_perm);
                 let option = request
                     .options
                     .iter()
@@ -415,17 +499,20 @@ async fn run_turn_inner(
         },
     );
 
-    let end_reason = tokio::select! {
-        _ = cancel.cancelled() => EndReason::Cancelled,
-        result = tokio::time::timeout(timeout, connection) => {
-            match result {
-                Ok(Ok(_)) => EndReason::Done,
-                Ok(Err(error)) => {
+    let end_reason = {
+        let wait = wait_with_timeouts(connection, activity.clone(), timeouts);
+        tokio::pin!(wait);
+        tokio::select! {
+            _ = cancel.cancelled() => EndReason::Cancelled,
+            outcome = &mut wait => match outcome {
+                WaitOutcome::Completed(Ok(_)) => EndReason::Done,
+                WaitOutcome::Completed(Err(error)) => {
                     collector.lock().unwrap().reported_error =
                         Some(format!("ACP 会话错误: {error}"));
                     EndReason::Done
                 }
-                Err(_) => EndReason::Timeout,
+                WaitOutcome::IdleTimeout => EndReason::IdleTimeout,
+                WaitOutcome::MaxTimeout => EndReason::MaxTimeout,
             }
         }
     };
@@ -450,8 +537,8 @@ async fn run_turn_inner(
             c.output.is_empty(),
         )
     };
-    let mut error = if end_reason == EndReason::Timeout {
-        Some("Agent 执行超时".to_string())
+    let mut error = if end_reason.is_timeout() {
+        timeout_error_message(end_reason, timeouts)
     } else if end_reason == EndReason::Cancelled {
         None
     } else {
@@ -467,10 +554,7 @@ async fn run_turn_inner(
         tool_calls,
         error,
         cancelled: end_reason == EndReason::Cancelled,
-        timed_out: end_reason == EndReason::Timeout,
-        agent_info: None,
-        capabilities: None,
-        loaded_session: false,
+        timed_out: end_reason.is_timeout(),
     })
 }
 
@@ -699,11 +783,9 @@ fn process_codex_line(line: &str, spec: &TurnSpec, state: &mut CodexState) {
                         );
                     }
                 }
-                "error" => {
-                    if completed {
-                        if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
-                            state.warnings.push(msg.to_string());
-                        }
+                "error" if completed => {
+                    if let Some(msg) = item.get("message").and_then(|v| v.as_str()) {
+                        state.warnings.push(msg.to_string());
                     }
                 }
                 _ => {}
@@ -728,7 +810,11 @@ fn process_codex_line(line: &str, spec: &TurnSpec, state: &mut CodexState) {
     }
 }
 
-async fn run_codex_turn(spec: TurnSpec, cancel: CancellationToken, timeout: Duration) -> TurnOutcome {
+async fn run_codex_turn(
+    spec: TurnSpec,
+    cancel: CancellationToken,
+    timeouts: TurnTimeouts,
+) -> TurnOutcome {
     let args = codex_exec_args(&spec);
     let mut command = command_for(&spec.program, &args);
     command
@@ -767,30 +853,40 @@ async fn run_codex_turn(spec: TurnSpec, cancel: CancellationToken, timeout: Dura
         buf
     });
 
-    let mut state = CodexState::default();
-    state.session_id = spec.session_id.clone().filter(|s| !s.trim().is_empty());
+    let mut state = CodexState {
+        session_id: spec.session_id.clone().filter(|s| !s.trim().is_empty()),
+        ..Default::default()
+    };
     let initial_session = state.session_id.clone();
+    let activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
+    let activity_run = activity.clone();
 
     let end_reason = {
-        let run = async {
+        let state_ref = &mut state;
+        let spec_ref = &spec;
+        let run = async move {
             if let Some(stdout) = stdout {
                 let mut lines = BufReader::new(stdout).lines();
                 loop {
                     match lines.next_line().await {
-                        Ok(Some(line)) => process_codex_line(&line, &spec, &mut state),
+                        Ok(Some(line)) => {
+                            touch_activity(&activity_run);
+                            process_codex_line(&line, spec_ref, state_ref);
+                        }
                         Ok(None) => break,
                         Err(_) => break,
                     }
                 }
             }
         };
+        let wait = wait_with_timeouts(run, activity.clone(), timeouts);
+        tokio::pin!(wait);
         tokio::select! {
             _ = cancel.cancelled() => EndReason::Cancelled,
-            result = tokio::time::timeout(timeout, run) => {
-                match result {
-                    Ok(()) => EndReason::Done,
-                    Err(_) => EndReason::Timeout,
-                }
+            outcome = &mut wait => match outcome {
+                WaitOutcome::Completed(()) => EndReason::Done,
+                WaitOutcome::IdleTimeout => EndReason::IdleTimeout,
+                WaitOutcome::MaxTimeout => EndReason::MaxTimeout,
             }
         }
     };
@@ -808,15 +904,17 @@ async fn run_codex_turn(spec: TurnSpec, cancel: CancellationToken, timeout: Dura
         .and_then(|r| r.ok())
         .unwrap_or_default();
 
-    let mut outcome = TurnOutcome::default();
-    outcome.output = state.output.trim().to_string();
-    outcome.thoughts = state.thoughts.trim().to_string();
-    outcome.session_id = state.session_id.clone().or(initial_session);
+    let mut outcome = TurnOutcome {
+        output: state.output.trim().to_string(),
+        thoughts: state.thoughts.trim().to_string(),
+        session_id: state.session_id.clone().or(initial_session),
+        ..Default::default()
+    };
     if end_reason == EndReason::Cancelled {
         outcome.cancelled = true;
-    } else if end_reason == EndReason::Timeout {
+    } else if end_reason.is_timeout() {
         outcome.timed_out = true;
-        outcome.error = Some("Agent 执行超时".to_string());
+        outcome.error = timeout_error_message(end_reason, timeouts);
     } else if let Some(error) = state.error {
         outcome.error = Some(error);
     } else {

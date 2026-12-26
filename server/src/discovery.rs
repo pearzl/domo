@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 
 use crate::models::{new_id, now, AgentProfile};
 
@@ -157,7 +157,7 @@ fn search_dirs_uncached() -> Vec<PathBuf> {
         if let Some(appdata) = env_dir("APPDATA") {
             dirs.push(appdata.join("npm"));
             let fnm = appdata.join("fnm");
-            if let Some(alias) = fnm.join("aliases").join("default").join("bin").into_os_string().into_string().ok() {
+            if let Ok(alias) = fnm.join("aliases").join("default").join("bin").into_os_string().into_string() {
                 dirs.push(PathBuf::from(alias));
             }
             if let Ok(entries) = std::fs::read_dir(fnm.join("node-versions")) {
@@ -406,15 +406,14 @@ fn detect_acp(
 async fn detect_preset(spec: &PresetSpec) -> Detection {
     match spec.key {
         "opencode" => {
-            let d = detect_acp(
+            detect_acp(
                 spec.key,
                 spec.name,
                 spec.description,
                 spec.install_hint,
                 &["opencode", "opencode2"],
                 &["acp"],
-            );
-            d
+            )
         }
         "codex" => {
             // 如果已安装 codex-acp 适配器，优先走 ACP；否则使用内置 Codex CLI 适配。
@@ -536,9 +535,10 @@ async fn detect_preset(spec: &PresetSpec) -> Detection {
             let d = detect_acp(spec.key, spec.name, spec.description, spec.install_hint, &["gemini"], &["--acp"]);
             if d.installed {
                 let help = capture("gemini", &["--help"], 4).await.map(|(_, t)| t).unwrap_or_default();
-                let args = if help.contains("--experimental-acp") && !help.contains("--acp") {
-                    vec!["--experimental-acp".to_string()]
-                } else if help.contains("--experimental-acp") && !help.contains("--acp ") {
+                let args = if help.contains("--experimental-acp")
+                    && !help.contains("--acp")
+                    && !help.contains("--acp ")
+                {
                     vec!["--experimental-acp".to_string()]
                 } else {
                     vec!["--acp".to_string()]
@@ -827,10 +827,6 @@ pub async fn discover(pool: &SqlitePool) -> Result<Vec<Value>> {
     Ok(build_candidates(&profiles).await)
 }
 
-pub async fn discover_json(pool: &SqlitePool) -> Vec<Value> {
-    discover(pool).await.unwrap_or_default()
-}
-
 /// 将本机已安装且可用的 Agent 导入为配置，并立即握手探测。`keys` 为 None 表示导入全部尚未添加的可用 Agent。
 pub async fn import_detected(
     pool: &SqlitePool,
@@ -858,8 +854,7 @@ pub async fn import_detected(
             created.push(profile);
         }
     }
-    let mut result: Vec<AgentProfile> = Vec::new();
-    match probe_cwd {
+    let result: Vec<AgentProfile> = match probe_cwd {
         Some(cwd) => {
             // 并发握手，缩短首次启动/批量导入的等待时间。
             let futs: Vec<_> = created
@@ -871,10 +866,10 @@ pub async fn import_detected(
                     }
                 })
                 .collect();
-            result = futures::future::join_all(futs).await;
+            futures::future::join_all(futs).await
         }
-        None => result = created,
-    }
+        None => created,
+    };
     if !result.is_empty() {
         rebind_profiles(pool, &[]).await?;
     }

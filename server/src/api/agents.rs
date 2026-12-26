@@ -4,7 +4,6 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::{ok, ApiError, ApiResult};
-use crate::agents;
 use crate::collab;
 use crate::models::{new_id, now, AgentProfile};
 use crate::state::AppState;

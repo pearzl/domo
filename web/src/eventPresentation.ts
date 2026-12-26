@@ -139,9 +139,20 @@ export function presentEvent(ev: EventItem): EventPresentation {
     case 'work_item.updated': {
       title = summary || '更新了工作项';
       tone = 'neutral';
-      if (str(data.status) === 'blocked') {
-        tone = 'warn';
-        needsAttention = true;
+      const status = str(data.status);
+      const waitingOn = str(data.waiting_on);
+      if (status === 'blocked') {
+        if (waitingOn === 'team') {
+          tone = 'info';
+        } else if (waitingOn === 'user') {
+          tone = 'warn';
+          needsAttention = true;
+        } else if (waitingOn === 'external') {
+          tone = 'warn';
+        } else {
+          tone = 'warn';
+          needsAttention = true;
+        }
       }
       break;
     }

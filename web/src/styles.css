@@ -3865,14 +3865,36 @@ button.decision-option:hover:not(:disabled) {
   font-weight: 600;
 }
 
-.plan-sum-item.is-active {
+.plan-sum-item.is-progress {
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+}
+
+.plan-sum-item.is-needs-user,
+.plan-sum-item.is-blocked {
   background: var(--c-warn-soft);
   color: var(--c-warn);
+}
+
+.plan-sum-item.is-internal {
+  background: var(--surface-3);
+  color: var(--ink-2);
 }
 
 .plan-sum-item.is-done {
   background: var(--c-ok-soft);
   color: var(--c-ok);
+}
+
+.plan-legend {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px dashed var(--line);
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.55;
 }
 
 .summary-pill {
@@ -4016,6 +4038,50 @@ button.decision-option:hover:not(:disabled) {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.plan-item-note.is-reason {
+  background: rgba(180, 83, 9, 0.07);
+  border-color: rgba(180, 83, 9, 0.25);
+  color: #92400e;
+}
+
+.plan-item-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.plan-wait-hint {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.plan-wait-hint.is-needs-user {
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.plan-wait-hint.is-internal {
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.plan-wait-hint.is-normal {
+  background: rgba(37, 99, 235, 0.07);
+  color: #1e40af;
 }
 
 .plan-item-meta {
@@ -8685,7 +8751,6 @@ button.decision-option:hover:not(:disabled) {
 }
 
 /* END-STYLES */
-
 
 /* 实施-13 / D-01 修复：计划页信息密度优化 —— 默认仅显示加粗标题，悬停/键盘聚焦以 fixed 浮层显示详情，避免被滚动容器裁剪 */
 .plan-item {
