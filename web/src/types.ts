@@ -385,3 +385,50 @@ export interface DomoChatResponse {
   message?: DomoMessage;
   user_message?: DomoMessage;
 }
+
+/** /api/domo/config 返回的 Agent 摘要（不含命令/环境变量等敏感字段） */
+export interface DomoConfigAgent {
+  id: string;
+  name: string;
+  description?: string;
+  status: string;
+  status_message?: string;
+  default_model?: string;
+  models?: string[];
+  protocol?: string;
+  last_checked_at?: string | null;
+  is_builtin?: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface DomoSavedConfig {
+  agent_profile_id: string;
+  model: string;
+  updated_at?: string;
+}
+
+export interface DomoEffectiveConfig {
+  /** ok | agent_unavailable | model_unavailable | no_agent */
+  state: string;
+  /** default | saved */
+  source: string;
+  agent: DomoConfigAgent | null;
+  agent_profile_id?: string | null;
+  agent_name?: string | null;
+  model: string;
+  /** default | explicit | unreported | unavailable */
+  model_mode: string;
+  model_unreported: boolean;
+  default_model: string;
+  reason?: string | null;
+  saved_agent_profile_id?: string | null;
+  saved_model?: string | null;
+}
+
+export interface DomoConfigResponse {
+  saved: DomoSavedConfig | null;
+  effective: DomoEffectiveConfig;
+  agents: DomoConfigAgent[];
+  deleted?: boolean;
+}

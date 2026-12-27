@@ -8904,3 +8904,271 @@ button.decision-option:hover:not(:disabled) {
   height: 15px;
   accent-color: var(--primary);
 }
+
+/* 实施-12 前端：Domo 全局个人助理 Agent 与模型配置入口与弹层 */
+
+.domo-agent-chip {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.domo-agent-chip.is-warn {
+  border-color: rgba(180, 83, 9, 0.28);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-agent-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-agent-dot.is-warn {
+  background: var(--c-warn);
+  box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.14);
+}
+
+.domo-agent-dot.is-warn.is-muted {
+  background: var(--c-muted);
+  box-shadow: none;
+}
+
+.domo-config-btn {
+  white-space: nowrap;
+}
+
+.domo-config-btn.is-attention {
+  border-color: rgba(180, 83, 9, 0.35);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-config-notice {
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+.domo-config-notice > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.domo-config-notice-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  line-height: 1.55;
+}
+
+.domo-config-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.domo-config-current {
+  padding: 11px 12px;
+  border: 1px solid #e0e7ff;
+  border-radius: 11px;
+  background: #f8f7ff;
+}
+
+.domo-config-current.is-warn {
+  border-color: rgba(180, 83, 9, 0.3);
+  background: var(--c-warn-soft);
+}
+
+.domo-config-current-label {
+  margin-bottom: 6px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.domo-config-current-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.domo-config-current-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.domo-config-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.domo-config-badge.is-muted {
+  border-color: var(--line);
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+
+.domo-config-current-sub {
+  margin-top: 5px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.domo-config-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  border-radius: 10px;
+  background: var(--c-warn-soft);
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.domo-config-warn > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.domo-config-field-info {
+  line-height: 1.55;
+}
+
+.domo-config-field-info.is-warn {
+  padding: 7px 9px;
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  border-radius: 8px;
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-config-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.domo-config-info-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.domo-config-info-row > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.domo-config-reset {
+  margin-right: auto;
+}
+
+.domo-config-save-hint {
+  min-width: 0;
+  margin-left: auto;
+  margin-right: 4px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: right;
+}
+
+.domo-fill-driver {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.domo-fill-driver.is-warn {
+  border-color: rgba(180, 83, 9, 0.28);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-fill-driver > svg {
+  flex: 0 0 auto;
+}
+
+.domo-fill-driver-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.domo-fill-driver-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-left: auto;
+}
+
+.domo-fill-driver-actions .link-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 640px) {
+  .domo-config-modal .modal-foot {
+    flex-wrap: wrap;
+  }
+
+  .domo-config-save-hint {
+    order: 5;
+    flex-basis: 100%;
+    margin-left: 0;
+    margin-right: 0;
+    text-align: left;
+  }
+
+  .domo-config-reset {
+    order: 4;
+    margin-left: auto;
+    margin-right: 0;
+  }
+}
+
+.domo-config-warn-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.domo-config-warn-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}

@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import type { DomoChatResponse, ProjectCard, ProjectDraft, TeamWithRoles } from '../types';
-import { api, errorMessage } from '../api';
+import { api, ApiError, errorMessage } from '../api';
+import { useDomoConfig } from '../hooks/useDomoConfig';
+import {
+  domoAgentName,
+  domoEffectiveStaleModel,
+  domoModelLabel,
+  domoProblemMessage,
+} from '../domoConfig';
+import { DomoConfigModal } from '../components/DomoConfigModal';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
 import { Icon } from '../components/Icon';
@@ -388,6 +396,8 @@ function CreateProjectModal({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [domoConfigOpen, setDomoConfigOpen] = useState(false);
+  const domoConfigBtnRef = useRef<HTMLButtonElement>(null);
   const [voiceText, setVoiceText] = useState('');
   const [aiFilling, setAiFilling] = useState(false);
   const [aiReply, setAiReply] = useState<string | null>(null);
@@ -397,6 +407,14 @@ function CreateProjectModal({
   const composingRef = useRef(false);
   const userTouchedRef = useRef<Set<string>>(new Set());
   const initialTeamNameRef = useRef(typeof draft0.team_name === 'string' ? draft0.team_name : '');
+
+  const domoConfig = useDomoConfig();
+  const domoEff = domoConfig.config?.effective || null;
+  const domoBlocked = !!domoEff && domoEff.state !== 'ok';
+  const domoStaleModel = domoEffectiveStaleModel(domoConfig.config);
+  const domoBlockedMessage = domoEff
+    ? domoProblemMessage(domoEff, domoStaleModel)
+    : 'Domo 当前配置不可用，请重新配置 Agent 与模型';
 
   const voice = useVoiceInput({
     lang: 'zh-CN',
@@ -428,6 +446,10 @@ function CreateProjectModal({
   const askDomo = async (raw?: string): Promise<boolean> => {
     const text = (raw ?? voiceText).trim();
     if (!text || aiFillingRef.current) return false;
+    if (domoBlocked) {
+      setAiError(domoBlockedMessage);
+      return false;
+    }
     aiFillingRef.current = true;
     setAiFilling(true);
     setAiError(null);
@@ -528,6 +550,9 @@ function CreateProjectModal({
       return true;
     } catch (e) {
       setAiError(errorMessage(e));
+      if (e instanceof ApiError && e.status === 409) {
+        void domoConfig.reload();
+      }
       return false;
     } finally {
       aiFillingRef.current = false;
@@ -668,6 +693,59 @@ function CreateProjectModal({
             </div>
           </div>
         </div>
+        <div className={cx('domo-fill-driver', (domoBlocked || (domoConfig.error && !domoConfig.config)) && 'is-warn')}>
+          {domoConfig.loading && !domoConfig.config ? (
+            <span className="domo-fill-driver-text">正在读取 Domo 当前配置…</span>
+          ) : domoConfig.error && !domoConfig.config ? (
+            <>
+              <Icon name="alert" size={14} />
+              <span className="domo-fill-driver-text">读取 Domo 配置失败，请重试</span>
+            </>
+          ) : domoEff ? (
+            domoEff.state === 'ok' ? (
+              <>
+                <span className="domo-agent-dot is-ok" />
+                <span className="domo-fill-driver-text">
+                  Domo 当前：{domoAgentName(domoEff)} · {domoModelLabel(domoEff)}
+                </span>
+              </>
+            ) : (
+              <>
+                <Icon name="alert" size={14} />
+                <span className="domo-fill-driver-text">{domoBlockedMessage}</span>
+              </>
+            )
+          ) : null}
+          <span className="domo-fill-driver-actions">
+            {domoConfig.error && !domoConfig.config ? (
+              <button type="button" className="link-btn" onClick={() => void domoConfig.reload()}>
+                重试
+              </button>
+            ) : null}
+            {domoEff && domoEff.state === 'no_agent' ? (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setDomoConfigOpen(false);
+                  closeModal();
+                  navigate('/agents');
+                }}
+              >
+                去 Agent 接入
+              </button>
+            ) : null}
+            <button
+              ref={domoConfigBtnRef}
+              type="button"
+              className="link-btn"
+              onClick={() => setDomoConfigOpen(true)}
+              disabled={pending || aiFilling || isRecording}
+            >
+              {domoBlocked ? '去配置' : '配置'}
+            </button>
+          </span>
+        </div>
         <div className="domo-fill-input-row">
           <textarea
             className={cx('textarea domo-fill-input', isRecording && 'voice-input-listening')}
@@ -703,7 +781,8 @@ function CreateProjectModal({
                 type="button"
                 className="btn btn-ai btn-sm"
                 onClick={() => void askDomo()}
-                disabled={aiFilling || pending || !voiceText.trim()}
+                disabled={aiFilling || pending || !voiceText.trim() || domoBlocked}
+                title={domoBlocked ? '请先完成 Domo 的 Agent / 模型配置' : undefined}
               >
                 {aiFilling ? <Spinner size={14} /> : <Icon name="sparkles" size={14} />}
                 {aiFilling ? 'Domo 正在整理…' : '让 Domo 填写'}
@@ -935,6 +1014,13 @@ function CreateProjectModal({
         />
       ) : null}
     </Modal>
+    {domoConfigOpen ? (
+      <DomoConfigModal
+        onClose={() => setDomoConfigOpen(false)}
+        onSaved={domoConfig.setConfig}
+        returnFocusTo={domoConfigBtnRef.current}
+      />
+    ) : null}
     </>
   );
 }

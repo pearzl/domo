@@ -121,5 +121,6 @@ export const api = {
   get: <T>(path: string, signal?: AbortSignal): Promise<T> => request<T>('GET', path, undefined, signal),
   post: <T = unknown>(path: string, body: unknown = {}): Promise<T> => request<T>('POST', path, body),
   patch: <T = unknown>(path: string, body: unknown): Promise<T> => request<T>('PATCH', path, body),
+  put: <T = unknown>(path: string, body: unknown): Promise<T> => request<T>('PUT', path, body),
   del: <T = { ok: boolean }>(path: string): Promise<T> => request<T>('DELETE', path),
 };

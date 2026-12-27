@@ -14,17 +14,37 @@ export interface ModalProps {
   footer?: ReactNode;
   bodyClassName?: string;
   className?: string;
+  /** 指定标题元素 id 时用 aria-labelledby 关联标题（默认沿用 aria-label） */
+  titleId?: string;
+  /** 保存中/恢复中等进行态可禁用右上角关闭按钮 */
+  closeDisabled?: boolean;
+  /** 关闭后优先归还焦点的元素（例如页面常驻的入口按钮） */
+  returnFocusTo?: HTMLElement | null;
 }
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 /** 键盘无障碍弹窗：Esc 关闭、点击遮罩关闭、焦点循环与恢复 */
-export function Modal({ title, subtitle, size = 'md', onClose, children, footer, bodyClassName, className }: ModalProps) {
+export function Modal({
+  title,
+  subtitle,
+  size = 'md',
+  onClose,
+  children,
+  footer,
+  bodyClassName,
+  className,
+  titleId,
+  closeDisabled,
+  returnFocusTo,
+}: ModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const returnFocusRef = useRef(returnFocusTo);
+  returnFocusRef.current = returnFocusTo;
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -86,7 +106,10 @@ export function Modal({ title, subtitle, size = 'md', onClose, children, footer,
       window.clearTimeout(focusTimer);
       document.removeEventListener('keydown', onKeyDown, true);
       document.body.style.overflow = prevOverflow;
-      if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
+      const preferred = returnFocusRef.current;
+      if (preferred && document.contains(preferred) && typeof preferred.focus === 'function') {
+        preferred.focus();
+      } else if (previous && typeof previous.focus === 'function' && document.contains(previous)) {
         previous.focus();
       }
     };
@@ -105,15 +128,24 @@ export function Modal({ title, subtitle, size = 'md', onClose, children, footer,
         className={cx('modal', `modal-${size}`, className)}
         role="dialog"
         aria-modal="true"
-        aria-label={typeof title === 'string' ? title : '对话框'}
+        aria-labelledby={titleId || undefined}
+        aria-label={titleId ? undefined : typeof title === 'string' ? title : '对话框'}
         tabIndex={-1}
       >
         <div className="modal-head">
           <div className="modal-head-text">
-            <h3 className="modal-title">{title}</h3>
+            <h3 id={titleId} className="modal-title">
+              {title}
+            </h3>
             {subtitle ? <p className="modal-subtitle">{subtitle}</p> : null}
           </div>
-          <button type="button" className="icon-btn modal-close" onClick={onClose} aria-label="关闭">
+          <button
+            type="button"
+            className="icon-btn modal-close"
+            onClick={onClose}
+            aria-label="关闭"
+            disabled={closeDisabled}
+          >
             <Icon name="x" size={18} />
           </button>
         </div>

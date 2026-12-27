@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { api, errorMessage } from '../api';
+import { api, ApiError, errorMessage } from '../api';
 import { DomoAvatar } from '../components/DomoAvatar';
+import { DomoConfigModal } from '../components/DomoConfigModal';
 import { Icon } from '../components/Icon';
 import { ErrorBanner, LoadingBlock, Spinner } from '../components/ui';
 import { VoiceFeedback, VoiceMicButton } from '../components/VoiceInput';
+import { useDomoConfig } from '../hooks/useDomoConfig';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { DOMO_PROJECT_DRAFT_KEY, draftSummary } from '../domo';
+import {
+  domoAgentName,
+  domoEffectiveStaleModel,
+  domoModelLabel,
+  domoProblemMessage,
+  domoSourceLabel,
+} from '../domoConfig';
 import type {
   AgentProfile,
   DomoChatResponse,
@@ -40,11 +49,25 @@ export function DomoPage() {
   const [teams, setTeams] = useState<TeamWithRoles[]>([]);
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [projects, setProjects] = useState<ProjectCard[]>([]);
+  const [configOpen, setConfigOpen] = useState(false);
   const sendingRef = useRef(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const configBtnRef = useRef<HTMLButtonElement>(null);
   const composingRef = useRef(false);
   const clearTimerRef = useRef<number | null>(null);
+
+  const {
+    config: domoConfig,
+    error: configError,
+    reload: reloadConfig,
+    setConfig: applyDomoConfig,
+  } = useDomoConfig();
+
+  const eff = domoConfig?.effective || null;
+  const configBlocked = !!eff && eff.state !== 'ok';
+  const staleModel = domoEffectiveStaleModel(domoConfig);
+  const configProblem = eff && eff.state !== 'ok' ? domoProblemMessage(eff, staleModel) : '';
 
   const voice = useVoiceInput({
     lang: 'zh-CN',
@@ -93,7 +116,11 @@ export function DomoPage() {
         if (!alive) return;
         const list = Array.isArray(res?.agents) ? res.agents : [];
         setAgents(list);
-        if (list.some((a) => a.status === 'ok')) return;
+        if (list.some((a) => a.status === 'ok')) {
+          // Agent 检测完成后刷新 Domo 生效配置，避免页头停留在「无可用 Agent」
+          void reloadConfig();
+          return;
+        }
       } catch {
         // ignore
       }
@@ -107,7 +134,7 @@ export function DomoPage() {
       alive = false;
       if (timer) window.clearTimeout(timer);
     };
-  }, []);
+  }, [reloadConfig]);
 
   useEffect(() => {
     const el = messagesRef.current;
@@ -124,6 +151,7 @@ export function DomoPage() {
     async (raw: string): Promise<boolean> => {
       const text = raw.trim();
       if (!text || sendingRef.current) return false;
+      if (configBlocked) return false;
       sendingRef.current = true;
       setSending(true);
       setSendError(null);
@@ -167,13 +195,17 @@ export function DomoPage() {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setInput(text);
         setSendError(errorMessage(e));
+        if (e instanceof ApiError && e.status === 409) {
+          // 配置在页面打开后被外部变更（例如 Agent 被删除/停用）：刷新生效配置并展示警告态
+          void reloadConfig();
+        }
         return false;
       } finally {
         sendingRef.current = false;
         setSending(false);
       }
     },
-    [loadSide],
+    [loadSide, configBlocked, reloadConfig],
   );
 
   const isRecording = voice.isRecording;
@@ -214,13 +246,53 @@ export function DomoPage() {
     navigate('/projects');
   };
 
-  const activeAgent = useMemo(() => agents.find((a) => a.status === 'ok') || agents[0], [agents]);
   const agentMap = useMemo(() => {
     const map: Record<string, string> = {};
     for (const a of agents) map[a.id] = a.name;
     return map;
   }, [agents]);
   const okAgentCount = agents.filter((a) => a.status === 'ok').length;
+
+  let chipText = '正在读取 Domo 配置…';
+  let chipClass = 'domo-agent-chip';
+  let chipTitle = '正在读取 Domo 配置…';
+  let chipDotClass = 'domo-agent-dot';
+  if (eff) {
+    if (eff.state === 'ok') {
+      const agentName = domoAgentName(eff);
+      const modelLabel = domoModelLabel(eff);
+      chipText = `由 ${agentName} 驱动 · ${modelLabel}`;
+      chipClass = 'domo-agent-chip is-ok';
+      chipDotClass = 'domo-agent-dot is-ok';
+      chipTitle = `${domoSourceLabel(eff.source)} · 由 ${agentName} 驱动 · ${modelLabel}`;
+    } else {
+      chipClass = 'domo-agent-chip is-warn';
+      chipDotClass = eff.state === 'no_agent' ? 'domo-agent-dot is-warn is-muted' : 'domo-agent-dot is-warn';
+      if (eff.state === 'agent_unavailable') {
+        chipText = 'Domo 绑定的 Agent 不可用';
+      } else if (eff.state === 'model_unavailable') {
+        chipText = 'Domo 配置的模型不可用';
+      } else {
+        chipText = '尚未接入可用 Agent';
+      }
+      chipTitle = configProblem || chipText;
+    }
+  } else if (configError) {
+    chipText = 'Domo 配置读取失败';
+    chipClass = 'domo-agent-chip is-warn';
+    chipDotClass = 'domo-agent-dot is-warn is-muted';
+    chipTitle = '读取 Domo 配置失败，请重试';
+  }
+
+  const sendBlocked = configBlocked;
+  const sendDisabled = sending || isRecording || !input.trim() || sendBlocked;
+  const sendTitle = sendBlocked
+    ? eff?.state === 'agent_unavailable'
+      ? '请先重新配置 Domo 的 Agent'
+      : eff?.state === 'model_unavailable'
+        ? '请先重新选择 Domo 的模型'
+        : '请先完成 Domo 的 Agent / 模型配置'
+    : '发送';
 
   return (
     <div className="page domo-page">
@@ -237,16 +309,65 @@ export function DomoPage() {
           </p>
         </div>
         <div className="domo-hero-actions">
-          <span className={cx('domo-agent-chip', activeAgent?.status === 'ok' && 'is-ok')} title="Domo 使用的真实 Agent">
-            <span className="domo-agent-dot" />
-            {activeAgent ? `由 ${activeAgent.name} 驱动` : '正在检测本机 Agent…'}
+          <span className={chipClass} title={chipTitle}>
+            <span className={chipDotClass} />
+            <span className="domo-agent-chip-text">{chipText}</span>
           </span>
+          <button
+            ref={configBtnRef}
+            type="button"
+            className={cx('btn btn-secondary btn-sm domo-config-btn', configBlocked && 'is-attention')}
+            onClick={() => setConfigOpen(true)}
+            aria-label="配置 Domo 的 Agent 与模型"
+          >
+            <Icon name="settings" size={14} />
+            配置 Agent 与模型
+          </button>
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => void clearHistory()}>
             <Icon name="trash" size={14} />
             {confirmClear ? '再点一次确认清空' : '清空对话'}
           </button>
         </div>
       </div>
+
+      {configError ? (
+        <div className="inline-notice warn domo-config-notice" role="status">
+          <Icon name="alert" size={16} />
+          <span className="domo-config-notice-text">
+            {eff ? '读取 Domo 配置失败，当前展示的为上次已知配置。请重试。' : '读取 Domo 配置失败，请重试'}
+          </span>
+          <span className="domo-config-notice-actions">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void reloadConfig()}>
+              重试
+            </button>
+          </span>
+        </div>
+      ) : null}
+
+      {eff && eff.state !== 'ok' ? (
+        <div className="inline-notice warn domo-config-notice" role="alert">
+          <Icon name="alert" size={16} />
+          <span className="domo-config-notice-text">{configProblem}</span>
+          <span className="domo-config-notice-actions">
+            {eff.state === 'agent_unavailable' || eff.state === 'no_agent' ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => navigate('/agents')}
+              >
+                去 Agent 接入
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={() => setConfigOpen(true)}
+            >
+              {eff.state === 'no_agent' ? '配置' : '重新配置'}
+            </button>
+          </span>
+        </div>
+      ) : null}
 
       <div className="domo-layout">
         <section className="domo-chat card" aria-label="与 Domo 对话">
@@ -269,7 +390,7 @@ export function DomoPage() {
                       key={text}
                       type="button"
                       className="domo-suggestion"
-                      disabled={sending || isRecording}
+                      disabled={sending || isRecording || sendBlocked}
                       onClick={() => {
                         setInput(text);
                         void send(text);
@@ -383,17 +504,19 @@ export function DomoPage() {
                     : voice.isProcessing
                       ? '正在识别…'
                       : '正在聆听… 松开结束'
-                  : voice.supported
-                    ? '和 Domo 说点什么…（单击可直接打字；按住约 0.3 秒说话，松开即停）'
-                    : '和 Domo 说点什么，例如：帮我看看团队配置，或我想新建一个项目…'
+                  : sendBlocked
+                    ? '可继续输入并保留草稿；请先完成 Domo 的 Agent / 模型配置'
+                    : voice.supported
+                      ? '和 Domo 说点什么…（单击可直接打字；按住约 0.3 秒说话，松开即停）'
+                      : '和 Domo 说点什么，例如：帮我看看团队配置，或我想新建一个项目…'
               }
             />
             <button
               type="button"
               className="btn btn-primary domo-send-btn"
               onClick={() => void send(input)}
-              disabled={sending || isRecording || !input.trim()}
-              title="发送"
+              disabled={sendDisabled}
+              title={sendTitle}
             >
               {sending ? <Spinner size={15} /> : <Icon name="send" size={16} />}
               <span>发送</span>
@@ -413,9 +536,11 @@ export function DomoPage() {
                 ? '正在录音：松开鼠标/按键即停止并保留转写文字；录音中不会发送，Esc 可取消。'
                 : voice.phase === 'processing'
                   ? '正在识别…'
-                  : voice.supported
-                    ? '单击输入框可直接打字；按住输入框或麦克风约 0.3 秒录音，松开即停；转写留在输入框可编辑，不会自动发送。Enter 发送，Shift+Enter 换行。'
-                    : '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）。'}
+                  : sendBlocked
+                    ? '发送已禁用：请先点击「配置 Agent 与模型」完成配置；输入内容和草稿不会丢失。'
+                    : voice.supported
+                      ? '单击输入框可直接打字；按住输入框或麦克风约 0.3 秒录音，松开即停；转写留在输入框可编辑，不会自动发送。Enter 发送，Shift+Enter 换行。'
+                      : '当前浏览器不支持语音输入，可直接打字（推荐 Chrome / Edge）。'}
           </div>
         </section>
 
@@ -426,7 +551,15 @@ export function DomoPage() {
                 <h3>Domo 可访问的工作空间</h3>
                 <p className="domo-side-sub">团队配置变更后会实时刷新</p>
               </div>
-              <button type="button" className="icon-btn icon-btn-sm" title="刷新" onClick={() => void loadSide()}>
+              <button
+                type="button"
+                className="icon-btn icon-btn-sm"
+                title="刷新"
+                onClick={() => {
+                  void loadSide();
+                  void reloadConfig();
+                }}
+              >
                 <Icon name="refresh" size={15} />
               </button>
             </div>
@@ -519,6 +652,13 @@ export function DomoPage() {
         </aside>
       </div>
 
+      {configOpen ? (
+        <DomoConfigModal
+          onClose={() => setConfigOpen(false)}
+          onSaved={applyDomoConfig}
+          returnFocusTo={configBtnRef.current}
+        />
+      ) : null}
     </div>
   );
 }
