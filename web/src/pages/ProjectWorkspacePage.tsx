@@ -17,6 +17,7 @@ import {
 import { AssistantChat } from '../components/AssistantChat';
 import { TeamTab } from '../components/TeamTab';
 import { PlanTab } from '../components/PlanTab';
+import { SchedulesTab } from '../components/SchedulesTab';
 import { ArtifactsTab } from '../components/ArtifactsTab';
 import { DiscussionsTab } from '../components/DiscussionsTab';
 import { DecisionsTab } from '../components/DecisionsTab';
@@ -30,6 +31,7 @@ import { cx, displayStatusOf, formatDateTime, navigate, relativeTime } from '../
 const TABS: Array<{ key: WorkspaceTab['key']; label: string; icon: string }> = [
   { key: 'team', label: '团队', icon: 'users' },
   { key: 'plan', label: '计划', icon: 'list' },
+  { key: 'schedules', label: '定时', icon: 'clock' },
   { key: 'artifacts', label: '产物', icon: 'file' },
   { key: 'discussions', label: '讨论', icon: 'message' },
   { key: 'decisions', label: '决策', icon: 'zap' },
@@ -70,6 +72,7 @@ function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): Projec
     decisions: Array.isArray(raw?.decisions) ? raw.decisions : [],
     memories: Array.isArray(raw?.memories) ? raw.memories : [],
     events: Array.isArray(raw?.events) ? raw.events : [],
+    schedules: Array.isArray(raw?.schedules) ? raw.schedules : [],
     usage: {
       total_cost_usd: Number(usageRaw.total_cost_usd ?? 0),
       total_input_tokens: Number(usageRaw.total_input_tokens ?? 0),
@@ -415,6 +418,15 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
             {tab === 'team' ? <TeamTab projectId={projectId} members={bundle.members} onRefetch={refetch} /> : null}
             {tab === 'plan' ? (
               <PlanTab projectId={projectId} workItems={bundle.work_items} members={bundle.members} onRefetch={refetch} />
+            ) : null}
+            {tab === 'schedules' ? (
+              <SchedulesTab
+                projectId={projectId}
+                schedules={bundle.schedules}
+                members={bundle.members}
+                archived={archived}
+                onRefetch={refetch}
+              />
             ) : null}
             {tab === 'artifacts' ? (
               <ArtifactsTab

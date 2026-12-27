@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::{cancel_member_token, cancel_project_tokens, decorate_project, ok, ApiError, ApiResult};
 use crate::api::teams::team_json;
 use crate::collab;
-use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Memory, Message, Project, Team, WorkItem};
+use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Memory, Message, Project, Schedule, Team, WorkItem};
 use crate::state::AppState;
 
 fn sval(value: &Value, key: &str) -> String {
@@ -148,6 +148,11 @@ pub async fn sync_members_from_snapshot(
         if !kept.contains(&m.id) {
             cancel_member_token(state, &m.id);
             sqlx::query("UPDATE inbox SET status = 'cancelled' WHERE member_id = ? AND status = 'pending'")
+                .bind(&m.id)
+                .execute(state.db())
+                .await?;
+            sqlx::query("DELETE FROM schedules WHERE project_id = ? AND member_id = ?")
+                .bind(project_id)
                 .bind(&m.id)
                 .execute(state.db())
                 .await?;
@@ -483,6 +488,12 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     .bind(&id)
     .fetch_all(state.db())
     .await?;
+    let schedules = sqlx::query_as::<_, Schedule>(
+        "SELECT * FROM schedules WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(&id)
+    .fetch_all(state.db())
+    .await?;
     let usage = collab::get_usage_summary(&state, &id).await?;
     ok(json!({
         "project": decorated,
@@ -495,6 +506,7 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
         "decisions": decisions,
         "memories": memories,
         "events": events,
+        "schedules": schedules,
         "usage": usage
     }))
 }

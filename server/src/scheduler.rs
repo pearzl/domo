@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -61,7 +62,105 @@ impl Drop for RunningGuard {
     }
 }
 
+/// 恢复被中断的轮次状态（服务重启、进程崩溃或后台轮次异常退出遗留）。
+///
+/// 进程重启后内存中的 running_members 为空，但数据库里可能还残留：
+/// - `project_members.status = 'working'`（界面一直显示「工作中」）；
+/// - `inbox.status = 'processing'`（调度器只领取 pending，这些触发会永久卡住）。
+///
+/// 以当前进程真实的 running_members 为准做对账：未在运行的成员重置为 idle 并清空
+/// current_work/current_depth；未在运行的 processing 触发按正常取消语义归还
+/// （归档项目或已停止成员标记 cancelled，其余退回 pending 等待重新调度）。
+/// 幂等，既在启动时调用，也在每次调度 tick 前兜底。
+pub async fn recover_orphaned_turns(state: &AppState) -> anyhow::Result<()> {
+    let running: HashSet<String> = state.inner.running_members.lock().keys().cloned().collect();
+    let working: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT id, project_id, name FROM project_members WHERE status = 'working'",
+    )
+    .fetch_all(state.db())
+    .await?;
+    let stale_members: Vec<(String, String, String)> = working
+        .into_iter()
+        .filter(|(id, _, _)| !running.contains(id))
+        .collect();
+
+    let processing: Vec<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT i.id, i.member_id, i.project_id, p.status, COALESCE(m.status, '') \
+         FROM inbox i JOIN projects p ON p.id = i.project_id \
+         LEFT JOIN project_members m ON m.id = i.member_id \
+         WHERE i.status = 'processing'",
+    )
+    .fetch_all(state.db())
+    .await?;
+    let orphan_inbox: Vec<(String, String, String, String, String)> = processing
+        .into_iter()
+        .filter(|(_, mid, _, _, _)| !running.contains(mid))
+        .collect();
+    if stale_members.is_empty() && orphan_inbox.is_empty() {
+        return Ok(());
+    }
+
+    let mut recovered_by_member: HashMap<String, usize> = HashMap::new();
+    for (inbox_id, member_id, _project_id, project_status, member_status) in orphan_inbox {
+        let next_status = if project_status == "archived" || member_status == "stopped" {
+            "cancelled"
+        } else {
+            "pending"
+        };
+        let result = sqlx::query("UPDATE inbox SET status = ? WHERE id = ? AND status = 'processing'")
+            .bind(next_status)
+            .bind(&inbox_id)
+            .execute(state.db())
+            .await?;
+        if result.rows_affected() > 0 {
+            *recovered_by_member.entry(member_id).or_insert(0) += 1;
+        }
+    }
+
+    for (member_id, project_id, name) in stale_members {
+        let result = sqlx::query(
+            "UPDATE project_members SET status = 'idle', current_work = '', current_depth = 0 \
+             WHERE id = ? AND status = 'working'",
+        )
+        .bind(&member_id)
+        .execute(state.db())
+        .await?;
+        if result.rows_affected() == 0 {
+            continue;
+        }
+        let requeued = recovered_by_member.get(&member_id).copied().unwrap_or(0);
+        let summary = if requeued > 0 {
+            format!(
+                "{} 的上一轮执行被中断，已恢复为待命并重新排队 {} 项触发",
+                name, requeued
+            )
+        } else {
+            format!("{} 的上一轮执行被中断，已恢复为待命", name)
+        };
+        collab::emit_event(
+            state,
+            Some(&project_id),
+            Some(&member_id),
+            "member.turn_recovered",
+            &summary,
+            json!({ "member_id": member_id, "recovered_inbox": requeued }),
+        )
+        .await;
+        state.broadcast(
+            Some(&project_id),
+            "member",
+            json!({ "member_id": member_id, "status": "idle" }),
+        );
+        state.broadcast(Some(&project_id), "project", json!({ "project_id": project_id }));
+    }
+    state.notify_scheduler();
+    Ok(())
+}
+
 async fn tick(state: &AppState) -> anyhow::Result<()> {
+    if let Err(error) = recover_orphaned_turns(state).await {
+        tracing::warn!("recover orphaned turns error: {error:#}");
+    }
     let global_limit = env_limit("DOMO_MAX_CONCURRENT_TURNS", 4);
     let project_limit = env_limit("DOMO_MAX_PROJECT_TURNS", 3);
     let projects: Vec<(String,)> =
@@ -82,6 +181,9 @@ async fn tick(state: &AppState) -> anyhow::Result<()> {
         };
         if !can_run {
             continue;
+        }
+        if let Err(error) = crate::schedule::trigger_due_schedules(state, &project_id).await {
+            tracing::warn!("schedule tick error: {error:#}");
         }
         let pending: Vec<InboxItem> = sqlx::query_as::<_, InboxItem>(
             "SELECT i.* FROM inbox i JOIN project_members m ON m.id = i.member_id
@@ -326,12 +428,31 @@ pub fn describe_trigger(trigger_type: &str) -> &'static str {
         "blocked" => "有工作项被阻塞",
         "member_stopped" => "有成员被停止",
         "member_error" => "有成员执行失败",
+        "scheduled" => "定时任务触发",
         _ => "有一个协作触发事项",
     }
 }
 
 fn payload_summary(item: &InboxItem) -> String {
     let p = &item.payload;
+    if item.trigger_type == "scheduled" {
+        let name = p
+            .get("schedule_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("定时任务");
+        let prompt = p.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        let manual = p
+            .get("manual")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let source = if manual { "手动触发" } else { "定时触发" };
+        return format!(
+            "[scheduled] {}「{}」：{}",
+            source,
+            name,
+            truncate(prompt, 400)
+        );
+    }
     let who = p
         .get("sender_name")
         .and_then(|v| v.as_str())
@@ -413,6 +534,37 @@ fn build_instructions(
         ));
     }
     let out_dir = project.output_dir_name();
+    let skills_text = member
+        .skills
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未配置".to_string());
+    let mcp_text = member
+        .mcp
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("、")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "未配置".to_string());
+    let scheduled_guide = if member.kind != "assistant"
+        && items.iter().any(|i| i.trigger_type == "scheduled")
+    {
+        "本次由定时任务触发：请按岗位职责与岗位知识（含已配置的 Skills / MCP 及 Agent 自带工具）完成这次检查与处理。若检查后没有发现需要处理或汇报的新变化，不要向频道或用户发送消息、不要调用汇报工具，直接结束且最终回复留空（服务端不会展示空输出）。如有变化，按职责处理；涉及对外副作用或需要用户拍板的事项，按把关规则发起决策/审批或汇报给团队助理。"
+    } else {
+        ""
+    };
     let role_guide = if member.kind == "assistant" {
         format!(
         "你的最终回复会被直接展示在用户与团队助理的对话中。请遵循「团队助理默认克制汇报」规范（产品内置要求，不依赖记忆）：\
@@ -431,7 +583,7 @@ fn build_instructions(
     format!(
         "你是「{}」项目中的 {}（{}，{}，role_key={}）。\n\
          使用的 Agent 配置：{}，模型：{}。\n\n\
-         [岗位职责]\n{}\n{}\n工作方式：{}\n岗位知识：{}\n\n\
+         [岗位职责]\n{}\n{}\n工作方式：{}\n岗位知识：{}\n[能力配置] Skills：{}；MCP：{}\n\n\
          [团队约定]\n{}\n团队共享知识：{}\n\n\
          [项目简报]\n名称：{}\n目标：{}\n背景：{}\n期望成果：{}\n约束：{}\n工作区路径：{}\n产物输出目录：{}/（相对项目工作区；所有交付物必须写入此目录。若团队/岗位知识里写了 `domo-output/` 或其他旧目录名，一律只视为旧名，按本项目的输出目录替换，不要写到其他项目或目录。）\n[记忆隔离] 用户记忆是跨项目通用偏好，不包含当前项目的目标、路径或历史；本项目事实只以本简报、当前项目状态快照和本项目/本团队记忆为准。\n\n\
          [用户的把关规则]\n{}\n\n\
@@ -440,6 +592,7 @@ fn build_instructions(
          [预算] 已用 ${:.4} / 上限 ${:.4}（0 表示未设置）\n\n\
          [协作工具与要求]\n你有一个名为 domo_collab 的 MCP 工具集：domo_list_state, domo_send_message, domo_start_thread, domo_reply, domo_dm, domo_share_artifact, domo_update_work_item, domo_request_decision, domo_request_approval, domo_post_report, domo_update_memory。协作动作必须通过这些工具完成，工具会真实写入项目空间与工作区。domo_list_state 默认返回精简索引，可按 conversation_id / work_item_id / artifact_id / decision_id 查询完整详情。\n{}\n\n\
          [本次触发事项]\n{}\n\
+         {}\n\
          精简状态索引保存在文件：{}（会话仅保留当前聚焦会话最近消息，其余为索引/摘要）。需要完整内容时按需调用 domo_list_state，工作区文件直接按 path 读取。\n{}",
         project.name,
         member.name,
@@ -452,6 +605,8 @@ fn build_instructions(
         member.responsibilities,
         member.working_style,
         member.knowledge,
+        skills_text,
+        mcp_text,
         conventions,
         team_knowledge,
         project.name,
@@ -466,9 +621,12 @@ fn build_instructions(
         project.budget_limit_usd,
         role_guide,
         triggers,
+        scheduled_guide,
         context_path,
         if member.kind == "assistant" {
             "请现在开始工作；只有出现需要向用户汇报或需要用户行动的内容时，才给出简洁自然语言的最终回复，否则直接结束且不要输出任何文字。"
+        } else if items.iter().any(|i| i.trigger_type == "scheduled") {
+            "请现在开始工作。本次由定时任务触发：若没有发现需要处理或汇报的新变化，直接结束且不要输出任何文字；如有变化，按岗位职责处理并按把关规则汇报或发起决策/审批。"
         } else {
             "请现在开始工作，完成后给出简洁自然语言的最终回复。"
         }
@@ -483,6 +641,8 @@ fn build_prompt(project: &Project, member: &Member, items: &[InboxItem], context
     let out_dir = project.output_dir_name();
     let closing = if member.kind == "assistant" {
         "请完成本轮该做的事；只有出现需要向用户汇报或需要用户行动的内容时，才给出简洁自然语言的最终回复，否则直接结束且不要输出任何文字（空输出不会展示给用户）。"
+    } else if items.iter().any(|i| i.trigger_type == "scheduled") {
+        "本次由定时任务触发：请完成检查与处理；若没有发现需要处理或汇报的新变化，直接结束且不要输出任何文字（不要向频道或用户发送消息）；如有变化，按岗位职责处理并按把关规则汇报或发起决策/审批。"
     } else {
         "请完成本轮该做的事，最后给出简洁自然语言的结论或回复（你最后的文字会同步给用户/相关会话）。"
     };
@@ -1080,6 +1240,87 @@ fn has_user_facing_trigger(items: &[InboxItem]) -> bool {
         .any(|i| USER_FACING_TRIGGERS.contains(&i.trigger_type.as_str()))
 }
 
+fn is_scheduled_only(items: &[InboxItem]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|i| i.trigger_type == "scheduled")
+}
+
+/// 定时任务轮次中，成员若只输出“无变化 / 一切正常”之类的简短结论，不应发到团队频道。
+pub(crate) fn is_scheduled_idle_output(output: &str) -> bool {
+    let raw = output.trim();
+    if raw.is_empty() || raw.chars().count() > 60 {
+        return false;
+    }
+    let trimmed = raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '。' | '，' | ',' | '；' | ';' | '！' | '!' | '：' | ':'
+            )
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    const IDLE_PHRASES: &[&str] = &[
+        "无变化",
+        "无新变化",
+        "暂无变化",
+        "暂无新变化",
+        "没有新变化",
+        "没有变化",
+        "未发现新变化",
+        "未发现新情况",
+        "一切正常",
+        "无需处理",
+        "无新增",
+        "暂无新增",
+        "没有新增",
+        "没有需要处理",
+        "无新增需要处理",
+        "没有新增需要处理",
+    ];
+    if IDLE_PHRASES.contains(&trimmed) {
+        return true;
+    }
+    let mut rest = trimmed;
+    for prefix in [
+        "巡检结果",
+        "检查结果",
+        "本次巡检",
+        "本轮巡检",
+        "定时巡检",
+        "定时任务",
+        "巡检",
+    ] {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '：' | ':' | ',' | '，' | '—' | '-')
+            });
+            break;
+        }
+    }
+    fn trim_tail(tail: &str) -> &str {
+        tail.trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '。' | '，' | ',' | '；' | ';' | '！' | '!' | '：' | ':')
+        })
+    }
+    for phrase in IDLE_PHRASES {
+        if let Some(tail) = rest.strip_prefix(phrase) {
+            let tail = trim_tail(tail);
+            if tail.is_empty()
+                || ((tail.starts_with('（') && tail.ends_with('）'))
+                    || (tail.starts_with('(') && tail.ends_with(')')))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 判断助理本轮最终输出是否只是「内部进展已归档 / 本轮无需你操作 / 保持静默」类占位话术。
 ///
 /// 仅在没有用户直接触发的轮次中生效（成员汇报、成员私聊、member_error、阻塞等内部事件），
@@ -1178,6 +1419,24 @@ async fn deliver_final_output(
         }
         return;
     }
+    if is_scheduled_only(items)
+        && (is_silent_placeholder_output(items, output) || is_scheduled_idle_output(output))
+    {
+        let _ = collab::emit_event(
+            state,
+            Some(&project.id),
+            Some(&member.id),
+            "member.scheduled_output_suppressed",
+            &format!("{} 本轮定时检查无新变化，回复已抑制", member.name),
+            json!({
+                "preview": truncate(output.trim(), 120),
+                "output_chars": output.trim().chars().count(),
+                "triggers": items.iter().map(|i| i.trigger_type.clone()).collect::<Vec<_>>(),
+            }),
+        )
+        .await;
+        return;
+    }
     let posted: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages WHERE project_id = ? AND sender_member_id = ? AND created_at >= ?",
     )
@@ -1230,9 +1489,202 @@ async fn deliver_final_output(
 
 #[cfg(test)]
 mod tests {
-    use super::is_silent_placeholder_output;
-    use crate::models::InboxItem;
+    use super::{
+        is_scheduled_idle_output, is_silent_placeholder_output, recover_orphaned_turns,
+    };
+    use crate::models::{now, InboxItem};
+    use crate::state::AppState;
     use serde_json::json;
+    use std::path::PathBuf;
+
+    struct TestEnv {
+        state: AppState,
+        dir: PathBuf,
+    }
+
+    impl Drop for TestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn test_env() -> TestEnv {
+        let dir = std::env::temp_dir().join(format!(
+            "domo_scheduler_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = crate::db::init_pool(&dir.join("test.sqlite")).await.unwrap();
+        crate::db::migrate(&db).await.unwrap();
+        let (tx, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new(db, dir.clone(), "http://127.0.0.1:0".into(), tx);
+        TestEnv { state, dir }
+    }
+
+    async fn insert_project(state: &AppState, id: &str, status: &str) {
+        let ts = now();
+        sqlx::query(
+            "INSERT INTO projects (id, name, goal, background, expected_outcome, constraints, workspace_path, output_dir, status, delivery_submitted, team_id, team_name, team_revision, team_snapshot, guardrails, budget_limit_usd, budget_used_usd, created_at, updated_at, last_activity_at) VALUES (?, ?, '', '', '', '', 'C:/tmp/domo-test-ws', 'output', ?, 0, 't1', '测试团队', 1, '{}', '', 0, 0, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(status)
+        .bind(&ts)
+        .bind(&ts)
+        .bind(&ts)
+        .execute(state.db())
+        .await
+        .unwrap();
+    }
+
+    async fn insert_member(
+        state: &AppState,
+        id: &str,
+        project_id: &str,
+        status: &str,
+        current_work: &str,
+        depth: i64,
+    ) {
+        let ts = now();
+        sqlx::query(
+            "INSERT INTO project_members (id, project_id, team_role_id, role_key, kind, name, title, description, responsibilities, working_style, agent_profile_id, model, skills, mcp, knowledge, status, current_work, session_id, token, sort_order, last_active_at, created_at, current_depth) VALUES (?, ?, NULL, 'role', 'role', ?, '角色', '', '', '', NULL, '', '[]', '[]', '', ?, ?, NULL, ?, 1, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(project_id)
+        .bind(id)
+        .bind(status)
+        .bind(current_work)
+        .bind(format!("tok_{id}"))
+        .bind(&ts)
+        .bind(&ts)
+        .bind(depth)
+        .execute(state.db())
+        .await
+        .unwrap();
+    }
+
+    async fn insert_inbox(state: &AppState, id: &str, project_id: &str, member_id: &str, status: &str) {
+        sqlx::query(
+            "INSERT INTO inbox (id, project_id, member_id, trigger_type, payload, status, depth, created_at) VALUES (?, ?, ?, 'mention', '{}', ?, 1, ?)",
+        )
+        .bind(id)
+        .bind(project_id)
+        .bind(member_id)
+        .bind(status)
+        .bind(now())
+        .execute(state.db())
+        .await
+        .unwrap();
+    }
+
+    async fn inbox_status(state: &AppState, id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM inbox WHERE id = ?")
+            .bind(id)
+            .fetch_one(state.db())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recovers_orphaned_working_members_and_processing_inbox() {
+        let env = test_env().await;
+        insert_project(&env.state, "p1", "active").await;
+        insert_project(&env.state, "p2", "archived").await;
+        insert_member(&env.state, "m1", "p1", "working", "触发摘要", 3).await;
+        insert_member(&env.state, "m2", "p1", "stopped", "", 0).await;
+        insert_member(&env.state, "m3", "p1", "paused", "", 0).await;
+        insert_member(&env.state, "m4", "p2", "working", "触发摘要", 2).await;
+
+        insert_inbox(&env.state, "i1", "p1", "m1", "processing").await;
+        insert_inbox(&env.state, "i2", "p1", "m2", "processing").await;
+        insert_inbox(&env.state, "i3", "p1", "m3", "processing").await;
+        insert_inbox(&env.state, "i4", "p2", "m4", "processing").await;
+        insert_inbox(&env.state, "i5", "p1", "m1", "pending").await;
+
+        recover_orphaned_turns(&env.state).await.unwrap();
+
+        let m1: (String, String, i64) = sqlx::query_as(
+            "SELECT status, current_work, current_depth FROM project_members WHERE id = 'm1'",
+        )
+        .fetch_one(env.state.db())
+        .await
+        .unwrap();
+        assert_eq!(m1, ("idle".to_string(), String::new(), 0));
+        let m2_status: String =
+            sqlx::query_scalar("SELECT status FROM project_members WHERE id = 'm2'")
+                .fetch_one(env.state.db())
+                .await
+                .unwrap();
+        assert_eq!(m2_status, "stopped");
+        let m3_status: String =
+            sqlx::query_scalar("SELECT status FROM project_members WHERE id = 'm3'")
+                .fetch_one(env.state.db())
+                .await
+                .unwrap();
+        assert_eq!(m3_status, "paused");
+        let m4_status: String =
+            sqlx::query_scalar("SELECT status FROM project_members WHERE id = 'm4'")
+                .fetch_one(env.state.db())
+                .await
+                .unwrap();
+        assert_eq!(m4_status, "idle");
+
+        assert_eq!(inbox_status(&env.state, "i1").await, "pending");
+        assert_eq!(inbox_status(&env.state, "i2").await, "cancelled");
+        assert_eq!(inbox_status(&env.state, "i3").await, "pending");
+        assert_eq!(inbox_status(&env.state, "i4").await, "cancelled");
+        assert_eq!(inbox_status(&env.state, "i5").await, "pending");
+
+        let recovered_event: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE member_id = 'm1' AND event_type = 'member.turn_recovered'",
+        )
+        .fetch_one(env.state.db())
+        .await
+        .unwrap();
+        assert_eq!(recovered_event, 1);
+
+        // 幂等：再次调用不会重复写入恢复事件。
+        recover_orphaned_turns(&env.state).await.unwrap();
+        let recovered_event: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE member_id = 'm1' AND event_type = 'member.turn_recovered'",
+        )
+        .fetch_one(env.state.db())
+        .await
+        .unwrap();
+        assert_eq!(recovered_event, 1);
+    }
+
+    #[tokio::test]
+    async fn keeps_live_running_member_untouched() {
+        let env = test_env().await;
+        insert_project(&env.state, "p1", "active").await;
+        insert_member(&env.state, "m1", "p1", "working", "正在执行", 1).await;
+        insert_inbox(&env.state, "i1", "p1", "m1", "processing").await;
+        env.state
+            .inner
+            .running_members
+            .lock()
+            .insert("m1".to_string(), "p1".to_string());
+
+        recover_orphaned_turns(&env.state).await.unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM project_members WHERE id = 'm1'")
+                .fetch_one(env.state.db())
+                .await
+                .unwrap();
+        assert_eq!(status, "working");
+        assert_eq!(inbox_status(&env.state, "i1").await, "processing");
+
+        env.state.inner.running_members.lock().remove("m1");
+        recover_orphaned_turns(&env.state).await.unwrap();
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM project_members WHERE id = 'm1'")
+                .fetch_one(env.state.db())
+                .await
+                .unwrap();
+        assert_eq!(status, "idle");
+        assert_eq!(inbox_status(&env.state, "i1").await, "pending");
+    }
 
     fn item(trigger_type: &str) -> InboxItem {
         InboxItem {
@@ -1287,6 +1739,31 @@ mod tests {
                 !is_silent_placeholder_output(&items, "（内部进展已归档，本轮无需你操作。）"),
                 "用户触发轮次不应抑制: {trigger}"
             );
+        }
+    }
+
+    #[test]
+    fn detects_scheduled_idle_outputs() {
+        for text in [
+            "无变化",
+            "本轮巡检无变化。",
+            "巡检结果：暂无新变化",
+            "检查结果：一切正常（无新 issue/PR）",
+            "无新增需要处理",
+            "无需处理。",
+        ] {
+            assert!(is_scheduled_idle_output(text), "应视为无变化: {text}");
+        }
+    }
+
+    #[test]
+    fn keeps_scheduled_actionable_outputs() {
+        for text in [
+            "发现新 issue #12：登录页崩溃，已请求研发处理。",
+            "本轮巡检：无变化，但发现一个高优先级安全风险需要你确认。",
+            "需要你拍板：是否在 issue #8 下回复并关闭？",
+        ] {
+            assert!(!is_scheduled_idle_output(text), "不应视为无变化: {text}");
         }
     }
 }

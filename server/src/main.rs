@@ -10,6 +10,7 @@ mod http_client;
 mod mcp;
 mod models;
 mod requirement_handoff;
+mod schedule;
 mod scheduler;
 mod state;
 
@@ -81,6 +82,9 @@ async fn main() -> Result<()> {
 
     let (events_tx, _) = tokio::sync::broadcast::channel::<String>(512);
     let state = AppState::new(db, data_dir.clone(), base_url.clone(), events_tx);
+    if let Err(error) = scheduler::recover_orphaned_turns(&state).await {
+        tracing::warn!("恢复中断的成员轮次失败: {error:#}");
+    }
     scheduler::start(state.clone());
     // 页面/服务已就绪后再在后台异步扫描并探测本机 Agent，不阻塞启动。
     tokio::spawn({

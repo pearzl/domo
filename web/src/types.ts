@@ -180,6 +180,24 @@ export interface Member {
   created_at: string;
 }
 
+export type ScheduleType = 'interval' | 'daily';
+
+export interface Schedule {
+  id: string;
+  project_id: string;
+  member_id: string;
+  name: string;
+  prompt: string;
+  schedule_type: ScheduleType | string;
+  interval_minutes: number;
+  daily_time: string;
+  enabled: boolean;
+  next_run_at: string;
+  last_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export type ConversationKind = 'assistant' | 'channel' | 'thread' | 'dm';
 
 export interface Conversation {
@@ -320,6 +338,7 @@ export interface ProjectBundle {
   decisions: Decision[];
   memories: Memory[];
   events: EventItem[];
+  schedules: Schedule[];
   usage: UsageSummary;
 }
 
@@ -331,7 +350,7 @@ export interface SseEvent {
 }
 
 export interface WorkspaceTab {
-  key: 'team' | 'plan' | 'artifacts' | 'discussions' | 'decisions' | 'memories' | 'activity';
+  key: 'team' | 'plan' | 'schedules' | 'artifacts' | 'discussions' | 'decisions' | 'memories' | 'activity';
 }
 
 /* ------------------------------- 全局助理 Domo ------------------------------- */

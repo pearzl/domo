@@ -537,6 +537,23 @@ pub struct PriceRule {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct Schedule {
+    pub id: String,
+    pub project_id: String,
+    pub member_id: String,
+    pub name: String,
+    pub prompt: String,
+    pub schedule_type: String,
+    pub interval_minutes: i64,
+    pub daily_time: String,
+    pub enabled: bool,
+    pub next_run_at: String,
+    pub last_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InboxItem {
     pub id: String,

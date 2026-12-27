@@ -22,6 +22,7 @@ mod memories;
 mod project_items;
 mod projects;
 mod quotas;
+mod schedules;
 mod teams;
 mod usage;
 
@@ -188,6 +189,19 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/projects/{id}/memories/{mid}",
             patch(project_items::update_project_memory),
+        )
+        // Scheduled triggers
+        .route(
+            "/api/projects/{id}/schedules",
+            get(schedules::list_schedules).post(schedules::create_schedule),
+        )
+        .route(
+            "/api/projects/{id}/schedules/{sid}",
+            patch(schedules::update_schedule).delete(schedules::delete_schedule),
+        )
+        .route(
+            "/api/projects/{id}/schedules/{sid}/run",
+            post(schedules::run_schedule_now),
         )
         // Internal member API (Bearer member token)
         .route("/api/member/state", get(member::member_state))

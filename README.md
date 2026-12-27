@@ -101,6 +101,16 @@ git config core.hooksPath .githooks
 5. 在助理对话里直接提修改意见，助理会记录约束/偏好并安排对应角色迭代；「计划」页可手动增改工作项；「讨论」页可发起话题、@成员或私聊沟通。
 6. 全部工作项完成后提交交付汇总（含产物清单、测试情况、待确认事项、预算）。
 
+## 定时任务
+
+在项目工作台的「定时」页可以为任意成员（如运维 / 运营角色，或团队助理）配置定时触发：
+
+- 支持「按间隔重复」（如每 60 分钟）与「每日固定时间」（按本机时区，如每天 09:00），支持启用/停用、编辑、删除与「立即执行」。
+- 到点后 scheduler 会向目标成员投递一条 `scheduled` 触发；成员按自己的岗位职责、岗位知识、配置的 Skills / MCP 以及 Agent 自带工具完成检查与处理。GitHub issue/PR 等外部操作不内置于 DOMO，由成员的 Skill / MCP / Agent 能力完成。
+- 定时轮次默认要求「无新变化则保持静默」：没有需要处理或汇报的内容时，成员不发送消息、最终回复留空（服务端也会抑制“无变化/一切正常”类简短占位输出）；需要用户拍板或涉及对外副作用时仍按项目把关规则发起决策/审批。
+- 项目暂停/归档或成员暂停/停止时，到期任务不会触发；恢复后会补触发一次。定时功能依赖本机 DOMO 服务保持运行。
+- 接口：`GET/POST /api/projects/{id}/schedules`、`PATCH/DELETE /api/projects/{id}/schedules/{sid}`、`POST /api/projects/{id}/schedules/{sid}/run`。
+
 ## 功能一览
 
 - **Agent 接入**：内置常见 Agent 自动发现与握手检测、ACP 协议适配、Codex CLI 适配器、协议/模型配置、自定义 `*-acp` 与 `DOMO_EXTRA_AGENTS` 扩展。
@@ -110,6 +120,7 @@ git config core.hooksPath .githooks
 - **协作**：团队频道、话题（thread）、成员私聊、@提及与触发链；每个成员有独立的 inbox 与暂停/停止状态。
 - **协作 MCP 工具集 `domo_collab`**：`domo_list_state`、`domo_send_message`、`domo_start_thread`、`domo_reply`、`domo_dm`、`domo_share_artifact`、`domo_update_work_item`、`domo_request_decision`、`domo_request_approval`、`domo_post_report`、`domo_update_memory`。
 - **计划 / 产物 / 决策 / 记忆 / 活动**：工作项由用户和 Agent 共同维护；产物带版本与内容预览，可写入真实工作区文件；决策与审批卡片支持选项与自定义回复；记忆分为项目 / 团队 / 用户范围；活动流展示事件、成员轮次与文件变更。
+- **定时任务**：按间隔或每日固定时间自动触发指定成员执行检查/处理（如运维角色定期巡检 GitHub issue/PR），支持立即执行、启停与编辑；无变化时保持静默，外部操作交由成员的 Skills / MCP / Agent 完成。
 - **实时与用量**：SSE 推送实时刷新；记录 token 估算与费用；预算达到上限时自动生成审批卡片（追加预算并继续 / 暂停等待）。
 - **内置 MCP stdio 服务**：`domo-server mcp-stdio`（协作工具集，供项目成员调用成员内部 API）与 `domo-server global-mcp-stdio`（全局工具集，供 Domo 查看/操作团队配置）。
 - **Domo 全局助理**：拟人化个人助理，独立于团队；支持语音/文字对话、查看全部团队角色配置并通过真实工具修改、整理项目草稿并带入新建项目表单、语音填写新建项目。

@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -160,6 +160,14 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "domo_messages",
         &["id", "role", "content", "draft", "meta", "created_at"],
     ),
+    (
+        "schedules",
+        &[
+            "id", "project_id", "member_id", "name", "prompt", "schedule_type",
+            "interval_minutes", "daily_time", "enabled", "next_run_at", "last_run_at",
+            "created_at", "updated_at",
+        ],
+    ),
 ];
 
 /// 在打开/写入任何数据前，以只读方式校验既有数据库是否与当前版本兼容。
@@ -215,12 +223,16 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             ));
         }
         let existing_set: HashSet<&str> = existing.iter().map(String::as_str).collect();
-        let migratable_new_tables: &[&str] = &["quotas", "price_rules"];
+        // 旧版本允许缺少后续版本新增、并由 migrate 自动创建的表。
         let missing_tables: Vec<&str> = REQUIRED_SCHEMA
             .iter()
             .map(|(table, _)| *table)
             .filter(|table| !existing_set.contains(table))
-            .filter(|table| !(version < 4 && migratable_new_tables.contains(table)))
+            .filter(|table| {
+                let migratable = (version < 4 && matches!(*table, "quotas" | "price_rules"))
+                    || (version < 8 && *table == "schedules");
+                !migratable
+            })
             .collect();
         if !missing_tables.is_empty() {
             return Err(anyhow!(
@@ -622,6 +634,24 @@ CREATE TABLE IF NOT EXISTS domo_messages (
   meta TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '',
+  schedule_type TEXT NOT NULL DEFAULT 'interval',
+  interval_minutes INTEGER NOT NULL DEFAULT 60,
+  daily_time TEXT NOT NULL DEFAULT '09:00',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_run_at TEXT NOT NULL,
+  last_run_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);
 "#;
     sqlx::raw_sql(schema).execute(pool).await?;
     // 兼容旧数据库：agent_profiles 早期没有 protocol 列
