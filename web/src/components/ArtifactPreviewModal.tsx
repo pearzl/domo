@@ -68,9 +68,26 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
   const kindMeta = artifactKindMeta(kind);
   const updateTime = fallback?.updated_at;
   const rawUrl = artifactRawUrl(projectId, artifactId) + (mediaAttempt > 0 ? `?retry=${mediaAttempt}` : '');
+  const tooLarge =
+    data?.too_large === true || (typeof content === 'string' && content.includes('文件较大'));
   const unsupportedContent =
     typeof content === 'string' &&
-    (content.includes('二进制文件') || content.includes('文件较大') || content.includes('非文本文件'));
+    (content.includes('二进制文件') || content.includes('非文本文件'));
+  const sizeBytes =
+    typeof data?.size_bytes === 'number' && Number.isFinite(data.size_bytes) ? data.size_bytes : null;
+
+  const formatByteSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+  // 视频默认静音（仍不自动播放）；同时写入属性以满足默认静音约束。
+  const bindVideoRef = useCallback((el: HTMLVideoElement | null) => {
+    if (el) {
+      el.muted = true;
+      el.setAttribute('muted', '');
+    }
+  }, []);
 
   const handleCopyPath = async () => {
     if (!path) return;
@@ -213,7 +230,9 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
                 className="artifact-video"
                 src={rawUrl}
                 controls
+                muted
                 preload="metadata"
+                ref={bindVideoRef}
                 onLoadedMetadata={() => setMediaLoading(false)}
                 onCanPlay={() => setMediaLoading(false)}
                 onError={() => {
@@ -232,6 +251,23 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
               ) : null}
             </>
           )}
+        </div>
+      ) : tooLarge ? (
+        <div className="artifact-stage artifact-stage-center">
+          <div className="artifact-empty">
+            <div className="artifact-empty-icon">
+              <Icon name="file" size={24} />
+            </div>
+            <div className="artifact-empty-title">文件较大，暂不支持在线预览</div>
+            <div className="artifact-empty-hint">
+              文件较大，请在本地工作区打开：<code>{path || '（未关联工作区文件）'}</code>
+            </div>
+            {sizeBytes !== null ? (
+              <div className="muted small">
+                文件大小约 {formatByteSize(sizeBytes)}（{sizeBytes.toLocaleString('en-US')} 字节）
+              </div>
+            ) : null}
+          </div>
         </div>
       ) : (html || markdown) && hasContent && mode === 'preview' ? (
         html ? (
@@ -277,7 +313,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
                 '该产物可能是二进制文件或外部资源，请在工作区中查看。'
               )}
             </div>
-            {typeof content === 'string' && content.length > 0 ? (
+            {!tooLarge && typeof content === 'string' && content.length > 0 ? (
               <div className="muted small">内容大小约 {formatSize(content.length)}</div>
             ) : null}
           </div>

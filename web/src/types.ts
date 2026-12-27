@@ -279,6 +279,8 @@ export interface ArtifactContent {
   kind: string;
   path?: string | null;
   content?: string | null;
+  size_bytes?: number | null;
+  too_large?: boolean;
   version: number;
 }
 

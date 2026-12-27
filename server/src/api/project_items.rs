@@ -6,7 +6,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
-    cancel_member_token, infer_artifact_kind, ok, read_artifact_body, truncate_chars, ApiError,
+    cancel_member_token, infer_artifact_kind, ok, read_artifact_body_checked, truncate_chars,
+    ApiError,
     ApiResult,
 };
 use crate::collab::{self, NewMessage};
@@ -505,7 +506,9 @@ pub async fn artifact_content(
     State(state): State<AppState>,
     Path((id, aid)): Path<(String, String)>,
 ) -> ApiResult {
-    let project = collab::get_project(&state, &id).await?;
+    let project = collab::get_project(&state, &id)
+        .await
+        .map_err(|_| ApiError::not_found("项目不存在"))?;
     let artifact = sqlx::query_as::<_, Artifact>(
         "SELECT * FROM artifacts WHERE id = ? AND project_id = ?",
     )
@@ -514,13 +517,15 @@ pub async fn artifact_content(
     .fetch_optional(state.db())
     .await?
     .ok_or_else(|| ApiError::not_found("产物不存在"))?;
-    let content = read_artifact_body(&state, &artifact, &project).await;
+    let body = read_artifact_body_checked(&state, &artifact, &project).await?;
     ok(json!({
         "id": artifact.id,
         "title": artifact.title,
         "kind": artifact.kind,
         "path": artifact.path,
-        "content": content,
+        "content": body.content,
+        "size_bytes": body.size_bytes,
+        "too_large": body.too_large,
         "version": artifact.version
     }))
 }

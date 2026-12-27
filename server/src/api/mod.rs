@@ -422,25 +422,75 @@ pub fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
     .to_string()
 }
 
-pub async fn read_artifact_body(_state: &AppState, artifact: &Artifact, project: &Project) -> String {
-    if let Some(path) = &artifact.path {
-        if let Ok(clean) = collab::sanitize_relative_path(path) {
-            let full = std::path::PathBuf::from(&project.workspace_path).join(clean);
-            if let Ok(bytes) = std::fs::read(&full) {
+/// 产物文件缺失/被移动时统一使用的中文提示（与 artifact-preview-spec §3 对齐）。
+pub const ARTIFACT_MISSING_MESSAGE: &str = "产物文件不存在（可能已移动或删除）";
+
+/// 读取产物文本内容的结构化结果：保留旧的可读文本，同时给出大文件/真实字节数元信息。
+pub struct ArtifactBody {
+    pub content: String,
+    pub too_large: bool,
+    pub size_bytes: Option<u64>,
+}
+
+/// 读取产物内容；当产物关联了工作区路径但文件不存在/不可读时返回 404 中文错误，
+/// 不再用 `[暂无内容]` 占位掩盖缺失文件。
+pub async fn read_artifact_body_checked(
+    _state: &AppState,
+    artifact: &Artifact,
+    project: &Project,
+) -> Result<ArtifactBody, ApiError> {
+    if let Some(path) = artifact
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let clean = collab::sanitize_relative_path(path)
+            .map_err(|_| ApiError::bad("非法的产物路径"))?;
+        let full = std::path::PathBuf::from(&project.workspace_path).join(clean);
+        match std::fs::read(&full) {
+            Ok(bytes) => {
+                let size = bytes.len() as u64;
                 if bytes.len() > 400_000 {
-                    return format!("[文件较大（{} 字节），请在本地工作区打开：{}]", bytes.len(), full.display());
+                    return Ok(ArtifactBody {
+                        content: format!(
+                            "[文件较大（{} 字节），请在本地工作区打开：{}]",
+                            size,
+                            full.display()
+                        ),
+                        too_large: true,
+                        size_bytes: Some(size),
+                    });
                 }
-                return match String::from_utf8(bytes) {
+                let content = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(_) => "[二进制文件，请在本地工作区打开查看]".to_string(),
                 };
+                return Ok(ArtifactBody {
+                    content,
+                    too_large: false,
+                    size_bytes: Some(size),
+                });
             }
+            Err(_) => return Err(ApiError::not_found(ARTIFACT_MISSING_MESSAGE)),
         }
     }
-    artifact
-        .content
-        .clone()
-        .unwrap_or_else(|| "[暂无内容]".to_string())
+    Ok(ArtifactBody {
+        content: artifact
+            .content
+            .clone()
+            .unwrap_or_else(|| "[暂无内容]".to_string()),
+        too_large: false,
+        size_bytes: None,
+    })
+}
+
+/// 兼容旧调用方（成员详情等）的字符串读取；缺失文件返回统一中文提示。
+pub async fn read_artifact_body(state: &AppState, artifact: &Artifact, project: &Project) -> String {
+    match read_artifact_body_checked(state, artifact, project).await {
+        Ok(body) => body.content,
+        Err(err) => err.message,
+    }
 }
 
 #[allow(dead_code)]

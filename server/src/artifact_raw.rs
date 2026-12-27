@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 use axum::body::Body;
 use axum::extract::{Path as AxPath, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
-    X_CONTENT_TYPE_OPTIONS,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::api::ApiError;
+use crate::api::{ApiError, ARTIFACT_MISSING_MESSAGE};
 use crate::collab;
 use crate::models::Artifact;
 use crate::state::AppState;
@@ -87,7 +87,9 @@ pub async fn artifact_raw(
     AxPath((id, aid)): AxPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let project = collab::get_project(&state, &id).await?;
+    let project = collab::get_project(&state, &id)
+        .await
+        .map_err(|_| ApiError::not_found("项目不存在"))?;
     let artifact = sqlx::query_as::<_, Artifact>(
         "SELECT * FROM artifacts WHERE id = ? AND project_id = ?",
     )
@@ -112,7 +114,7 @@ pub async fn artifact_raw(
     let target = workspace_abs.join(&clean);
     let target_abs: PathBuf = tokio::fs::canonicalize(&target)
         .await
-        .map_err(|_| ApiError::not_found("产物文件不存在或不可读，请确认文件仍在项目工作区内"))?;
+        .map_err(|_| ApiError::not_found(ARTIFACT_MISSING_MESSAGE))?;
     if !target_abs.starts_with(&workspace_abs) {
         return Err(ApiError {
             status: StatusCode::FORBIDDEN,
@@ -121,7 +123,7 @@ pub async fn artifact_raw(
     }
     let meta = tokio::fs::metadata(&target_abs)
         .await
-        .map_err(|_| ApiError::not_found("产物文件不存在或不可读，请确认文件仍在项目工作区内"))?;
+        .map_err(|_| ApiError::not_found(ARTIFACT_MISSING_MESSAGE))?;
     if !meta.is_file() {
         return Err(ApiError::bad("产物路径不是可读取的文件"));
     }
@@ -162,6 +164,7 @@ pub async fn artifact_raw(
     let mut builder = Response::builder()
         .status(status)
         .header(CONTENT_TYPE, mime)
+        .header(CONTENT_DISPOSITION, "inline")
         .header(ACCEPT_RANGES, "bytes")
         .header(CACHE_CONTROL, "no-store")
         .header(X_CONTENT_TYPE_OPTIONS, "nosniff")
@@ -177,7 +180,7 @@ pub async fn artifact_raw(
 
     let mut file = tokio::fs::File::open(&target_abs)
         .await
-        .map_err(|_| ApiError::not_found("产物文件不存在或不可读"))?;
+        .map_err(|_| ApiError::not_found(ARTIFACT_MISSING_MESSAGE))?;
     if start > 0 {
         file.seek(SeekFrom::Start(start))
             .await
