@@ -298,6 +298,7 @@ export const DISPLAY_STATUS: Record<string, ToneMeta> = {
   waiting_user: { label: '等待你拍板', tone: 'warn' },
   paused: { label: '已暂停', tone: 'muted' },
   delivered: { label: '已交付待验收', tone: 'violet' },
+  accepted: { label: '已验收', tone: 'ok' },
   archived: { label: '已归档', tone: 'neutral' },
 };
 
@@ -306,6 +307,7 @@ export function displayStatusOf(project: Partial<ProjectCard> | null | undefined
   if (project.display_status) return project.display_status;
   if (project.status === 'archived') return 'archived';
   if (project.status === 'paused') return 'paused';
+  if (project.accepted_at) return 'accepted';
   if ((project as { delivery_submitted?: boolean }).delivery_submitted) return 'delivered';
   return 'active';
 }
@@ -318,8 +320,6 @@ export function displayStatusMeta(status?: string | null): ToneMeta {
 export const MEMBER_STATUS: Record<string, ToneMeta> = {
   idle: { label: '待命', tone: 'neutral' },
   working: { label: '工作中', tone: 'info' },
-  assigned: { label: '推进中', tone: 'info' },
-  waiting_user: { label: '等待你处理', tone: 'warn' },
   paused: { label: '已暂停', tone: 'warn' },
   stopped: { label: '已停止', tone: 'danger' },
 };
@@ -333,7 +333,7 @@ export const WORK_STATUS_ORDER = ['todo', 'in_progress', 'blocked', 'done', 'can
 export const WORK_STATUS: Record<string, ToneMeta> = {
   todo: { label: '待办', tone: 'muted' },
   in_progress: { label: '进行中', tone: 'info' },
-  blocked: { label: '阻塞/等待', tone: 'warn' },
+  blocked: { label: '阻塞', tone: 'warn' },
   done: { label: '已完成', tone: 'ok' },
   cancelled: { label: '已取消', tone: 'neutral' },
 };

@@ -338,20 +338,27 @@ function ProjectCardView({ project: p, archived }: { project: ProjectCard; archi
 
       <div className="project-card-foot">
         <div className="project-card-flags">
+          {status === 'delivered' ? (
+            <Chip tone="violet" dot>
+              待你验收
+            </Chip>
+          ) : null}
           {openDecisions > 0 ? (
             <Chip tone="warn" dot>
               等待你拍板 {openDecisions} 项
             </Chip>
           ) : null}
-          {pendingInbox > 0 ? (
+          {pendingInbox > 0 && status !== 'delivered' ? (
             <Chip tone="info" dot>
               待处理 {pendingInbox} 项
             </Chip>
           ) : null}
-          {openDecisions === 0 && pendingInbox === 0 ? <Chip tone="neutral">暂无待办提醒</Chip> : null}
+          {openDecisions === 0 && pendingInbox === 0 && status !== 'delivered' ? (
+            <Chip tone="neutral">暂无待办提醒</Chip>
+          ) : null}
         </div>
         <span className="project-open-link">
-          进入工作台 <Icon name="arrow-right" size={14} />
+          {status === 'delivered' ? '进入验收' : '进入工作台'} <Icon name="arrow-right" size={14} />
         </span>
       </div>
     </article>

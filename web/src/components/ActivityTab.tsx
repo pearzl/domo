@@ -22,6 +22,9 @@ export interface ActivityTabProps {
   project: ProjectCard;
   usage: UsageSummary;
   events: EventItem[];
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void | Promise<void>;
 }
 
 const FILTERS: Array<{ key: EventFilter; label: string }> = [
@@ -30,7 +33,14 @@ const FILTERS: Array<{ key: EventFilter; label: string }> = [
   { key: 'abnormal', label: '仅异常' },
 ];
 
-export function ActivityTab({ project, usage, events }: ActivityTabProps) {
+export function ActivityTab({
+  project,
+  usage,
+  events,
+  hasMore = false,
+  loadingMore = false,
+  onLoadMore,
+}: ActivityTabProps) {
   const toast = useToast();
   const [copiedPath, setCopiedPath] = useState(false);
   const [filter, setFilter] = useState<EventFilter>('all');
@@ -217,6 +227,18 @@ export function ActivityTab({ project, usage, events }: ActivityTabProps) {
             ))}
           </ol>
         )}
+        {hasMore && onLoadMore ? (
+          <div className="activity-load-more">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={loadingMore}
+              onClick={() => void onLoadMore()}
+            >
+              {loadingMore ? '正在加载…' : '加载更早活动'}
+            </button>
+          </div>
+        ) : null}
       </section>
     </div>
   );

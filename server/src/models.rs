@@ -172,6 +172,7 @@ pub struct Project {
     pub output_dir: String,
     pub status: String,
     pub delivery_submitted: bool,
+    pub accepted_at: Option<String>,
     pub team_id: String,
     pub team_name: String,
     pub team_revision: i64,
@@ -202,6 +203,7 @@ impl FromRow<'_, SqliteRow> for Project {
                 .unwrap_or_else(default_output_dir),
             status: row.try_get("status")?,
             delivery_submitted: row.try_get("delivery_submitted")?,
+            accepted_at: row.try_get("accepted_at")?,
             team_id: row.try_get("team_id")?,
             team_name: row.try_get("team_name")?,
             team_revision: row.try_get("team_revision")?,
@@ -213,6 +215,12 @@ impl FromRow<'_, SqliteRow> for Project {
             updated_at: row.try_get("updated_at")?,
             last_activity_at: row.try_get("last_activity_at")?,
         })
+    }
+}
+
+impl Member {
+    pub fn is_assistant(&self) -> bool {
+        self.kind == crate::contracts::RoleKind::Assistant.as_str()
     }
 }
 
@@ -346,9 +354,6 @@ pub struct WorkItem {
     pub owner_member_id: Option<String>,
     pub priority: String,
     pub note: String,
-    /// 等待/阻塞对象：'' | user（需要用户处理）| team（团队内部依赖）| external（外部条件）
-    #[serde(default)]
-    pub waiting_on: String,
     pub created_by: Option<String>,
     pub created_at: String,
     pub updated_at: String,

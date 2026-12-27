@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { ProjectBundle, ProjectCard, SseEvent, UsageSummary, WorkspaceTab } from '../types';
+import type { ProjectCard, WorkspaceTab } from '../types';
 import { api, errorMessage } from '../api';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
@@ -24,11 +24,14 @@ import { DecisionsTab } from '../components/DecisionsTab';
 import { MemoriesTab } from '../components/MemoriesTab';
 import { ActivityTab } from '../components/ActivityTab';
 import { ArtifactPreviewModal } from '../components/ArtifactPreviewModal';
+import { AcceptanceTab } from '../components/AcceptanceTab';
 import { SplitHandle } from '../components/SplitHandle';
 import { useWorkspaceLayout } from '../hooks/useWorkspaceLayout';
+import { useProjectWorkspace } from '../hooks/useProjectWorkspace';
 import { cx, displayStatusOf, formatDateTime, navigate, relativeTime } from '../util';
 
 const TABS: Array<{ key: WorkspaceTab['key']; label: string; icon: string }> = [
+  { key: 'acceptance', label: '验收', icon: 'check-circle' },
   { key: 'team', label: '团队', icon: 'users' },
   { key: 'plan', label: '计划', icon: 'list' },
   { key: 'schedules', label: '定时', icon: 'clock' },
@@ -39,177 +42,63 @@ const TABS: Array<{ key: WorkspaceTab['key']; label: string; icon: string }> = [
   { key: 'activity', label: '活动', icon: 'activity' },
 ];
 
-function normalizeBundle(raw: Partial<ProjectBundle> | null | undefined): ProjectBundle {
-  const p = (raw?.project || {}) as Partial<ProjectCard>;
-  const usageRaw = (raw?.usage || {}) as Partial<UsageSummary>;
-  return {
-    project: {
-      ...(p as ProjectCard),
-      id: p.id || '',
-      name: p.name || '未命名项目',
-      goal: p.goal || '',
-      background: p.background || '',
-      expected_outcome: p.expected_outcome || '',
-      constraints: p.constraints || '',
-      workspace_path: p.workspace_path || '',
-      status: p.status || 'active',
-      team_id: p.team_id || '',
-      team_name: p.team_name || '',
-      team_revision: Number(p.team_revision ?? 0),
-      guardrails: p.guardrails || '',
-      budget_limit_usd: p.budget_limit_usd == null ? null : Number(p.budget_limit_usd),
-      budget_used_usd: Number(p.budget_used_usd ?? 0),
-      created_at: p.created_at || '',
-      updated_at: p.updated_at || '',
-      last_activity_at: p.last_activity_at || p.updated_at || '',
-    },
-    latest_team_revision: Number(raw?.latest_team_revision ?? 0),
-    members: Array.isArray(raw?.members) ? raw.members : [],
-    conversations: Array.isArray(raw?.conversations) ? raw.conversations : [],
-    messages: Array.isArray(raw?.messages) ? raw.messages : [],
-    work_items: Array.isArray(raw?.work_items) ? raw.work_items : [],
-    artifacts: Array.isArray(raw?.artifacts) ? raw.artifacts : [],
-    decisions: Array.isArray(raw?.decisions) ? raw.decisions : [],
-    memories: Array.isArray(raw?.memories) ? raw.memories : [],
-    events: Array.isArray(raw?.events) ? raw.events : [],
-    schedules: Array.isArray(raw?.schedules) ? raw.schedules : [],
-    usage: {
-      total_cost_usd: Number(usageRaw.total_cost_usd ?? 0),
-      total_input_tokens: Number(usageRaw.total_input_tokens ?? 0),
-      total_output_tokens: Number(usageRaw.total_output_tokens ?? 0),
-      by_member: Array.isArray(usageRaw.by_member) ? usageRaw.by_member : [],
-    },
-  };
-}
-
 export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
   const toast = useToast();
-  const { gridRef, setGridRef, layout, hasCustomRatio, commitRightPx, nudgeRight, resetLayout } = useWorkspaceLayout();
+  const { gridRef, setGridRef, layout, hasCustomRatio, commitRightPx, nudgeRight, resetLayout } =
+    useWorkspaceLayout();
+  const {
+    skeleton,
+    loading,
+    loadError,
+    sseOnline,
+    liveActive,
+    chatMessages,
+    chatHasMore,
+    loadOlderChat,
+    workItems,
+    memories,
+    schedules,
+    events,
+    eventsHasMore,
+    messagesRevision,
+    ensureWorkItems,
+    ensureMemories,
+    ensureSchedules,
+    ensureEvents,
+    loadMoreEvents,
+    refetch,
+  } = useProjectWorkspace(projectId);
+
   const handleResetLayout = () => {
     resetLayout();
     toast('已恢复默认布局');
   };
-  const [bundle, setBundle] = useState<ProjectBundle | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+
   const [tab, setTab] = useState<WorkspaceTab['key']>('team');
   const [actionPending, setActionPending] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
-  const [sseOnline, setSseOnline] = useState(false);
-  const [liveActive, setLiveActive] = useState(false);
+  const [loadingMoreEvents, setLoadingMoreEvents] = useState(false);
+  const autoOpenedAcceptanceRef = useRef(false);
 
-  const seqRef = useRef(0);
-
-  const fetchBundle = useCallback(
-    async (silent: boolean) => {
-      const seq = ++seqRef.current;
-      try {
-        const raw = await api.get<Partial<ProjectBundle>>(`/projects/${encodeURIComponent(projectId)}/bundle`);
-        if (seq !== seqRef.current) return;
-        setBundle(normalizeBundle(raw));
-        setLoadError(null);
-      } catch (e) {
-        if (seq !== seqRef.current) return;
-        if (!silent) setLoadError(errorMessage(e));
-      } finally {
-        if (!silent) setLoading(false);
-      }
-    },
-    [projectId],
-  );
-
-  const refetch = useCallback(async () => {
-    await fetchBundle(true);
-  }, [fetchBundle]);
-
-  // 初始加载 + 定期兜底刷新
   useEffect(() => {
-    setLoading(true);
-    setBundle(null);
-    setLoadError(null);
-    setTab('team');
-    setLiveActive(false);
-    void fetchBundle(false);
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void fetchBundle(true);
-    }, 20000);
-    return () => window.clearInterval(interval);
-  }, [projectId, fetchBundle]);
-
-  // SSE：当前项目的非 live 事件防抖 250ms 刷新；live 事件用于「成员处理中」脉冲并节流刷新
-  useEffect(() => {
-    let debounceTimer: number | null = null;
-    let liveTimer: number | null = null;
-    let liveActiveTimer: number | null = null;
-    let lastLiveRefetch = 0;
-    let disposed = false;
-
-    const schedule = (delay: number) => {
-      if (debounceTimer) window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        if (!disposed) void fetchBundle(true);
-      }, delay);
-    };
-
-    let es: EventSource | null = null;
-    try {
-      es = new EventSource('/api/events');
-    } catch {
-      setSseOnline(false);
+    if (!skeleton) return;
+    const status = displayStatusOf(skeleton.project);
+    if (status === 'delivered' && !autoOpenedAcceptanceRef.current) {
+      autoOpenedAcceptanceRef.current = true;
+      setTab('acceptance');
+    } else if (tab === 'acceptance' && status !== 'delivered' && status !== 'accepted') {
+      setTab('team');
     }
-    if (!es) return;
+  }, [skeleton, tab]);
 
-    es.onopen = () => {
-      if (disposed) return;
-      setSseOnline(true);
-      // 重连后补偿可能错过的事件
-      schedule(350);
-    };
-    es.onerror = () => {
-      if (!disposed) setSseOnline(false);
-    };
-    es.onmessage = (ev) => {
-      if (disposed) return;
-      let payload: SseEvent;
-      try {
-        payload = JSON.parse(ev.data) as SseEvent;
-      } catch {
-        return;
-      }
-      if (!payload || payload.project_id == null) return;
-      if (String(payload.project_id) !== String(projectId)) return;
-
-      if (payload.kind === 'live') {
-        setLiveActive(true);
-        if (liveActiveTimer) window.clearTimeout(liveActiveTimer);
-        liveActiveTimer = window.setTimeout(() => {
-          if (!disposed) setLiveActive(false);
-        }, 12000);
-        const now = Date.now();
-        if (now - lastLiveRefetch > 1500) {
-          lastLiveRefetch = now;
-          if (liveTimer) window.clearTimeout(liveTimer);
-          liveTimer = window.setTimeout(() => {
-            liveTimer = null;
-            if (!disposed) void fetchBundle(true);
-          }, 700);
-        }
-        return;
-      }
-      schedule(250);
-    };
-
-    return () => {
-      disposed = true;
-      es?.close();
-      if (debounceTimer) window.clearTimeout(debounceTimer);
-      if (liveTimer) window.clearTimeout(liveTimer);
-      if (liveActiveTimer) window.clearTimeout(liveActiveTimer);
-    };
-  }, [projectId, fetchBundle]);
+  useEffect(() => {
+    if (tab === 'plan') void ensureWorkItems().catch(() => undefined);
+    else if (tab === 'schedules') void ensureSchedules().catch(() => undefined);
+    else if (tab === 'memories') void ensureMemories().catch(() => undefined);
+    else if (tab === 'activity') void ensureEvents().catch(() => undefined);
+  }, [tab, ensureWorkItems, ensureSchedules, ensureMemories, ensureEvents]);
 
   const runProjectAction = async (action: 'pause' | 'resume' | 'update-team') => {
     if (actionPending) return;
@@ -230,7 +119,19 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
     }
   };
 
-  if (loading) {
+  const loadMoreActivity = async () => {
+    if (loadingMoreEvents) return;
+    setLoadingMoreEvents(true);
+    try {
+      await loadMoreEvents();
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setLoadingMoreEvents(false);
+    }
+  };
+
+  if (loading && !skeleton) {
     return (
       <div className="page">
         <LoadingBlock label="正在加载项目空间…" />
@@ -238,7 +139,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
     );
   }
 
-  if (loadError || !bundle) {
+  if (loadError || !skeleton) {
     return (
       <div className="page">
         <div className="error-page card">
@@ -246,7 +147,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
             <Icon name="alert" size={26} />
           </div>
           <h2>无法打开项目</h2>
-          <ErrorBanner message={loadError || '项目数据为空'} onRetry={() => void fetchBundle(false)} />
+          <ErrorBanner message={loadError || '项目数据为空'} onRetry={() => void refetch()} />
           <button type="button" className="btn btn-secondary" onClick={() => navigate('/projects')}>
             <Icon name="arrow-left" size={15} /> 返回项目列表
           </button>
@@ -255,14 +156,19 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
     );
   }
 
-  const project = bundle.project;
+  const project = skeleton.project;
   const displayStatus = displayStatusOf(project);
   const archived = displayStatus === 'archived' || project.status === 'archived';
   const paused = displayStatus === 'paused' || project.status === 'paused';
-  const hasUpdate = bundle.latest_team_revision > (project.team_revision ?? 0);
-  const openDecisions = bundle.decisions.filter((d) => d.status !== 'resolved').length;
-  const memberCount = bundle.members.length || numOrZero(project.member_count);
-  const previewArtifact = previewId ? bundle.artifacts.find((a) => String(a.id) === String(previewId)) : undefined;
+  const showAcceptance = displayStatus === 'delivered' || displayStatus === 'accepted';
+  const visibleTabs = TABS.filter((t) => t.key !== 'acceptance' || showAcceptance);
+  const hasUpdate = skeleton.latest_team_revision > (project.team_revision ?? 0);
+  const openDecisions = skeleton.decisions.filter((d) => d.status !== 'resolved').length;
+  const openDecisionCount = openDecisions || numOrZero(project.open_decisions);
+  const memberCount = skeleton.members.length || numOrZero(project.member_count);
+  const previewArtifact = previewId
+    ? skeleton.artifacts.find((a) => String(a.id) === String(previewId))
+    : undefined;
 
   return (
     <div className={cx('page workspace-page', layout.stacked && 'is-stacked')}>
@@ -297,13 +203,20 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 <Icon name="user" size={13} />
                 {memberCount} 位成员
               </span>
-              <span className="meta-item" title={formatDateTime(project.last_activity_at || project.updated_at)}>
+              <span
+                className="meta-item"
+                title={formatDateTime(project.last_activity_at || project.updated_at)}
+              >
                 <Icon name="clock" size={13} />
                 最近活动 {relativeTime(project.last_activity_at || project.updated_at)}
               </span>
               <span className="meta-item workspace-budget">
                 <Icon name="dollar" size={13} />
-                <BudgetBar used={project.budget_used_usd} limit={project.budget_limit_usd} className="budget-inline" />
+                <BudgetBar
+                  used={project.budget_used_usd}
+                  limit={project.budget_limit_usd}
+                  className="budget-inline"
+                />
               </span>
               {hasUpdate ? (
                 <button
@@ -311,10 +224,14 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                   className="btn btn-sm update-team-btn"
                   onClick={() => void runProjectAction('update-team')}
                   disabled={actionPending !== null}
-                  title={`当前使用团队 v${project.team_revision}，最新为 v${bundle.latest_team_revision}`}
+                  title={`当前使用团队 v${project.team_revision}，最新为 v${skeleton.latest_team_revision}`}
                 >
-                  {actionPending === 'update-team' ? <Spinner size={13} /> : <Icon name="refresh" size={13} />}
-                  更新团队到 v{bundle.latest_team_revision}
+                  {actionPending === 'update-team' ? (
+                    <Spinner size={13} />
+                  ) : (
+                    <Icon name="refresh" size={13} />
+                  )}
+                  更新团队到 v{skeleton.latest_team_revision}
                 </button>
               ) : null}
             </div>
@@ -328,7 +245,11 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 onClick={() => void runProjectAction('pause')}
                 disabled={actionPending !== null}
               >
-                {actionPending === 'pause' ? <Spinner size={14} /> : <Icon name="pause" size={14} />}
+                {actionPending === 'pause' ? (
+                  <Spinner size={14} />
+                ) : (
+                  <Icon name="pause" size={14} />
+                )}
                 暂停
               </button>
             ) : null}
@@ -339,7 +260,11 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 onClick={() => void runProjectAction('resume')}
                 disabled={actionPending !== null}
               >
-                {actionPending === 'resume' ? <Spinner size={14} /> : <Icon name="play" size={14} />}
+                {actionPending === 'resume' ? (
+                  <Spinner size={14} />
+                ) : (
+                  <Icon name="play" size={14} />
+                )}
                 {archived ? '恢复项目' : '继续'}
               </button>
             ) : null}
@@ -365,7 +290,11 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 恢复默认布局
               </button>
             ) : null}
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setSettingsOpen(true)}>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setSettingsOpen(true)}
+            >
               <Icon name="settings" size={14} />
               设置
             </button>
@@ -379,7 +308,15 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
         style={layout.gridStyle}
       >
         <AssistantChat
-          bundle={bundle}
+          project={project}
+          conversations={skeleton.conversations}
+          members={skeleton.members}
+          decisions={skeleton.decisions}
+          artifacts={skeleton.artifacts}
+          messages={chatMessages}
+          messagesHasMore={chatHasMore}
+          onLoadOlderMessages={loadOlderChat}
+          chainNotice={skeleton.chain_notice ?? null}
           onRefetch={refetch}
           onOpenArtifact={setPreviewId}
           liveActive={liveActive}
@@ -399,7 +336,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
 
         <aside className="side-panel card" aria-label="项目空间侧边面板">
           <div className="side-tabs" role="tablist" aria-label="项目空间视图">
-            {TABS.map((t) => (
+            {visibleTabs.map((t) => (
               <button
                 key={t.key}
                 type="button"
@@ -410,20 +347,43 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
               >
                 <Icon name={t.icon} size={14} />
                 <span>{t.label}</span>
-                {t.key === 'decisions' && openDecisions > 0 ? <span className="tab-badge">{openDecisions}</span> : null}
+                {t.key === 'decisions' && openDecisionCount > 0 ? (
+                  <span className="tab-badge">{openDecisionCount}</span>
+                ) : null}
+                {t.key === 'acceptance' && displayStatus === 'delivered' ? (
+                  <span className="tab-badge">1</span>
+                ) : null}
               </button>
             ))}
           </div>
           <div className={cx('side-panel-body', tab === 'discussions' && 'no-scroll')}>
-            {tab === 'team' ? <TeamTab projectId={projectId} members={bundle.members} onRefetch={refetch} /> : null}
+            {tab === 'acceptance' ? (
+              <AcceptanceTab
+                projectId={projectId}
+                project={project}
+                latestDelivery={skeleton.latest_delivery ?? null}
+                artifacts={skeleton.artifacts}
+                onOpenArtifact={setPreviewId}
+                onOpenArtifacts={() => setTab('artifacts')}
+                onRefetch={refetch}
+              />
+            ) : null}
+            {tab === 'team' ? (
+              <TeamTab projectId={projectId} members={skeleton.members} onRefetch={refetch} />
+            ) : null}
             {tab === 'plan' ? (
-              <PlanTab projectId={projectId} workItems={bundle.work_items} members={bundle.members} onRefetch={refetch} />
+              <PlanTab
+                projectId={projectId}
+                workItems={workItems ?? []}
+                members={skeleton.members}
+                onRefetch={refetch}
+              />
             ) : null}
             {tab === 'schedules' ? (
               <SchedulesTab
                 projectId={projectId}
-                schedules={bundle.schedules}
-                members={bundle.members}
+                schedules={schedules ?? []}
+                members={skeleton.members}
                 archived={archived}
                 onRefetch={refetch}
               />
@@ -431,8 +391,8 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
             {tab === 'artifacts' ? (
               <ArtifactsTab
                 projectId={projectId}
-                artifacts={bundle.artifacts}
-                members={bundle.members}
+                artifacts={skeleton.artifacts}
+                members={skeleton.members}
                 onOpenArtifact={setPreviewId}
                 onRefetch={refetch}
               />
@@ -440,24 +400,39 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
             {tab === 'discussions' ? (
               <DiscussionsTab
                 projectId={projectId}
-                conversations={bundle.conversations}
-                messages={bundle.messages}
-                members={bundle.members}
-                artifacts={bundle.artifacts}
-                decisions={bundle.decisions}
+                conversations={skeleton.conversations}
+                members={skeleton.members}
+                artifacts={skeleton.artifacts}
+                decisions={skeleton.decisions}
                 archived={archived}
+                messageRevision={messagesRevision}
                 onRefetch={refetch}
                 onOpenArtifact={setPreviewId}
               />
             ) : null}
             {tab === 'decisions' ? (
-              <DecisionsTab projectId={projectId} decisions={bundle.decisions} onRefetch={refetch} />
+              <DecisionsTab
+                projectId={projectId}
+                decisions={skeleton.decisions}
+                onRefetch={refetch}
+              />
             ) : null}
             {tab === 'memories' ? (
-              <MemoriesTab projectId={projectId} memories={bundle.memories} onRefetch={refetch} />
+              <MemoriesTab
+                projectId={projectId}
+                memories={memories ?? []}
+                onRefetch={refetch}
+              />
             ) : null}
             {tab === 'activity' ? (
-              <ActivityTab project={project} usage={bundle.usage} events={bundle.events} />
+              <ActivityTab
+                project={project}
+                usage={skeleton.usage}
+                events={events ?? []}
+                hasMore={eventsHasMore}
+                loadingMore={loadingMoreEvents}
+                onLoadMore={loadMoreActivity}
+              />
             ) : null}
           </div>
         </aside>

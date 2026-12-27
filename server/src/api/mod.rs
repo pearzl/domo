@@ -20,6 +20,7 @@ mod fs;
 mod member;
 mod memories;
 mod project_items;
+mod project_views;
 mod projects;
 mod quotas;
 mod schedules;
@@ -154,11 +155,18 @@ pub fn router() -> Router<AppState> {
             get(projects::get_project).patch(projects::update_project),
         )
         .route("/api/projects/{id}/bundle", get(projects::get_bundle))
+        .route(
+            "/api/projects/{id}/messages",
+            get(project_views::list_messages_page).post(project_items::send_message),
+        )
+        .route("/api/projects/{id}/work-items", get(project_views::list_work_items))
+        .route("/api/projects/{id}/events", get(project_views::list_events_page))
         .route("/api/projects/{id}/pause", post(projects::pause_project))
         .route("/api/projects/{id}/resume", post(projects::resume_project))
         .route("/api/projects/{id}/archive", post(projects::archive_project))
+        .route("/api/projects/{id}/acceptance/accept", post(projects::accept_project))
+        .route("/api/projects/{id}/acceptance/reject", post(projects::reject_project))
         .route("/api/projects/{id}/update-team", post(projects::update_project_team))
-        .route("/api/projects/{id}/messages", post(project_items::send_message))
         .route(
             "/api/projects/{id}/requirements",
             post(crate::requirement_handoff::submit_requirement),
@@ -185,7 +193,10 @@ pub fn router() -> Router<AppState> {
             "/api/projects/{id}/decisions/{did}/resolve",
             post(project_items::resolve_project_decision),
         )
-        .route("/api/projects/{id}/memories", post(project_items::create_project_memory))
+        .route(
+            "/api/projects/{id}/memories",
+            get(project_views::list_project_memories).post(project_items::create_project_memory),
+        )
         .route(
             "/api/projects/{id}/memories/{mid}",
             patch(project_items::update_project_memory),
@@ -212,6 +223,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/member/dm", post(member::member_dm))
         .route("/api/member/artifact", post(member::member_artifact))
         .route("/api/member/work-item", post(member::member_work_item))
+        .route("/api/member/schedule-wake", post(member::member_schedule_wake))
         .route("/api/member/decision", post(member::member_decision))
         .route("/api/member/approval", post(member::member_approval))
         .route("/api/member/report", post(member::member_report))
@@ -282,20 +294,95 @@ pub async fn local_api_guard(State(state): State<AppState>, req: Request, next: 
     next.run(req).await
 }
 
-async fn sse_events(State(state): State<AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+fn sse_seq(text: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|value| value.get("seq").and_then(Value::as_u64))
+}
+
+fn resync_payload(seq: u64) -> String {
+    json!({
+        "seq": seq,
+        "kind": "resync",
+        "project_id": null,
+        "data": {},
+        "at": crate::models::now(),
+    })
+    .to_string()
+}
+
+struct SseCursor {
+    state: AppState,
+    rx: tokio::sync::broadcast::Receiver<String>,
+    pending: std::collections::VecDeque<(u64, String)>,
+    last_seq: u64,
+}
+
+async fn sse_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let last_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
     let rx = state.inner.events_tx.subscribe();
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    let ev = Event::default().data(msg);
-                    return Some((Ok(ev), rx));
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
-            }
+    let mut pending = std::collections::VecDeque::new();
+    let mut last_seq = 0u64;
+    if let Some(after) = last_id {
+        let (events, gap) = state.replay_events_after(after);
+        if gap {
+            let current = state.current_event_seq();
+            pending.push_back((current, resync_payload(current)));
+            last_seq = current;
+        } else {
+            pending.extend(events);
+            last_seq = after;
         }
-    });
+    }
+    let stream = futures::stream::unfold(
+        SseCursor {
+            state,
+            rx,
+            pending,
+            last_seq,
+        },
+        |mut cursor| async move {
+            loop {
+                if let Some((seq, text)) = cursor.pending.pop_front() {
+                    if seq <= cursor.last_seq && !text.contains("\"resync\"") {
+                        continue;
+                    }
+                    cursor.last_seq = cursor.last_seq.max(seq);
+                    let ev = Event::default().id(seq.to_string()).data(text);
+                    return Some((Ok(ev), cursor));
+                }
+                match cursor.rx.recv().await {
+                    Ok(msg) => {
+                        if let Some(seq) = sse_seq(&msg) {
+                            if seq <= cursor.last_seq {
+                                continue;
+                            }
+                            cursor.last_seq = seq;
+                            let ev = Event::default().id(seq.to_string()).data(msg);
+                            return Some((Ok(ev), cursor));
+                        }
+                        let ev = Event::default().data(msg);
+                        return Some((Ok(ev), cursor));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let current = cursor.state.current_event_seq();
+                        cursor.last_seq = current;
+                        let ev = Event::default()
+                            .id(current.to_string())
+                            .data(resync_payload(current));
+                        return Some((Ok(ev), cursor));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
@@ -382,6 +469,8 @@ pub async fn decorate_project(state: &AppState, project: &Project) -> Value {
         "archived"
     } else if project.status == "paused" {
         "paused"
+    } else if project.accepted_at.is_some() {
+        "accepted"
     } else if open_decisions > 0 {
         "waiting_user"
     } else if project.delivery_submitted {

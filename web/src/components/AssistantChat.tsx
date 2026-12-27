@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import type { ProjectBundle } from '../types';
+import type {
+  Artifact,
+  Conversation,
+  Decision,
+  EventItem,
+  Member,
+  Message,
+  ProjectCard,
+} from '../types';
 import { api, errorMessage } from '../api';
 import { MessageItem } from './MessageItem';
 import { Avatar, EmptyState, Spinner, numOrZero } from './ui';
@@ -10,7 +18,15 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { cx, isSilentAssistantNotice, sortByTimeAsc } from '../util';
 
 export interface AssistantChatProps {
-  bundle: ProjectBundle;
+  project: ProjectCard;
+  conversations: Conversation[];
+  members: Member[];
+  decisions: Decision[];
+  artifacts: Artifact[];
+  messages: Message[];
+  messagesHasMore: boolean;
+  onLoadOlderMessages: () => Promise<void>;
+  chainNotice: EventItem | null;
   onRefetch: () => Promise<void>;
   onOpenArtifact: (artifactId: string) => void;
   liveActive: boolean;
@@ -34,13 +50,20 @@ function preferredScrollBehavior(): ScrollBehavior {
 }
 
 export function AssistantChat({
-  bundle,
+  project,
+  conversations,
+  members,
+  decisions,
+  artifacts,
+  messages,
+  messagesHasMore,
+  onLoadOlderMessages,
+  chainNotice,
   onRefetch,
   onOpenArtifact,
   liveActive,
   onOpenDecisions,
 }: AssistantChatProps) {
-  const { project, conversations, messages, members, decisions, artifacts } = bundle;
   const archived = project.status === 'archived' || project.display_status === 'archived';
   const paused = project.status === 'paused' || project.display_status === 'paused';
 
@@ -78,6 +101,7 @@ export function AssistantChat({
 
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [continueSending, setContinueSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedMessages, setExpandedMessages] = useState<Set<string>>(() => new Set());
   const [showNewMessages, setShowNewMessages] = useState(false);
@@ -89,10 +113,25 @@ export function AssistantChat({
   const followTimerRef = useRef<number | null>(null);
   const prevLastIdRef = useRef('');
   const prevCountRef = useRef(0);
+  const prevFirstIdRef = useRef('');
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
 
   const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
+  const firstId = chatMessages.length > 0 ? chatMessages[0].id : '';
   const convId = assistantConv?.id || '';
   const hasMessages = chatMessages.length > 0;
+
+  const handleLoadOlder = useCallback(async () => {
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    try {
+      await onLoadOlderMessages();
+    } catch {
+      prependAnchorRef.current = null;
+    }
+  }, [onLoadOlderMessages]);
 
   const voice = useVoiceInput({
     lang: 'zh-CN',
@@ -150,6 +189,8 @@ export function AssistantChat({
     }
     prevLastIdRef.current = '';
     prevCountRef.current = 0;
+    prevFirstIdRef.current = '';
+    prependAnchorRef.current = null;
     setShowNewMessages(false);
   }, [convId]);
 
@@ -182,17 +223,30 @@ export function AssistantChat({
     const el = scrollRef.current;
     if (!el) return;
     const prevLastId = prevLastIdRef.current;
+    const prevFirstId = prevFirstIdRef.current;
     const prevCount = prevCountRef.current;
     prevLastIdRef.current = lastId;
+    prevFirstIdRef.current = firstId;
     prevCountRef.current = chatMessages.length;
     if (!didInitialScroll.current) {
       didInitialScroll.current = true;
       el.scrollTop = el.scrollHeight;
       nearBottomRef.current = true;
       followingBottomRef.current = false;
+      prependAnchorRef.current = null;
       setShowNewMessages(false);
       return;
     }
+    // 加载更早消息：头部消息变化而尾部未变，不触发“有新消息”跟随，保持当前阅读位置。
+    if (prevFirstId && firstId !== prevFirstId && lastId === prevLastId) {
+      const anchor = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      if (anchor) {
+        el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      }
+      return;
+    }
+    prependAnchorRef.current = null;
     const addedCount = Math.max(0, chatMessages.length - prevCount);
     const hasNewMessage = lastId !== prevLastId || chatMessages.length > prevCount;
     if (hasNewMessage) {
@@ -214,7 +268,7 @@ export function AssistantChat({
     } else if (hasNewMessage) {
       setShowNewMessages(true);
     }
-  }, [convId, lastId, chatMessages.length, scrollToBottom]);
+  }, [convId, lastId, firstId, chatMessages.length, scrollToBottom]);
 
   // 成员处理中状态出现/消失时，仅在用户本来就靠近底部时跟随
   useEffect(() => {
@@ -254,6 +308,24 @@ export function AssistantChat({
       setError(errorMessage(e));
     } finally {
       setSending(false);
+    }
+  };
+
+  const continueWork = async () => {
+    if (continueSending || archived || paused) return;
+    setContinueSending(true);
+    setError(null);
+    try {
+      await api.post(`/projects/${encodeURIComponent(project.id)}/messages`, {
+        content: '继续推进当前项目：请查看当前计划和最近进展，继续完成未完成的工作。',
+      });
+      await onRefetch();
+      nearBottomRef.current = true;
+      scrollToBottom(preferredScrollBehavior());
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setContinueSending(false);
     }
   };
 
@@ -325,6 +397,17 @@ export function AssistantChat({
             </div>
           ) : (
             <div className="msg-list">
+              {messagesHasMore ? (
+                <div className="msg-load-older">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void handleLoadOlder()}
+                  >
+                    加载更早消息
+                  </button>
+                </div>
+              ) : null}
               {chatMessages.map((m) => (
                 <MessageItem
                   key={m.id}
@@ -356,6 +439,14 @@ export function AssistantChat({
       </div>
 
       <footer className="chat-foot">
+        {chainNotice && !archived && !paused && !showWorking && !continueSending ? (
+          <div className="chat-chain-notice" role="status">
+            <span>自动协作已达本次任务轮次上限，已暂停自动继续。</span>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => void continueWork()}>
+              <Icon name="refresh" size={13} /> 继续推进
+            </button>
+          </div>
+        ) : null}
         {showWorking && !archived ? (
           <div className="chat-working" role="status" aria-live="polite">
             <span className="typing-dots" aria-hidden="true">

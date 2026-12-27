@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
 use axum::Json;
-use chrono::Utc;
+use chrono::{Local, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -21,6 +21,7 @@ pub struct ScheduleInput {
     pub schedule_type: Option<String>,
     pub interval_minutes: Option<i64>,
     pub daily_time: Option<String>,
+    pub once_at: Option<String>,
     pub enabled: Option<bool>,
 }
 
@@ -29,12 +30,32 @@ struct Timing {
     schedule_type: String,
     interval_minutes: i64,
     daily_time: String,
+    once_at: Option<String>,
+}
+
+fn normalize_once_at(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad("请选择一次性执行时间"));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(schedule::format_ts(dt.with_timezone(&Utc)));
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M") {
+        if let Some(local) = Local.from_local_datetime(&naive).earliest() {
+            return Ok(schedule::format_ts(local.with_timezone(&Utc)));
+        }
+    }
+    Err(ApiError::bad(
+        "一次性执行时间格式无效，请使用本地日期时间或 ISO 时间",
+    ))
 }
 
 fn validate_timing(
     schedule_type_raw: Option<&str>,
     interval: Option<i64>,
     daily: Option<&str>,
+    once_at_raw: Option<&str>,
     existing: Option<&Schedule>,
 ) -> Result<Timing, ApiError> {
     let base_type = existing
@@ -63,6 +84,7 @@ fn validate_timing(
                 schedule_type: "interval".to_string(),
                 interval_minutes,
                 daily_time,
+                once_at: None,
             })
         }
         "daily" => {
@@ -76,10 +98,40 @@ fn validate_timing(
                 schedule_type: "daily".to_string(),
                 interval_minutes,
                 daily_time,
+                once_at: None,
+            })
+        }
+        "once" => {
+            let provided = once_at_raw.map(str::trim).filter(|s| !s.is_empty());
+            let once_at = match provided {
+                Some(raw) => normalize_once_at(raw)?,
+                None => existing
+                    .filter(|e| e.schedule_type == "once")
+                    .map(|e| e.next_run_at.clone())
+                    .ok_or_else(|| ApiError::bad("请选择一次性执行时间"))?,
+            };
+            if provided.is_some() || existing.is_none() {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&once_at) {
+                    if dt.with_timezone(&Utc) <= Utc::now() {
+                        return Err(ApiError::bad("一次性执行时间需晚于当前时间"));
+                    }
+                }
+            }
+            let daily_time = normalize_daily_time(&daily_raw).unwrap_or_else(|_| "09:00".to_string());
+            let interval_minutes = if (1..=43200).contains(&interval_minutes) {
+                interval_minutes
+            } else {
+                60
+            };
+            Ok(Timing {
+                schedule_type: "once".to_string(),
+                interval_minutes,
+                daily_time,
+                once_at: Some(once_at),
             })
         }
         _ => Err(ApiError::bad(
-            "触发方式仅支持 interval（按间隔）或 daily（每日定时）",
+            "触发方式仅支持 interval（按间隔）、daily（每日定时）或 once（仅一次）",
         )),
     }
 }
@@ -123,7 +175,9 @@ fn clean_prompt(raw: Option<String>, fallback: Option<&str>) -> Result<String, A
 }
 
 fn describe_timing(timing: &Timing) -> String {
-    if timing.schedule_type == "daily" {
+    if timing.schedule_type == "once" {
+        format!("仅一次（{}）", timing.once_at.as_deref().unwrap_or(""))
+    } else if timing.schedule_type == "daily" {
         format!("每天 {}", timing.daily_time)
     } else if timing.interval_minutes >= 60 && timing.interval_minutes % 60 == 0 {
         format!("每 {} 小时", timing.interval_minutes / 60)
@@ -178,6 +232,9 @@ pub async fn create_schedule(
     if project.status == "archived" {
         return Err(ApiError::bad("项目已归档，无法新建定时任务"));
     }
+    if project.delivery_submitted || project.accepted_at.is_some() {
+        return Err(ApiError::bad("项目已交付待验收/已验收，暂不允许新建定时任务"));
+    }
     let member_id = input.member_id.unwrap_or_default().trim().to_string();
     if member_id.is_empty() {
         return Err(ApiError::bad("请选择执行成员"));
@@ -192,20 +249,25 @@ pub async fn create_schedule(
         input.schedule_type.as_deref(),
         input.interval_minutes,
         input.daily_time.as_deref(),
+        input.once_at.as_deref(),
         None,
     )?;
     let enabled = input.enabled.unwrap_or(true);
     let now_utc = Utc::now();
     let ts = schedule::format_ts(now_utc);
-    let next_run_at = schedule::format_ts(
-        schedule::compute_next_run(
-            &timing.schedule_type,
-            timing.interval_minutes,
-            &timing.daily_time,
-            now_utc,
+    let next_run_at = if timing.schedule_type == "once" {
+        timing.once_at.clone().unwrap_or_default()
+    } else {
+        schedule::format_ts(
+            schedule::compute_next_run(
+                &timing.schedule_type,
+                timing.interval_minutes,
+                &timing.daily_time,
+                now_utc,
+            )
+            .map_err(ApiError::from)?,
         )
-        .map_err(ApiError::from)?,
-    );
+    };
     let sid = new_id("sch");
     sqlx::query(
         "INSERT INTO schedules (id, project_id, member_id, name, prompt, schedule_type, interval_minutes, daily_time, enabled, next_run_at, last_run_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
@@ -244,6 +306,7 @@ pub async fn create_schedule(
             "schedule_type": timing.schedule_type,
             "interval_minutes": timing.interval_minutes,
             "daily_time": timing.daily_time,
+            "once_at": timing.once_at,
             "enabled": enabled,
         }),
     )
@@ -283,17 +346,27 @@ pub async fn update_schedule(
         input.schedule_type.as_deref(),
         input.interval_minutes,
         input.daily_time.as_deref(),
+        input.once_at.as_deref(),
         Some(&existing),
     )?;
     let enabled = input.enabled.unwrap_or(existing.enabled);
     let now_utc = Utc::now();
     let now_ts = schedule::format_ts(now_utc);
-    let timing_changed = timing.schedule_type != existing.schedule_type
-        || timing.interval_minutes != existing.interval_minutes
-        || timing.daily_time != existing.daily_time;
-    let next_run_at = if !enabled {
+    let next_run_at = if timing.schedule_type == "once" {
+        match &timing.once_at {
+            Some(value) if existing.schedule_type != "once" || value != &existing.next_run_at => {
+                value.clone()
+            }
+            _ => existing.next_run_at.clone(),
+        }
+    } else if !enabled {
         existing.next_run_at.clone()
-    } else if timing_changed || !existing.enabled || existing.next_run_at.trim().is_empty() {
+    } else if timing.schedule_type != existing.schedule_type
+        || timing.interval_minutes != existing.interval_minutes
+        || timing.daily_time != existing.daily_time
+        || !existing.enabled
+        || existing.next_run_at.trim().is_empty()
+    {
         schedule::format_ts(
             schedule::compute_next_run(
                 &timing.schedule_type,
@@ -390,6 +463,9 @@ pub async fn run_schedule_now(
     }
     if project.status != "active" {
         return Err(ApiError::bad("项目当前已暂停，请先继续项目后再立即执行"));
+    }
+    if project.delivery_submitted || project.accepted_at.is_some() {
+        return Err(ApiError::bad("项目已交付待验收/已验收，暂不允许立即执行定时任务"));
     }
     let sched = load_schedule(&state, &id, &sid).await?;
     let member = member_in_project(&state, &id, &sched.member_id).await?;

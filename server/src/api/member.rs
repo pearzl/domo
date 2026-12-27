@@ -6,8 +6,10 @@ use serde_json::{json, Value};
 
 use super::{auth_member, ok, read_artifact_body, ApiError, ApiResult};
 use crate::collab::{self, NewMessage, ShareArtifactInput};
-use crate::models::{Artifact, Decision, WorkItem};
+use crate::models::{new_id, Artifact, Decision, Schedule, WorkItem};
+use crate::schedule;
 use crate::state::AppState;
+use chrono::{Duration, Utc};
 
 #[derive(Debug, Deserialize)]
 pub struct StateQuery {
@@ -381,6 +383,113 @@ pub async fn member_work_item(
     let item = collab::work_item_upsert(&state, Some(&me.id), None, None, &body).await?;
     state.notify_scheduler();
     ok(json!({ "work_item": item }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ScheduleWakeInput {
+    pub minutes: Option<i64>,
+    pub note: Option<String>,
+    pub to: Option<String>,
+}
+
+pub async fn member_schedule_wake(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<ScheduleWakeInput>,
+) -> ApiResult {
+    let me = auth_member(&state, &headers).await?;
+    let project = collab::get_project(&state, &me.project_id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法设定提醒"));
+    }
+    let minutes = input.minutes.unwrap_or(0);
+    if !(1..=43200).contains(&minutes) {
+        return Err(ApiError::bad(
+            "minutes 需为 1 到 43200 之间的整数（多少分钟后唤醒）",
+        ));
+    }
+    let note = input.note.unwrap_or_default().trim().to_string();
+    if note.is_empty() {
+        return Err(ApiError::bad("提醒说明不能为空"));
+    }
+    if note.chars().count() > 8000 {
+        return Err(ApiError::bad("提醒说明不能超过 8000 字"));
+    }
+    let members = collab::list_members(&state, &me.project_id).await?;
+    let to = input.to.unwrap_or_default().trim().to_string();
+    let target = if to.is_empty() {
+        me.clone()
+    } else {
+        let needle = to.trim_start_matches('@').to_lowercase();
+        let resolved = if matches!(needle.as_str(), "assistant" | "助理" | "小助") {
+            members.iter().find(|m| m.kind == "assistant").cloned()
+        } else {
+            collab::resolve_owner_name(&members, &to).cloned()
+        };
+        resolved.ok_or_else(|| ApiError::bad(format!("找不到成员：{to}")))?
+    };
+    if target.status == "stopped" {
+        return Err(ApiError::bad("目标成员已停止，无法设定提醒"));
+    }
+    let now_utc = Utc::now();
+    let ts = schedule::format_ts(now_utc);
+    let due = now_utc + Duration::minutes(minutes);
+    let next_run_at = schedule::format_ts(due);
+    let short: String = note.chars().take(32).collect();
+    let name = if note.chars().count() > 32 {
+        format!("提醒：{short}…")
+    } else {
+        format!("提醒：{short}")
+    };
+    let sid = new_id("sch");
+    sqlx::query(
+        "INSERT INTO schedules (id, project_id, member_id, name, prompt, schedule_type, interval_minutes, daily_time, enabled, next_run_at, last_run_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'once', 60, '09:00', 1, ?, NULL, ?, ?)",
+    )
+    .bind(&sid)
+    .bind(&me.project_id)
+    .bind(&target.id)
+    .bind(&name)
+    .bind(&note)
+    .bind(&next_run_at)
+    .bind(&ts)
+    .bind(&ts)
+    .execute(state.db())
+    .await?;
+    collab::emit_event(
+        &state,
+        Some(&me.project_id),
+        Some(&me.id),
+        "schedule.created",
+        &format!(
+            "{} 设定了延迟唤醒「{}」：{} 分钟后提醒{}",
+            me.name, name, minutes, target.name
+        ),
+        json!({
+            "schedule_id": sid,
+            "schedule_name": name,
+            "member_id": target.id,
+            "member_name": target.name,
+            "schedule_type": "once",
+            "next_run_at": next_run_at,
+            "enabled": true,
+            "created_by": me.name,
+        }),
+    )
+    .await;
+    state.broadcast(
+        Some(&me.project_id),
+        "schedule",
+        json!({ "schedule_id": sid, "changed": "created" }),
+    );
+    state.notify_scheduler();
+    let schedule: Schedule = sqlx::query_as::<_, Schedule>("SELECT * FROM schedules WHERE id = ?")
+        .bind(&sid)
+        .fetch_one(state.db())
+        .await?;
+    ok(json!({
+        "schedule": schedule,
+        "summary": format!("已设定：{} 分钟后（{}）唤醒{}：{}", minutes, next_run_at, target.name, note)
+    }))
 }
 
 #[derive(Debug, Deserialize)]

@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -56,8 +56,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "projects",
         &[
             "id", "name", "goal", "background", "expected_outcome", "constraints",
-            "workspace_path", "output_dir", "status", "delivery_submitted", "team_id",
-            "team_name", "team_revision", "team_snapshot", "guardrails",
+            "workspace_path", "output_dir", "status", "delivery_submitted", "accepted_at",
+            "team_id", "team_name", "team_revision", "team_snapshot", "guardrails",
             "budget_limit_usd", "budget_used_usd", "created_at", "updated_at",
             "last_activity_at",
         ],
@@ -164,8 +164,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "schedules",
         &[
             "id", "project_id", "member_id", "name", "prompt", "schedule_type",
-            "interval_minutes", "daily_time", "enabled", "next_run_at", "last_run_at",
-            "created_at", "updated_at",
+            "interval_minutes", "daily_time", "enabled", "auto_paused", "next_run_at",
+            "last_run_at", "created_at", "updated_at",
         ],
     ),
 ];
@@ -270,6 +270,14 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             if *table == "projects" && version < 5 {
                 // v0.4 → v0.5 增量迁移会补齐项目级产物目录字段。
                 missing.retain(|column| *column != "output_dir");
+            }
+            if *table == "projects" && version < 9 {
+                // v8 → v9 增量迁移会补齐验收记录字段。
+                missing.retain(|column| *column != "accepted_at");
+            }
+            if *table == "schedules" && version < 9 {
+                // v8 → v9 增量迁移会补齐交付时自动暂停标记。
+                missing.retain(|column| *column != "auto_paused");
             }
             if *table == "work_items" && version < 7 {
                 // v0.6 → v0.7 增量迁移会补齐任务等待/阻塞对象字段。
@@ -399,6 +407,7 @@ CREATE TABLE IF NOT EXISTS projects (
   output_dir TEXT NOT NULL DEFAULT 'output',
   status TEXT NOT NULL DEFAULT 'active',
   delivery_submitted INTEGER NOT NULL DEFAULT 0,
+  accepted_at TEXT,
   team_id TEXT NOT NULL,
   team_name TEXT NOT NULL DEFAULT '',
   team_revision INTEGER NOT NULL DEFAULT 1,
@@ -645,6 +654,7 @@ CREATE TABLE IF NOT EXISTS schedules (
   interval_minutes INTEGER NOT NULL DEFAULT 60,
   daily_time TEXT NOT NULL DEFAULT '09:00',
   enabled INTEGER NOT NULL DEFAULT 1,
+  auto_paused INTEGER NOT NULL DEFAULT 0,
   next_run_at TEXT NOT NULL,
   last_run_at TEXT,
   created_at TEXT NOT NULL,
@@ -741,6 +751,46 @@ CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);
     if has_output_dir == 0 {
         sqlx::query(
             "ALTER TABLE projects ADD COLUMN output_dir TEXT NOT NULL DEFAULT 'domo-output'",
+        )
+        .execute(pool)
+        .await?;
+    }
+    // v8 → v9：交付验收状态 + 定时任务交付自动暂停标记。
+    let has_accepted_at: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name = 'accepted_at'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_accepted_at == 0 {
+        sqlx::query("ALTER TABLE projects ADD COLUMN accepted_at TEXT")
+            .execute(pool)
+            .await?;
+    }
+    let has_auto_paused: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('schedules') WHERE name = 'auto_paused'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if has_auto_paused == 0 {
+        sqlx::query("ALTER TABLE schedules ADD COLUMN auto_paused INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+    }
+    if old_version < 9 {
+        let ts = now();
+        sqlx::query(
+            "UPDATE schedules SET enabled = 0, auto_paused = 1, updated_at = ? \
+             WHERE enabled = 1 AND project_id IN (SELECT id FROM projects WHERE delivery_submitted = 1 OR accepted_at IS NOT NULL)",
+        )
+        .bind(&ts)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "UPDATE inbox SET status = 'cancelled' \
+             WHERE status = 'pending' AND trigger_type <> 'user_message' \
+               AND project_id IN (SELECT id FROM projects WHERE delivery_submitted = 1 OR accepted_at IS NOT NULL)",
         )
         .execute(pool)
         .await?;

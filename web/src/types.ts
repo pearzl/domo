@@ -1,4 +1,28 @@
 // DOMO 前端数据类型定义（与后端 API 契约保持一致，对可缺省字段保持宽容）
+// 枚举与工具/事件清单来自 contracts/domo-contracts.json 生成的 ./generated/contracts。
+import type {
+  ConversationKind,
+  MemoryScope,
+  MemberStatus,
+  ProjectStatus,
+  RoleKind,
+  ScheduleType,
+  WorkItemPriority,
+  WorkItemStatus,
+} from './generated/contracts';
+export type {
+  ConversationKind,
+  DecisionKind,
+  EventType,
+  MemoryScope,
+  MemberStatus,
+  ProjectStatus,
+  RoleKind,
+  ScheduleType,
+  TriggerType,
+  WorkItemPriority,
+  WorkItemStatus,
+} from './generated/contracts';
 
 export type AgentStatus = 'ok' | 'error' | 'unknown';
 
@@ -39,8 +63,6 @@ export interface DiscoveredAgent {
   already_added?: boolean;
   profile_id?: string | null;
 }
-
-export type RoleKind = 'assistant' | 'role';
 
 export interface TeamRoleInput {
   id?: string;
@@ -100,8 +122,6 @@ export interface TeamDetailResponse {
   revisions?: TeamRevision[];
 }
 
-export type MemoryScope = 'project' | 'team' | 'user' | 'domo';
-
 export interface Memory {
   id: string;
   project_id?: string | null;
@@ -119,8 +139,6 @@ export interface Memory {
   updated_at: string;
 }
 
-export type ProjectStatus = 'active' | 'paused' | 'archived';
-
 export interface Project {
   id: string;
   name: string;
@@ -132,6 +150,7 @@ export interface Project {
   output_dir?: string;
   status: ProjectStatus | string;
   delivery_submitted: boolean;
+  accepted_at?: string | null;
   team_id: string;
   team_name: string;
   team_revision: number;
@@ -152,8 +171,6 @@ export interface ProjectCard extends Project {
   assistant_name?: string;
 }
 
-export type MemberStatus = 'idle' | 'working' | 'paused' | 'stopped';
-
 export interface Member {
   id: string;
   project_id: string;
@@ -171,16 +188,12 @@ export interface Member {
   mcp: string[];
   knowledge: string;
   status: MemberStatus | string;
-  /** 展示态：合并运行状态与名下进行中/阻塞任务（后端 member_views_with_work 计算） */
-  display_status?: MemberStatus | string;
   active_tasks?: Array<{ id: string; title: string; status: string }>;
   current_work: string;
   last_active_at?: string | null;
   sort_order: number;
   created_at: string;
 }
-
-export type ScheduleType = 'interval' | 'daily';
 
 export interface Schedule {
   id: string;
@@ -198,8 +211,6 @@ export interface Schedule {
   updated_at: string;
 }
 
-export type ConversationKind = 'assistant' | 'channel' | 'thread' | 'dm';
-
 export interface Conversation {
   id: string;
   project_id: string;
@@ -211,6 +222,7 @@ export interface Conversation {
   created_by?: string | null;
   created_at: string;
   updated_at: string;
+  message_count?: number;
 }
 
 export type MessageKind =
@@ -239,10 +251,6 @@ export interface Message {
   created_at: string;
 }
 
-export type WorkItemStatus = 'todo' | 'in_progress' | 'blocked' | 'done' | 'cancelled';
-export type WorkItemPriority = 'low' | 'normal' | 'high' | 'urgent';
-export type WorkItemWaitingOn = '' | 'user' | 'team' | 'external';
-
 export interface WorkItem {
   id: string;
   project_id: string;
@@ -252,7 +260,6 @@ export interface WorkItem {
   owner_member_id?: string | null;
   priority: WorkItemPriority | string;
   note: string;
-  waiting_on?: WorkItemWaitingOn | string;
   created_by?: string | null;
   created_at: string;
   updated_at: string;
@@ -329,22 +336,31 @@ export interface UsageSummary {
   by_member: MemberUsage[];
 }
 
-export interface ProjectBundle {
+/** 项目工作台骨架：轻量公共状态，分节数据通过独立接口按需加载。 */
+export interface ProjectSkeleton {
   project: ProjectCard;
   latest_team_revision: number;
   members: Member[];
   conversations: Conversation[];
-  messages: Message[];
-  work_items: WorkItem[];
   artifacts: Artifact[];
   decisions: Decision[];
-  memories: Memory[];
-  events: EventItem[];
-  schedules: Schedule[];
   usage: UsageSummary;
+  chain_notice?: EventItem | null;
+  latest_delivery?: Message | null;
+}
+
+export interface MessagesPage {
+  messages: Message[];
+  has_more: boolean;
+}
+
+export interface EventsPage {
+  events: EventItem[];
+  has_more: boolean;
 }
 
 export interface SseEvent {
+  seq?: number;
   kind: string;
   project_id?: string | null;
   data?: Record<string, unknown>;
@@ -352,7 +368,16 @@ export interface SseEvent {
 }
 
 export interface WorkspaceTab {
-  key: 'team' | 'plan' | 'schedules' | 'artifacts' | 'discussions' | 'decisions' | 'memories' | 'activity';
+  key:
+    | 'team'
+    | 'plan'
+    | 'schedules'
+    | 'artifacts'
+    | 'discussions'
+    | 'decisions'
+    | 'memories'
+    | 'activity'
+    | 'acceptance';
 }
 
 /* ------------------------------- 全局助理 Domo ------------------------------- */

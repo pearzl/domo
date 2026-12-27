@@ -8,6 +8,49 @@ use sqlx::{Column, Row, SqlitePool};
 use crate::models::*;
 use crate::state::AppState;
 
+mod memory;
+mod snapshot;
+
+pub use memory::{
+    add_memory_with_hints, add_team_memory_with_hints, get_memory, select_memory_injection,
+    update_memory, MemoryPatch,
+};
+pub use snapshot::build_state_snapshot;
+
+fn is_progress_event(event_type: &str, data: &Value) -> bool {
+    // 定时任务自身的触发/配置/无变化抑制事件不代表项目进展，不刷新无进展计时。
+    if matches!(
+        event_type,
+        "schedule.created"
+            | "schedule.updated"
+            | "schedule.deleted"
+            | "schedule.triggered"
+            | "member.scheduled_output_suppressed"
+    ) {
+        return false;
+    }
+    // 纯定时任务轮次的收尾/失败事件同样不计入项目进展。
+    if matches!(
+        event_type,
+        "member.turn_done"
+            | "member.turn_failed"
+            | "member.error"
+            | "member.turn_recovered"
+            | "member.cancelled"
+    ) {
+        if let Some(triggers) = data.get("triggers").and_then(|v| v.as_array()) {
+            if !triggers.is_empty()
+                && triggers
+                    .iter()
+                    .all(|t| t.as_str() == Some("scheduled"))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub async fn emit_event(
     state: &AppState,
     project_id: Option<&str>,
@@ -16,6 +59,9 @@ pub async fn emit_event(
     summary: &str,
     data: Value,
 ) {
+    if !crate::contracts::is_known_event_type(event_type) {
+        tracing::warn!(event_type, "事件类型未登记在 contracts/domo-contracts.json 中");
+    }
     let member_name: Option<String> = if let Some(mid) = member_id {
         sqlx::query_scalar::<_, String>("SELECT name FROM project_members WHERE id = ?")
             .bind(mid)
@@ -40,6 +86,11 @@ pub async fn emit_event(
     .execute(state.db())
     .await;
     if let Ok(done) = result {
+        if let Some(pid) = project_id {
+            if is_progress_event(event_type, &data) {
+                state.touch_project_progress(pid);
+            }
+        }
         state.broadcast(
             project_id,
             "event",
@@ -81,52 +132,17 @@ pub async fn list_members(state: &AppState, project_id: &str) -> Result<Vec<Memb
     )
 }
 
-/// 推导工作项的等待/阻塞对象：优先使用显式 waiting_on，兼容旧数据按备注判断。
-pub fn effective_waiting_on(w: &WorkItem) -> String {
-    let explicit = w.waiting_on.trim().to_lowercase();
-    if matches!(explicit.as_str(), "user" | "team" | "external") {
-        return explicit;
-    }
-    let text = format!("{} {}", w.title, w.note);
-    if text.contains("等待用户")
-        || text.contains("待用户")
-        || text.contains("等待你")
-        || text.contains("用户拍板")
-        || text.contains("用户确认")
-        || text.contains("用户回复")
-        || text.contains("请用户")
-    {
-        return "user".to_string();
-    }
-    if w.status == "blocked"
-        && (text.contains("依赖") || text.contains("等待") || text.contains("内部"))
-    {
-        return "team".to_string();
-    }
-    String::new()
-}
-
-pub fn work_item_display_label(w: &WorkItem) -> &'static str {
-    let waiting = effective_waiting_on(w);
-    match (w.status.as_str(), waiting.as_str()) {
-        ("blocked", "user") | ("in_progress", "user") => "等待你确认",
-        ("blocked", "team") => "内部等待",
-        ("blocked", "external") => "等待外部",
-        ("blocked", _) => "阻塞",
-        ("in_progress", _) => "进行中",
-        ("done", _) => "已完成",
-        ("cancelled", _) => "已取消",
+fn work_item_status_label(status: &str) -> &'static str {
+    match status {
+        "in_progress" => "进行中",
+        "blocked" => "阻塞",
+        "done" => "已完成",
+        "cancelled" => "已取消",
         _ => "待办",
     }
 }
 
-/// 成员展示视图：把真实运行状态与名下任务合并，避免“有进行中任务但所有成员都待命”的误解。
-/// - working：真实执行轮次中
-/// - waiting_user：名下有等待用户确认/拍板的事项（需要用户介入）
-/// - assigned：名下有进行中事项但当前未在执行轮次（排队/待下一轮调度）
-/// - idle：真正待命
-///
-/// paused/stopped 保持原状态优先。
+/// 成员视图：展示真实运行状态，并附上 AI 在计划中声明的事项，不做额外状态推导。
 pub async fn member_views_with_work(
     state: &AppState,
     project_id: &str,
@@ -153,25 +169,11 @@ pub async fn member_views_with_work(
             .filter(|w| w.owner_member_id.as_deref() == Some(m.id.as_str()))
             .collect();
         let mut v = serde_json::to_value(m).unwrap_or_else(|_| json!({}));
-        let has_waiting_user = tasks.iter().any(|w| {
-            !matches!(w.status.as_str(), "done" | "cancelled")
-                && effective_waiting_on(w) == "user"
-                && matches!(w.status.as_str(), "blocked" | "in_progress")
-        });
-        let has_executing = tasks
-            .iter()
-            .any(|w| w.status == "in_progress" && effective_waiting_on(w) != "user");
-        let display_status = match m.status.as_str() {
-            "paused" | "stopped" | "working" => m.status.clone(),
-            _ if has_waiting_user => "waiting_user".to_string(),
-            _ if project_active && has_executing => "assigned".to_string(),
-            other => other.to_string(),
-        };
         if !tasks.is_empty() && m.status != "working" {
             let titles: Vec<String> = tasks
                 .iter()
                 .take(3)
-                .map(|w| format!("{}（{}）", w.title, work_item_display_label(w)))
+                .map(|w| format!("{}（{}）", w.title, work_item_status_label(&w.status)))
                 .collect();
             let more = if tasks.len() > 3 {
                 format!(" 等 {} 项", tasks.len())
@@ -185,15 +187,13 @@ pub async fn member_views_with_work(
             };
             v["current_work"] = json!(format!("{}{}{}", prefix, titles.join("；"), more));
         }
-        v["display_status"] = json!(display_status);
         v["active_tasks"] = json!(tasks
             .iter()
             .take(5)
             .map(|w| json!({
                 "id": w.id,
                 "title": w.title,
-                "status": w.status,
-                "waiting_on": effective_waiting_on(w)
+                "status": w.status
             }))
             .collect::<Vec<_>>());
         out.push(v);
@@ -338,14 +338,14 @@ pub async fn enqueue_inbox(
         .await;
         return Ok(false);
     }
-    let statuses: Option<(String, String)> = sqlx::query_as(
-        "SELECT p.status, m.status FROM projects p JOIN project_members m ON m.project_id = p.id WHERE p.id = ? AND m.id = ?",
+    let statuses: Option<(String, String, bool, Option<String>)> = sqlx::query_as(
+        "SELECT p.status, m.status, p.delivery_submitted, p.accepted_at FROM projects p JOIN project_members m ON m.project_id = p.id WHERE p.id = ? AND m.id = ?",
     )
     .bind(project_id)
     .bind(member_id)
     .fetch_optional(state.db())
     .await?;
-    let Some((project_status, member_status)) = statuses else {
+    let Some((project_status, member_status, delivery_submitted, accepted_at)) = statuses else {
         return Ok(false);
     };
     // 暂停中的项目仍可把消息/触发保留在 pending inbox 中，待恢复（或调整预算自动恢复）后继续处理；归档项目不再入队。
@@ -353,6 +353,10 @@ pub async fn enqueue_inbox(
         || member_status == "paused"
         || member_status == "stopped"
     {
+        return Ok(false);
+    }
+    // 已交付待验收/已验收项目冻结后台协作：只允许用户明确发起的消息唤醒助理，不再产生定时任务或成员链路触发。
+    if (delivery_submitted || accepted_at.is_some()) && trigger_type != "user_message" {
         return Ok(false);
     }
     if let Some(source_id) = source_message_id {
@@ -388,7 +392,7 @@ pub async fn enqueue_inbox(
     Ok(true)
 }
 
-async fn touch_project(state: &AppState, project_id: &str) {
+pub(super) async fn touch_project(state: &AppState, project_id: &str) {
     let ts = now();
     let _ = sqlx::query("UPDATE projects SET last_activity_at = ?, updated_at = ? WHERE id = ?")
         .bind(&ts)
@@ -396,6 +400,7 @@ async fn touch_project(state: &AppState, project_id: &str) {
         .bind(project_id)
         .execute(state.db())
         .await;
+    state.touch_project_progress(project_id);
 }
 
 #[derive(Debug, Clone)]
@@ -742,7 +747,7 @@ fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
 
 const MAX_PREVIEW: usize = 80_000;
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub(super) fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -867,6 +872,7 @@ pub async fn share_artifact(
         .bind(&artifact_id)
         .fetch_one(state.db())
         .await?;
+    state.touch_project_progress(&project.id);
 
     if !silent {
         emit_event(
@@ -1107,6 +1113,43 @@ pub async fn request_decision(
     options: Value,
     recommendation: &str,
 ) -> Result<Decision> {
+    let kind = crate::contracts::DecisionKind::parse(kind)
+        .ok_or_else(|| anyhow!("无效的决策类型：{kind}（仅支持 decision / approval）"))?
+        .as_str();
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(anyhow!("决策标题不能为空"));
+    }
+    let background = background.trim();
+    if background.is_empty() {
+        return Err(anyhow!("决策背景不能为空，请写清问题、方案与影响"));
+    }
+    let raw_options = options
+        .as_array()
+        .ok_or_else(|| anyhow!("options 必须是选项数组，且至少提供 2 个选项"))?;
+    if raw_options.len() < 2 {
+        return Err(anyhow!(
+            "options 至少需要 2 个选项（当前 {} 个），请补充可选项及其影响后重试",
+            raw_options.len()
+        ));
+    }
+    for (idx, option) in raw_options.iter().enumerate() {
+        let label = match option {
+            Value::String(text) => text.trim(),
+            Value::Object(obj) => obj
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or(""),
+            _ => "",
+        };
+        if label.is_empty() {
+            return Err(anyhow!(
+                "options[{}] 缺少非空的 label，请为每个选项填写清晰名称",
+                idx
+            ));
+        }
+    }
     let member = get_member(state, member_id).await?;
     let project_id = member.project_id.clone();
     let opts = normalize_options(&options);
@@ -1353,19 +1396,22 @@ pub async fn work_item_upsert(
     let title = input.get("title").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
     let description = input.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
     let status = input.get("status").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let priority = input.get("priority").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let note = input.get("note").and_then(|v| v.as_str()).map(|s| s.to_string());
-    let waiting_on_raw = input
-        .get("waiting_on")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_lowercase());
-    if let Some(w) = waiting_on_raw.as_deref() {
-        if !matches!(w, "" | "user" | "team" | "external") {
+    if let Some(raw_status) = status.as_deref() {
+        if crate::contracts::WorkItemStatus::parse(raw_status.trim()).is_none() {
             return Err(anyhow!(
-                "waiting_on 只能是 user（需要用户处理）、team（团队内部依赖）或 external（外部条件），或留空"
+                "无效的工作项状态：{raw_status}（仅支持 todo / in_progress / blocked / done / cancelled）"
             ));
         }
     }
+    let priority = input.get("priority").and_then(|v| v.as_str()).map(|s| s.to_string());
+    if let Some(raw_priority) = priority.as_deref() {
+        if crate::contracts::WorkItemPriority::parse(raw_priority.trim()).is_none() {
+            return Err(anyhow!(
+                "无效的工作项优先级：{raw_priority}（仅支持 low / normal / high / urgent）"
+            ));
+        }
+    }
+    let note = input.get("note").and_then(|v| v.as_str()).map(|s| s.to_string());
     let owner_raw = input.get("owner").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
     let members = list_members(state, &project_id).await?;
     let resolve_owner = |raw: &str| -> Option<String> {
@@ -1412,13 +1458,13 @@ pub async fn work_item_upsert(
         let new_desc = description.unwrap_or(existing.description.clone());
         let new_priority = priority.unwrap_or(existing.priority.clone());
         let new_note = note.unwrap_or(existing.note.clone());
-        let new_waiting_on = match &waiting_on_raw {
-            Some(w) => w.clone(),
-            None if new_status != "blocked" => String::new(),
-            None => existing.waiting_on.clone(),
-        };
+        if new_status == "blocked" && new_note.trim().is_empty() {
+            return Err(anyhow!(
+                "工作项标记为 blocked 时必须在 note 中写明具体阻塞原因"
+            ));
+        }
         sqlx::query(
-            "UPDATE work_items SET title = ?, description = ?, status = ?, owner_member_id = ?, priority = ?, note = ?, waiting_on = ?, updated_at = ? WHERE id = ?",
+            "UPDATE work_items SET title = ?, description = ?, status = ?, owner_member_id = ?, priority = ?, note = ?, updated_at = ? WHERE id = ?",
         )
         .bind(&new_title)
         .bind(&new_desc)
@@ -1426,7 +1472,6 @@ pub async fn work_item_upsert(
         .bind(&new_owner)
         .bind(&new_priority)
         .bind(&new_note)
-        .bind(&new_waiting_on)
         .bind(&ts)
         .bind(&existing.id)
         .execute(state.db())
@@ -1481,10 +1526,14 @@ pub async fn work_item_upsert(
         let new_desc = description.unwrap_or_default();
         let new_priority = priority.unwrap_or_else(|| "normal".to_string());
         let new_note = note.unwrap_or_default();
-        let new_waiting_on = waiting_on_raw.unwrap_or_default();
+        if new_status == "blocked" && new_note.trim().is_empty() {
+            return Err(anyhow!(
+                "工作项标记为 blocked 时必须在 note 中写明具体阻塞原因"
+            ));
+        }
         sqlx::query(
-            "INSERT INTO work_items (id, project_id, title, description, status, owner_member_id, priority, note, waiting_on, created_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO work_items (id, project_id, title, description, status, owner_member_id, priority, note, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&new_id_val)
         .bind(&project_id)
@@ -1494,7 +1543,6 @@ pub async fn work_item_upsert(
         .bind(&new_owner)
         .bind(&new_priority)
         .bind(&new_note)
-        .bind(&new_waiting_on)
         .bind(actor_member_id.map(|s| s.to_string()).or_else(|| Some(actor_name.clone())))
         .bind(&ts)
         .bind(&ts)
@@ -1530,452 +1578,12 @@ pub async fn work_item_upsert(
         &format!("{}：{}", actor_name, item_id.title),
         json!({
             "work_item_id": item_id.id,
-            "status": item_id.status,
-            "waiting_on": effective_waiting_on(&item_id)
+            "status": item_id.status
         }),
     )
     .await;
     state.broadcast(Some(&project_id), "work_item", json!({"work_item_id": item_id.id}));
     Ok(item_id)
-}
-
-pub const MEMORY_SUGGEST_CHARS: usize = 200;
-pub const MEMORY_MAX_CHARS: usize = 300;
-
-pub fn normalize_memory_content(content: &str) -> Result<String> {
-    let trimmed = content.trim().to_string();
-    if trimmed.is_empty() {
-        return Err(anyhow!("记忆内容不能为空"));
-    }
-    let count = trimmed.chars().count();
-    if count > MEMORY_MAX_CHARS {
-        return Err(anyhow!(
-            "单条记忆不能超过 {MEMORY_MAX_CHARS} 字（当前 {count} 字），请精简或拆分后写入"
-        ));
-    }
-    Ok(trimmed)
-}
-
-/// 审计类内容与长度提示（不硬拒审计关键词，仅提示改写到 QA 报告/产物/台账/活动）。
-pub fn memory_audit_hints(content: &str) -> Vec<String> {
-    let mut hints: Vec<String> = Vec::new();
-    let count = content.chars().count();
-    if count > MEMORY_SUGGEST_CHARS {
-        hints.push(format!(
-            "内容超过建议的 {MEMORY_SUGGEST_CHARS} 字（当前 {count} 字，硬上限 {MEMORY_MAX_CHARS} 字），建议一条一事并精炼"
-        ));
-    }
-    let keywords = [
-        "回归通过",
-        "验收通过",
-        "断言",
-        "已验证关闭",
-        "测试结论",
-        "台账 v",
-        "台账版本",
-        "发布提交",
-        "commit 哈希",
-        "commit哈希",
-        "提交哈希",
-    ];
-    let mut hit: Vec<&str> = keywords
-        .iter()
-        .copied()
-        .filter(|k| content.contains(k))
-        .collect();
-    let lower = content.to_ascii_lowercase();
-    if lower.contains("commit") || content.contains("哈希") {
-        let has_hex_hash = content.split_whitespace().any(|tok| {
-            let t = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-            (7..=40).contains(&t.len()) && t.chars().all(|c| c.is_ascii_hexdigit())
-        });
-        if has_hex_hash {
-            hit.push("提交哈希");
-        }
-    }
-    if !hit.is_empty() {
-        hit.sort_unstable();
-        hit.dedup();
-        hints.push(format!(
-            "内容疑似审计留档（命中：{}），记忆只保留长期有效的事实/约束/决策/偏好；请改写到 QA 报告、产物、台账或活动",
-            hit.join("、")
-        ));
-    }
-    hints
-}
-
-async fn memory_scope_rows(
-    state: &AppState,
-    scope: &str,
-    project_id: Option<&str>,
-    team_id: Option<&str>,
-    exclude_id: Option<&str>,
-) -> Result<Vec<Memory>> {
-    let exclude = exclude_id.unwrap_or("");
-    let rows = match scope {
-        "project" => {
-            sqlx::query_as::<_, Memory>(
-                "SELECT * FROM memories WHERE scope = 'project' AND project_id = ? AND status = 'active' AND id != ? ORDER BY updated_at DESC",
-            )
-            .bind(project_id.unwrap_or(""))
-            .bind(exclude)
-            .fetch_all(state.db())
-            .await?
-        }
-        "team" => {
-            sqlx::query_as::<_, Memory>(
-                "SELECT * FROM memories WHERE scope = 'team' AND team_id = ? AND status = 'active' AND id != ? ORDER BY updated_at DESC",
-            )
-            .bind(team_id.unwrap_or(""))
-            .bind(exclude)
-            .fetch_all(state.db())
-            .await?
-        }
-        "user" | "domo" => {
-            sqlx::query_as::<_, Memory>(
-                "SELECT * FROM memories WHERE scope = ? AND status = 'active' AND id != ? ORDER BY updated_at DESC",
-            )
-            .bind(scope)
-            .bind(exclude)
-            .fetch_all(state.db())
-            .await?
-        }
-        _ => Vec::new(),
-    };
-    Ok(rows)
-}
-
-/// 同 scope + 目标（项目/团队/用户）内的查重与合并提示（不阻止写入）。
-pub async fn memory_target_hints(
-    state: &AppState,
-    scope: &str,
-    project_id: Option<&str>,
-    team_id: Option<&str>,
-    category: &str,
-    content: &str,
-    exclude_id: Option<&str>,
-) -> Vec<String> {
-    let Ok(rows) = memory_scope_rows(state, scope, project_id, team_id, exclude_id).await else {
-        return Vec::new();
-    };
-    let normalized = content.trim();
-    let mut hints = Vec::new();
-    if let Some(same) = rows.iter().find(|m| m.content.trim() == normalized) {
-        hints.push(format!(
-            "已存在内容相同的记忆（{}，分类：{}），建议直接更新或复用，避免重复新增",
-            same.id, same.category
-        ));
-    }
-    let same_category: Vec<&Memory> = rows
-        .iter()
-        .filter(|m| m.category == category && m.content.trim() != normalized)
-        .take(3)
-        .collect();
-    if !same_category.is_empty() {
-        let ids: Vec<&str> = same_category.iter().map(|m| m.id.as_str()).collect();
-        hints.push(format!(
-            "同分类「{}」已有记忆（{}），新增前请确认是否应更新/合并原条目",
-            category,
-            ids.join("、")
-        ));
-    }
-    hints
-}
-
-pub async fn get_memory(state: &AppState, id: &str) -> Result<Memory> {
-    sqlx::query_as::<_, Memory>("SELECT * FROM memories WHERE id = ?")
-        .bind(id)
-        .fetch_one(state.db())
-        .await
-        .context("记忆不存在")
-}
-
-pub async fn add_memory_with_hints(
-    state: &AppState,
-    project_id: Option<&str>,
-    scope: &str,
-    category: &str,
-    content: &str,
-    source: &str,
-    updated_by: &str,
-) -> Result<(Memory, Vec<String>)> {
-    let content = normalize_memory_content(content)?;
-    let mut team_id: Option<String> = None;
-    let resolved_project: Option<String> = match scope {
-        "project" => {
-            let pid = project_id.ok_or_else(|| anyhow!("项目记忆需要项目"))?;
-            let p = get_project(state, pid).await?;
-            team_id = Some(p.team_id);
-            Some(pid.to_string())
-        }
-        "team" => {
-            if let Some(pid) = project_id {
-                let p = get_project(state, pid).await?;
-                team_id = Some(p.team_id);
-            }
-            None
-        }
-        "user" | "domo" => None,
-        _ => return Err(anyhow!("未知的记忆范围")),
-    };
-    let category = {
-        let c = category.trim();
-        if c.is_empty() { "事实".to_string() } else { c.to_string() }
-    };
-    let source = {
-        let s = source.trim();
-        if s.is_empty() { "对话记录".to_string() } else { s.to_string() }
-    };
-    let mut hints = memory_audit_hints(&content);
-    hints.extend(
-        memory_target_hints(
-            state,
-            scope,
-            resolved_project.as_deref(),
-            team_id.as_deref(),
-            &category,
-            &content,
-            None,
-        )
-        .await,
-    );
-    let id = new_id("mem");
-    let ts = now();
-    sqlx::query(
-        "INSERT INTO memories (id, project_id, team_id, scope, category, content, source, updated_by, status, pinned, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)",
-    )
-    .bind(&id)
-    .bind(&resolved_project)
-    .bind(&team_id)
-    .bind(scope)
-    .bind(&category)
-    .bind(&content)
-    .bind(&source)
-    .bind(updated_by)
-    .bind(&ts)
-    .bind(&ts)
-    .execute(state.db())
-    .await?;
-    emit_event(
-        state,
-        resolved_project.as_deref(),
-        None,
-        "memory.updated",
-        &format!("更新{scope}记忆「{category}」"),
-        json!({"memory_id": id, "scope": scope, "status": "active"}),
-    )
-    .await;
-    if let Some(pid) = resolved_project.as_deref() {
-        state.broadcast(Some(pid), "memory", json!({"memory_id": id}));
-        touch_project(state, pid).await;
-    } else {
-        state.broadcast(None, "memory", json!({"memory_id": id, "scope": scope}));
-    }
-    let memory = get_memory(state, &id).await?;
-    Ok((memory, hints))
-}
-
-pub async fn add_team_memory_with_hints(
-    state: &AppState,
-    team_id: &str,
-    category: &str,
-    content: &str,
-    source: &str,
-    updated_by: &str,
-) -> Result<(Memory, Vec<String>)> {
-    let content = normalize_memory_content(content)?;
-    let category = {
-        let c = category.trim();
-        if c.is_empty() { "事实".to_string() } else { c.to_string() }
-    };
-    let source = {
-        let s = source.trim();
-        if s.is_empty() { "手动添加".to_string() } else { s.to_string() }
-    };
-    let mut hints = memory_audit_hints(&content);
-    hints.extend(
-        memory_target_hints(state, "team", None, Some(team_id), &category, &content, None).await,
-    );
-    let id = new_id("mem");
-    let ts = now();
-    sqlx::query(
-        "INSERT INTO memories (id, team_id, scope, category, content, source, updated_by, status, pinned, created_at, updated_at)
-         VALUES (?, ?, 'team', ?, ?, ?, ?, 'active', 0, ?, ?)",
-    )
-    .bind(&id)
-    .bind(team_id)
-    .bind(&category)
-    .bind(&content)
-    .bind(&source)
-    .bind(updated_by)
-    .bind(&ts)
-    .bind(&ts)
-    .execute(state.db())
-    .await?;
-    emit_event(
-        state,
-        None,
-        None,
-        "memory.updated",
-        &format!("更新团队记忆「{category}」"),
-        json!({"memory_id": id, "scope": "team", "team_id": team_id, "status": "active"}),
-    )
-    .await;
-    state.broadcast(None, "memory", json!({"memory_id": id, "scope": "team"}));
-    let memory = get_memory(state, &id).await?;
-    Ok((memory, hints))
-}
-
-#[derive(Debug, Default, Clone)]
-pub struct MemoryPatch {
-    pub category: Option<String>,
-    pub content: Option<String>,
-    pub source: Option<String>,
-    pub status: Option<String>,
-    pub superseded_by: Option<String>,
-    pub archived_at: Option<String>,
-    pub pinned: Option<bool>,
-}
-
-pub async fn update_memory(
-    state: &AppState,
-    id: &str,
-    patch: MemoryPatch,
-    updated_by: &str,
-) -> Result<(Memory, Vec<String>)> {
-    let existing = get_memory(state, id).await?;
-    let content_changed = patch.content.is_some();
-    let category_changed = patch.category.is_some();
-    let category = match patch.category {
-        Some(c) => {
-            let t = c.trim();
-            if t.is_empty() {
-                return Err(anyhow!("分类不能为空"));
-            }
-            t.to_string()
-        }
-        None => existing.category.clone(),
-    };
-    let content = match patch.content {
-        Some(c) => normalize_memory_content(&c)?,
-        None => existing.content.clone(),
-    };
-    let source = match patch.source {
-        Some(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                return Err(anyhow!("来源不能为空"));
-            }
-            t.to_string()
-        }
-        None => existing.source.clone(),
-    };
-    let status = patch
-        .status
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| existing.status.clone());
-    if !matches!(status.as_str(), "active" | "superseded" | "archived") {
-        return Err(anyhow!(
-            "无效的记忆状态：{status}（仅支持 active / superseded / archived）"
-        ));
-    }
-    let superseded_by = match status.as_str() {
-        "superseded" => {
-            let target = patch
-                .superseded_by
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| existing.superseded_by.clone())
-                .unwrap_or_default();
-            if target.is_empty() {
-                return Err(anyhow!(
-                    "标记为 superseded 时需要提供 superseded_by 指向替代它的记忆"
-                ));
-            }
-            if target == existing.id {
-                return Err(anyhow!("superseded_by 不能指向自身"));
-            }
-            Some(target)
-        }
-        "archived" => patch
-            .superseded_by
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        _ => None,
-    };
-    let archived_at = match status.as_str() {
-        "archived" => Some(
-            patch
-                .archived_at
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| existing.archived_at.clone())
-                .unwrap_or_else(now),
-        ),
-        _ => None,
-    };
-    let pinned = patch.pinned.unwrap_or(existing.pinned);
-    let ts = now();
-    sqlx::query(
-        "UPDATE memories SET category = ?, content = ?, source = ?, status = ?, superseded_by = ?, archived_at = ?, pinned = ?, updated_at = ?, updated_by = ? WHERE id = ?",
-    )
-    .bind(&category)
-    .bind(&content)
-    .bind(&source)
-    .bind(&status)
-    .bind(&superseded_by)
-    .bind(&archived_at)
-    .bind(pinned)
-    .bind(&ts)
-    .bind(updated_by)
-    .bind(id)
-    .execute(state.db())
-    .await?;
-    let memory = get_memory(state, id).await?;
-    let mut hints = memory_audit_hints(&memory.content);
-    if content_changed || category_changed {
-        hints.extend(
-            memory_target_hints(
-                state,
-                &memory.scope,
-                memory.project_id.as_deref(),
-                memory.team_id.as_deref(),
-                &memory.category,
-                &memory.content,
-                Some(&memory.id),
-            )
-            .await,
-        );
-    }
-    emit_event(
-        state,
-        memory.project_id.as_deref(),
-        None,
-        "memory.updated",
-        &format!("更新{}记忆「{}」", memory.scope, memory.category),
-        json!({
-            "memory_id": memory.id,
-            "scope": memory.scope,
-            "status": memory.status,
-            "superseded_by": memory.superseded_by,
-            "archived_at": memory.archived_at,
-            "pinned": memory.pinned,
-            "action": "updated"
-        }),
-    )
-    .await;
-    if let Some(pid) = memory.project_id.as_deref() {
-        state.broadcast(Some(pid), "memory", json!({"memory_id": memory.id}));
-        touch_project(state, pid).await;
-    } else {
-        state
-            .broadcast(None, "memory", json!({"memory_id": memory.id, "scope": memory.scope}));
-    }
-    Ok((memory, hints))
 }
 
 pub async fn post_report(
@@ -2015,7 +1623,7 @@ pub async fn post_report(
     .await?;
     if kind == "delivery" {
         let ts = now();
-        sqlx::query("UPDATE projects SET delivery_submitted = 1, updated_at = ?, last_activity_at = ? WHERE id = ?")
+        sqlx::query("UPDATE projects SET delivery_submitted = 1, accepted_at = NULL, updated_at = ?, last_activity_at = ? WHERE id = ?")
             .bind(&ts)
             .bind(&ts)
             .bind(&project_id)
@@ -2030,7 +1638,14 @@ pub async fn post_report(
             json!({"message_id": msg.id}),
         )
         .await;
-        state.broadcast(Some(&project_id), "project", json!({"delivery_submitted": true}));
+        if let Err(error) = freeze_project_for_delivery(state, &project_id).await {
+            tracing::warn!("冻结交付项目后台任务失败: {error:#}");
+        }
+        state.broadcast(
+            Some(&project_id),
+            "project",
+            json!({"delivery_submitted": true, "accepted_at": null}),
+        );
         update_project_waiting_flag(state, &project_id).await;
     } else {
         emit_event(
@@ -2046,384 +1661,99 @@ pub async fn post_report(
     Ok(msg)
 }
 
-pub const MEMORY_INJECT_MAX_ITEMS: usize = 30;
-pub const MEMORY_INJECT_MAX_CHARS: usize = 4000;
-
-/// 精炼记忆注入项：只给 id/scope/category/content/source/updated_at，不注入历史版本与审计字段。
-pub fn memory_injection_item(memory: &Memory, content_override: Option<&str>) -> Value {
-    json!({
-        "id": memory.id,
-        "scope": memory.scope,
-        "category": memory.category,
-        "content": content_override.unwrap_or(&memory.content),
-        "source": memory.source,
-        "updated_at": memory.updated_at,
-    })
-}
-
-/// 仅选取 active 记忆，并按条数/字数预算截断（保持传入顺序）。
-/// 返回 (注入项, 注入字数, 是否截断)。
-pub fn select_memory_injection(
-    memories: &[Memory],
-    max_items: usize,
-    max_chars: usize,
-) -> (Vec<Value>, usize, bool) {
-    let mut out: Vec<Value> = Vec::new();
-    let mut used = 0usize;
-    let mut truncated = false;
-    for memory in memories.iter().filter(|m| m.status == "active") {
-        if out.len() >= max_items {
-            truncated = true;
-            break;
-        }
-        let chars = memory.content.chars().count();
-        if used + chars > max_chars {
-            let remaining = max_chars.saturating_sub(used);
-            if out.is_empty() && remaining > 0 {
-                let clipped: String = memory.content.chars().take(remaining).collect();
-                let clipped_len = clipped.chars().count();
-                out.push(memory_injection_item(memory, Some(&clipped)));
-                used += clipped_len;
-            }
-            truncated = true;
-            break;
-        }
-        out.push(memory_injection_item(memory, None));
-        used += chars;
-    }
-    (out, used, truncated)
-}
-
-pub fn memory_full_item(memory: &Memory) -> Value {
-    json!({
-        "id": memory.id,
-        "project_id": memory.project_id,
-        "team_id": memory.team_id,
-        "scope": memory.scope,
-        "category": memory.category,
-        "content": memory.content,
-        "source": memory.source,
-        "updated_by": memory.updated_by,
-        "status": memory.status,
-        "superseded_by": memory.superseded_by,
-        "archived_at": memory.archived_at,
-        "pinned": memory.pinned,
-        "created_at": memory.created_at,
-        "updated_at": memory.updated_at,
-    })
-}
-
-pub async fn build_state_snapshot(
-    state: &AppState,
-    project_id: &str,
-    member_id: Option<&str>,
-    conversation_id: Option<&str>,
-    limit: Option<i64>,
-    include_archived: bool,
-) -> Result<Value> {
-    let project = get_project(state, project_id).await?;
-    let members = list_members(state, project_id).await?;
-    let me = match member_id {
-        Some(mid) => members.iter().find(|m| m.id == mid).cloned(),
-        None => None,
+/// 交付提交后冻结后台自动工作：
+/// - 自动暂停已启用的定时任务（记录 auto_paused，退回修改时可恢复）；
+/// - 取消所有尚未执行的内部触发，只保留用户显式消息；
+/// - 中止正在执行的纯定时任务轮次，避免交付后继续消耗 Agent。
+pub async fn freeze_project_for_delivery(state: &AppState, project_id: &str) -> Result<()> {
+    let ts = now();
+    sqlx::query(
+        "UPDATE schedules SET enabled = 0, auto_paused = 1, updated_at = ? WHERE project_id = ? AND enabled = 1",
+    )
+    .bind(&ts)
+    .bind(project_id)
+    .execute(state.db())
+    .await?;
+    sqlx::query(
+        "UPDATE inbox SET status = 'cancelled' WHERE project_id = ? AND status = 'pending' AND trigger_type <> 'user_message'",
+    )
+    .bind(project_id)
+    .execute(state.db())
+    .await?;
+    let scheduled_members: Vec<(String,)> = sqlx::query_as(
+        "SELECT member_id FROM inbox
+         WHERE project_id = ? AND status = 'processing'
+         GROUP BY member_id
+         HAVING SUM(CASE WHEN trigger_type <> 'scheduled' THEN 1 ELSE 0 END) = 0",
+    )
+    .bind(project_id)
+    .fetch_all(state.db())
+    .await?;
+    let tokens = {
+        let cancels = state.inner.cancels.lock();
+        scheduled_members
+            .iter()
+            .filter_map(|(member_id,)| cancels.get(member_id).cloned())
+            .collect::<Vec<_>>()
     };
-    const SNAPSHOT_WORK_ITEM_DESC_CHARS: usize = 120;
-    const SNAPSHOT_WORK_ITEM_NOTE_CHARS: usize = 200;
-    const SNAPSHOT_ARTIFACT_DESC_CHARS: usize = 160;
-    const SNAPSHOT_ARTIFACT_PREVIEW_CHARS: usize = 100;
-    let work_items = sqlx::query_as::<_, WorkItem>(
-        "SELECT * FROM work_items WHERE project_id = ? ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'todo' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, created_at",
+    for token in tokens {
+        token.cancel();
+    }
+    state.broadcast(Some(project_id), "schedule", json!({"changed": "delivery_frozen"}));
+    state.broadcast(Some(project_id), "inbox", json!({"changed": "delivery_frozen"}));
+    Ok(())
+}
+
+/// 退回修改时恢复交付冻结期间自动暂停的定时任务；已过期的一次性任务不补触发。
+pub async fn restore_delivery_paused_schedules(state: &AppState, project_id: &str) -> Result<()> {
+    let now_utc = chrono::Utc::now();
+    let now_ts = crate::schedule::format_ts(now_utc);
+    let paused: Vec<(String, String, i64, String, String)> = sqlx::query_as(
+        "SELECT id, schedule_type, interval_minutes, daily_time, next_run_at
+         FROM schedules WHERE project_id = ? AND auto_paused = 1",
     )
     .bind(project_id)
     .fetch_all(state.db())
     .await?;
-    let work_items_payload: Vec<Value> = work_items
-        .iter()
-        .map(|w| {
-            let mut item = json!({
-                "id": w.id,
-                "title": w.title,
-                "status": w.status,
-                "owner_member_id": w.owner_member_id,
-                "priority": w.priority,
-                "waiting_on": w.waiting_on,
-                "updated_at": w.updated_at
-            });
-            // done/cancelled 只保留索引字段；在办事项保留短摘要，完整内容按 id 查询。
-            if w.status != "done" && w.status != "cancelled" {
-                let description_chars = w.description.chars().count();
-                let note_chars = w.note.chars().count();
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert(
-                        "description".to_string(),
-                        json!(truncate_chars(&w.description, SNAPSHOT_WORK_ITEM_DESC_CHARS)),
-                    );
-                    obj.insert("description_chars".to_string(), json!(description_chars));
-                    obj.insert(
-                        "description_truncated".to_string(),
-                        json!(description_chars > SNAPSHOT_WORK_ITEM_DESC_CHARS),
-                    );
-                    obj.insert(
-                        "note".to_string(),
-                        json!(truncate_chars(&w.note, SNAPSHOT_WORK_ITEM_NOTE_CHARS)),
-                    );
-                    obj.insert("note_chars".to_string(), json!(note_chars));
-                    obj.insert(
-                        "note_truncated".to_string(),
-                        json!(note_chars > SNAPSHOT_WORK_ITEM_NOTE_CHARS),
-                    );
-                }
-            }
-            item
-        })
-        .collect();
-    let artifacts = sqlx::query_as::<_, Artifact>(
-        "SELECT id, project_id, member_id, title, kind, path, description, substr(COALESCE(content, ''), 1, 1200) AS content, url, version, created_at, updated_at FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC LIMIT 30",
-    )
-    .bind(project_id)
-    .fetch_all(state.db())
-    .await?;
-    let artifacts_payload: Vec<Value> = artifacts
-        .iter()
-        .map(|a| {
-            let preview = truncate_chars(a.content.as_deref().unwrap_or(""), SNAPSHOT_ARTIFACT_PREVIEW_CHARS);
-            json!({
-                "id": a.id,
-                "title": a.title,
-                "kind": a.kind,
-                "path": a.path,
-                "description": truncate_chars(&a.description, SNAPSHOT_ARTIFACT_DESC_CHARS),
-                "content_preview": preview,
-                "has_content": a.content.as_deref().map(|c| !c.is_empty()).unwrap_or(false),
-                "url": a.url,
-                "version": a.version,
-                "updated_at": a.updated_at
-            })
-        })
-        .collect();
-    let decisions = sqlx::query_as::<_, Decision>(
-        "SELECT * FROM decisions WHERE project_id = ? ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, created_at DESC LIMIT 25",
-    )
-    .bind(project_id)
-    .fetch_all(state.db())
-    .await?;
-    let decisions_payload: Vec<Value> = decisions
-        .iter()
-        .map(|d| {
-            if d.status == "open" {
-                json!({
-                    "id": d.id,
-                    "kind": d.kind,
-                    "title": d.title,
-                    "background": d.background,
-                    "options": d.options,
-                    "recommendation": d.recommendation,
-                    "status": d.status,
-                    "created_by_name": d.created_by_name,
-                    "created_at": d.created_at
-                })
-            } else {
-                json!({
-                    "id": d.id,
-                    "kind": d.kind,
-                    "title": d.title,
-                    "status": d.status,
-                    "chosen_option": d.chosen_option,
-                    "chosen_label": d.chosen_label,
-                    "user_response": truncate_chars(&d.user_response.clone().unwrap_or_default(), 300),
-                    "resolved_at": d.resolved_at,
-                    "created_at": d.created_at
-                })
-            }
-        })
-        .collect();
-    let all_memories = sqlx::query_as::<_, Memory>(
-        "SELECT * FROM memories
-         WHERE ((scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user')
-         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'superseded' THEN 1 ELSE 2 END,
-                  CASE scope WHEN 'user' THEN 0 WHEN 'project' THEN 1 WHEN 'team' THEN 2 ELSE 3 END,
-                  CASE category WHEN '用户偏好' THEN 0 WHEN '约束条件' THEN 1 WHEN '已定决策' THEN 2 WHEN '协作约定' THEN 3 WHEN '产物索引' THEN 4 ELSE 5 END,
-                  updated_at DESC",
-    )
-    .bind(project_id)
-    .bind(&project.team_id)
-    .fetch_all(state.db())
-    .await?;
-    let active_count = all_memories.iter().filter(|m| m.status == "active").count();
-    let active_chars: usize = all_memories
-        .iter()
-        .filter(|m| m.status == "active")
-        .map(|m| m.content.chars().count())
-        .sum();
-    let archived_count = all_memories.iter().filter(|m| m.status == "archived").count();
-    let last_governance_at = all_memories
-        .iter()
-        .map(|m| m.updated_at.clone())
-        .max();
-    let (injected_memories, injected_chars, truncated) =
-        select_memory_injection(&all_memories, MEMORY_INJECT_MAX_ITEMS, MEMORY_INJECT_MAX_CHARS);
-    let injected_count = injected_memories.len();
-    let (memories_payload, summary_injected_count, summary_injected_chars, summary_truncated) =
-        if include_archived {
-            (
-                all_memories.iter().map(memory_full_item).collect::<Vec<_>>(),
-                active_count,
-                active_chars,
-                false,
-            )
+    for (id, schedule_type, interval_minutes, daily_time, next_run_at) in paused {
+        let restore = if schedule_type == "once" {
+            chrono::DateTime::parse_from_rfc3339(&next_run_at)
+                .map(|dt| dt.with_timezone(&chrono::Utc) > now_utc)
+                .unwrap_or(false)
         } else {
-            (
-                injected_memories,
-                injected_count,
-                injected_chars,
-                truncated,
-            )
+            true
         };
-    let mut memory_summary = json!({
-        "active_count": active_count,
-        "active_chars": active_chars,
-        "archived_count": archived_count,
-        "injected_count": summary_injected_count,
-        "injected_chars": summary_injected_chars,
-        "truncated": summary_truncated,
-        "last_governance_at": last_governance_at,
-    });
-    if summary_truncated {
-        if let Some(obj) = memory_summary.as_object_mut() {
-            obj.insert(
-                "note".to_string(),
-                json!("记忆已截断，完整列表用 domo_list_state 查询（include_archived=true）"),
-            );
+        if restore {
+            let next_ts = if schedule_type == "once" {
+                next_run_at
+            } else {
+                crate::schedule::compute_next_run(
+                    &schedule_type,
+                    interval_minutes,
+                    &daily_time,
+                    now_utc,
+                )
+                .map(crate::schedule::format_ts)
+                .unwrap_or_else(|_| now_ts.clone())
+            };
+            sqlx::query(
+                "UPDATE schedules SET enabled = 1, auto_paused = 0, next_run_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&next_ts)
+            .bind(&now_ts)
+            .bind(&id)
+            .execute(state.db())
+            .await?;
+        } else {
+            sqlx::query("UPDATE schedules SET auto_paused = 0, updated_at = ? WHERE id = ?")
+                .bind(&now_ts)
+                .bind(&id)
+                .execute(state.db())
+                .await?;
         }
     }
-    let conversations = sqlx::query_as::<_, Conversation>(
-        "SELECT * FROM conversations WHERE project_id = ? ORDER BY updated_at DESC",
-    )
-    .bind(project_id)
-    .fetch_all(state.db())
-    .await?;
-    let limit = limit.unwrap_or(40).clamp(1, 200);
-    // 只注入会话索引与最后一条消息摘要，完整最近消息按需通过
-    // domo_list_state(conversation_id=..., limit=...) 拉取，避免把全部会话历史重复塞进每轮上下文。
-    let mut conversation_index = Vec::new();
-    for conv in &conversations {
-        if conv.kind == "dm" {
-            if let Some(mid) = member_id {
-                if conv.member_a_id.as_deref() != Some(mid) && conv.member_b_id.as_deref() != Some(mid) {
-                    continue;
-                }
-            }
-        }
-        let message_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
-        )
-        .bind(&conv.id)
-        .fetch_one(state.db())
-        .await
-        .unwrap_or(0);
-        let last_message: Option<Message> = sqlx::query_as::<_, Message>(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        )
-        .bind(&conv.id)
-        .fetch_optional(state.db())
-        .await?;
-        let last_message_json = last_message.map(|m| {
-            json!({
-                "sender_type": m.sender_type,
-                "sender_name": m.sender_name,
-                "kind": m.kind,
-                "title": m.title,
-                "content_preview": truncate_chars(&m.content, 160),
-                "created_at": m.created_at
-            })
-        });
-        conversation_index.push(json!({
-            "id": conv.id,
-            "kind": conv.kind,
-            "title": conv.title,
-            "parent_id": conv.parent_id,
-            "updated_at": conv.updated_at,
-            "message_count": message_count,
-            "last_message": last_message_json
-        }));
-    }
-    const SNAPSHOT_MSG_MAX_CHARS: usize = 500;
-    const SNAPSHOT_FOCUSED_TOTAL_CHARS: usize = 12_000;
-    let focused_messages: Vec<Value> = if let Some(cid) = conversation_id {
-        let msgs = sqlx::query_as::<_, Message>(
-            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at DESC LIMIT ?",
-        )
-        .bind(cid)
-        .bind(limit)
-        .fetch_all(state.db())
-        .await?;
-        let mut selected: Vec<Value> = Vec::new();
-        let mut used_chars = 0usize;
-        // 从最新消息向前按预算选取，避免旧长消息（如历史拼接）把上下文撑爆（H4）。
-        for m in msgs.iter() {
-            let content = truncate_chars(&m.content, SNAPSHOT_MSG_MAX_CHARS);
-            let cost = content.chars().count();
-            if !selected.is_empty() && used_chars + cost > SNAPSHOT_FOCUSED_TOTAL_CHARS {
-                break;
-            }
-            used_chars += cost;
-            let original_chars = m.content.chars().count();
-            selected.push(json!({
-                "id": m.id,
-                "sender_type": m.sender_type,
-                "sender_name": m.sender_name,
-                "kind": m.kind,
-                "title": m.title,
-                "content": content,
-                "original_chars": original_chars,
-                "truncated": original_chars > SNAPSHOT_MSG_MAX_CHARS,
-                "refs": m.refs,
-                "created_at": m.created_at
-            }));
-        }
-        selected.reverse();
-        selected
-    } else {
-        Vec::new()
-    };
-    Ok(json!({
-        "now": now(),
-        "project": {
-            "id": project.id,
-            "name": project.name,
-            "goal": project.goal,
-            "background": project.background,
-            "expected_outcome": project.expected_outcome,
-            "constraints": project.constraints,
-            "workspace_path": project.workspace_path,
-            "output_dir": project.output_dir_name(),
-            "status": project.status,
-            "delivery_submitted": project.delivery_submitted,
-            "guardrails": project.guardrails,
-            "budget_limit_usd": project.budget_limit_usd,
-            "budget_used_usd": project.budget_used_usd,
-            "team_name": project.team_name,
-            "team_revision": project.team_revision,
-        },
-        "me": me.map(|m| json!({
-            "id": m.id, "name": m.name, "title": m.title, "kind": m.kind, "role_key": m.role_key,
-            "status": m.status
-        })),
-        "members": members.iter().map(|m| json!({
-            "id": m.id, "name": m.name, "title": m.title, "kind": m.kind, "role_key": m.role_key,
-            "status": m.status, "current_work": m.current_work
-        })).collect::<Vec<_>>(),
-        "work_items": work_items_payload,
-        "artifacts": artifacts_payload,
-        "decisions": decisions_payload,
-        "memories": memories_payload,
-        "memory_summary": memory_summary,
-        "conversations": conversation_index,
-        "focused_conversation_messages": focused_messages,
-        "detail_hint": "本快照只保留索引与摘要：工作项/产物/决策完整内容按 id 调用 domo_list_state(work_item_id/artifact_id/decision_id=...)，某会话最近消息用 domo_list_state(conversation_id=..., limit=...)，工作区文件内容直接读取 path。",
-        "guardrails_hint": "用户明确声明的把关规则必须遵守；对外副作用动作（推送、发布、部署、删除工作区外文件、付费等）默认需要用户确认。",
-        "collab_tools_hint": "你有一个名为 domo_collab 的协作 MCP 工具集：domo_list_state, domo_send_message, domo_start_thread, domo_reply, domo_share_artifact, domo_update_work_item, domo_request_decision, domo_post_report, domo_update_memory, domo_request_approval。请通过这些工具完成协作动作。"
-    }))
+    state.broadcast(Some(project_id), "schedule", json!({"changed": "delivery_restored"}));
+    Ok(())
 }
 
 pub async fn find_member_by_token(state: &AppState, token: &str) -> Result<Member> {

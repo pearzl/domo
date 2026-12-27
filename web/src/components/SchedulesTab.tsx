@@ -20,10 +20,18 @@ export interface SchedulesTabProps {
 type EditorState = { mode: 'create' } | { mode: 'edit'; schedule: Schedule };
 
 function timingLabel(s: Schedule): string {
+  if (s.schedule_type === 'once') return `仅一次 · ${formatDateTime(s.next_run_at)}`;
   if (s.schedule_type === 'daily') return `每天 ${s.daily_time || '09:00'}`;
   const n = Number(s.interval_minutes) || 0;
   if (n >= 60 && n % 60 === 0) return `每 ${n / 60} 小时`;
   return `每 ${n} 分钟`;
+}
+
+function toDateTimeLocal(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date(Date.now() + 10 * 60_000);
+  const safe = Number.isNaN(d.getTime()) ? new Date(Date.now() + 10 * 60_000) : d;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${safe.getFullYear()}-${pad(safe.getMonth() + 1)}-${pad(safe.getDate())}T${pad(safe.getHours())}:${pad(safe.getMinutes())}`;
 }
 
 function nextRunLabel(iso: string): string {
@@ -97,8 +105,9 @@ export function SchedulesTab({ projectId, schedules, members, archived, onRefetc
   return (
     <div className="tab-body schedules-tab">
       <p className="tab-lead">
-        定时任务会按设定的间隔或每日时间自动唤醒指定成员执行检查（例如让运维角色定期查看 GitHub issue/PR）。GitHub
-        等外部操作由该成员配置的 Skills / MCP 与 Agent 完成；没有新变化时成员会保持静默，需要你拍板或涉及对外动作时会发起决策/审批。
+        定时任务会按设定的间隔、每日时间或一次性时间自动唤醒指定成员执行检查（例如让运维角色定期查看 GitHub
+        issue/PR，或成员在执行长任务时给自己定的提醒）。GitHub 等外部操作由该成员配置的 Skills / MCP 与 Agent
+        完成；没有新变化时成员会保持静默，需要你拍板或涉及对外动作时会发起决策/审批。
       </p>
 
       <div className="tab-toolbar">
@@ -130,12 +139,13 @@ export function SchedulesTab({ projectId, schedules, members, archived, onRefetc
             const member = memberById.get(s.member_id);
             const memberBlocked = member ? member.status === 'paused' || member.status === 'stopped' : true;
             const busy = actionId === s.id;
+            const oneShotDone = s.schedule_type === 'once' && !s.enabled && !!s.last_run_at;
             return (
               <div key={s.id} className={cx('schedule-card', !s.enabled && 'is-disabled')}>
                 <div className="schedule-card-head">
                   <div className="schedule-title-row">
                     <span className="schedule-name">{s.name}</span>
-                    <Chip tone={s.enabled ? 'ok' : 'neutral'}>{s.enabled ? '已启用' : '已停用'}</Chip>
+                    <Chip tone={s.enabled ? 'ok' : 'neutral'}>{s.enabled ? '已启用' : oneShotDone ? '已触发' : '已停用'}</Chip>
                   </div>
                   <span className="schedule-member" title={member ? `执行成员：${member.name}` : '成员不存在'}>
                     <Icon name="user" size={12} />
@@ -272,13 +282,22 @@ function ScheduleEditorModal({
   const isEdit = !!schedule;
   const [name, setName] = useState(schedule?.name || '');
   const [memberId, setMemberId] = useState(schedule?.member_id || defaultMemberId(members));
-  const [scheduleType, setScheduleType] = useState<'interval' | 'daily'>(
-    schedule?.schedule_type === 'daily' ? 'daily' : 'interval',
+  const [scheduleType, setScheduleType] = useState<'interval' | 'daily' | 'once'>(
+    schedule?.schedule_type === 'daily'
+      ? 'daily'
+      : schedule?.schedule_type === 'once'
+        ? 'once'
+        : 'interval',
   );
   const [intervalMinutes, setIntervalMinutes] = useState(
-    String(schedule && schedule.schedule_type !== 'daily' ? schedule.interval_minutes : 60),
+    String(schedule && schedule.schedule_type === 'interval' ? schedule.interval_minutes : 60),
   );
   const [dailyTime, setDailyTime] = useState(schedule?.daily_time || '09:00');
+  const [onceAt, setOnceAt] = useState(
+    toDateTimeLocal(
+      schedule?.schedule_type === 'once' && schedule.enabled ? schedule.next_run_at : undefined,
+    ),
+  );
   const [prompt, setPrompt] = useState(schedule?.prompt || '');
   const [enabled, setEnabled] = useState(schedule ? schedule.enabled : true);
   const [pending, setPending] = useState(false);
@@ -308,9 +327,15 @@ function ScheduleEditorModal({
         setError('间隔分钟数需为 1 到 43200 之间的整数（最长 30 天）');
         return;
       }
-    } else if (!/^\d{2}:\d{2}$/.test(dailyTime)) {
+    } else if (scheduleType === 'daily' && !/^\d{2}:\d{2}$/.test(dailyTime)) {
       setError('请选择每日执行时间（HH:MM）');
       return;
+    } else if (scheduleType === 'once') {
+      const ts = new Date(onceAt).getTime();
+      if (!onceAt || Number.isNaN(ts)) {
+        setError('请选择一次性执行时间');
+        return;
+      }
     }
     setPending(true);
     setError(null);
@@ -324,6 +349,7 @@ function ScheduleEditorModal({
       };
       if (scheduleType === 'interval') body.interval_minutes = minutes;
       if (scheduleType === 'daily') body.daily_time = dailyTime;
+      if (scheduleType === 'once') body.once_at = new Date(onceAt).toISOString();
       if (isEdit && schedule) {
         await api.patch(
           `/projects/${encodeURIComponent(projectId)}/schedules/${encodeURIComponent(schedule.id)}`,
@@ -399,10 +425,13 @@ function ScheduleEditorModal({
             id="sch-type"
             className="input"
             value={scheduleType}
-            onChange={(e) => setScheduleType(e.target.value === 'daily' ? 'daily' : 'interval')}
+            onChange={(e) =>
+              setScheduleType(e.target.value === 'daily' ? 'daily' : e.target.value === 'once' ? 'once' : 'interval')
+            }
           >
             <option value="interval">按间隔重复</option>
             <option value="daily">每日固定时间</option>
+            <option value="once">仅一次</option>
           </select>
           <div className="hint">按本机时区计算下次执行时间。</div>
         </div>
@@ -422,7 +451,7 @@ function ScheduleEditorModal({
             />
             <div className="hint">例如 60 表示每小时一次；创建后从该间隔开始计算首次执行时间，可用「立即执行」先试跑。</div>
           </div>
-        ) : (
+        ) : scheduleType === 'daily' ? (
           <div className="field">
             <label htmlFor="sch-daily">每日执行时间 *</label>
             <input
@@ -433,6 +462,18 @@ function ScheduleEditorModal({
               onChange={(e) => setDailyTime(e.target.value)}
             />
             <div className="hint">每天到该时间触发一次；若当天时间已过，则从明天开始。</div>
+          </div>
+        ) : (
+          <div className="field">
+            <label htmlFor="sch-once">执行时间 *</label>
+            <input
+              id="sch-once"
+              className="input"
+              type="datetime-local"
+              value={onceAt}
+              onChange={(e) => setOnceAt(e.target.value)}
+            />
+            <div className="hint">到点触发一次后自动停用；成员可通过工具给自己设定这类一次性提醒。</div>
           </div>
         )}
 

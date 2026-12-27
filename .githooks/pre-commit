@@ -15,3 +15,9 @@ RUSTFLAGS="-D warnings" cargo check --all-targets --quiet
 
 echo "[pre-commit] cargo clippy --all-targets -- -D warnings"
 cargo clippy --all-targets --quiet -- -D warnings
+
+cd "$REPO_ROOT"
+if command -v node >/dev/null 2>&1; then
+  echo "[pre-commit] contracts generator up-to-date check"
+  node scripts/gen-contracts.mjs --check
+fi

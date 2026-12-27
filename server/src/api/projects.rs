@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::{cancel_member_token, cancel_project_tokens, decorate_project, ok, ApiError, ApiResult};
 use crate::api::teams::team_json;
 use crate::collab;
-use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Memory, Message, Project, Schedule, Team, WorkItem};
+use crate::models::{new_id, now, Artifact, Conversation, Decision, Event, Member, Message, Project, Team};
 use crate::state::AppState;
 
 fn sval(value: &Value, key: &str) -> String {
@@ -378,6 +378,7 @@ pub async fn update_project(
     .bind(&id)
     .execute(state.db())
     .await?;
+    state.touch_project_progress(&id);
     let paused_marker: Option<String> = sqlx::query_scalar(
         "SELECT value FROM settings WHERE key = ?",
     )
@@ -439,6 +440,8 @@ pub async fn update_project(
     ok(json!({ "project": decorate_project(&state, &project).await }))
 }
 
+/// 项目工作台骨架：只带轻量公共状态（成员/会话/决策/产物元数据/用量/链路状态），
+/// 消息、工作项、记忆、活动与定时任务分别走独立分页接口按需加载。
 pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
     let project = collab::get_project(&state, &id).await?;
     let decorated = decorate_project(&state, &project).await;
@@ -450,21 +453,31 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     .bind(&id)
     .fetch_all(state.db())
     .await?;
-    let messages = sqlx::query_as::<_, Message>(
-        "SELECT * FROM messages WHERE project_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 5000",
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT conversation_id, COUNT(*) FROM messages WHERE project_id = ? GROUP BY conversation_id",
     )
     .bind(&id)
     .fetch_all(state.db())
     .await?;
-    let work_items = sqlx::query_as::<_, WorkItem>(
-        "SELECT * FROM work_items WHERE project_id = ? ORDER BY CASE status WHEN 'in_progress' THEN 0 WHEN 'blocked' THEN 1 WHEN 'todo' THEN 2 WHEN 'done' THEN 3 ELSE 4 END, created_at ASC",
-    )
-    .bind(&id)
-    .fetch_all(state.db())
-    .await?;
+    let conversations_json: Vec<Value> = conversations
+        .iter()
+        .map(|conv| {
+            let count = counts
+                .iter()
+                .find(|(cid, _)| cid == &conv.id)
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            let mut value = serde_json::to_value(conv).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("message_count".to_string(), json!(count));
+            }
+            value
+        })
+        .collect();
     let member_views = collab::member_views_with_work(&state, &id, &members).await?;
+    // 列表接口不返回产物正文，预览时再通过 /artifacts/{aid}/content 或 /raw 读取。
     let artifacts = sqlx::query_as::<_, Artifact>(
-        "SELECT * FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC",
+        "SELECT id, project_id, member_id, title, kind, path, description, NULL AS content, url, version, created_at, updated_at FROM artifacts WHERE project_id = ? ORDER BY updated_at DESC",
     )
     .bind(&id)
     .fetch_all(state.db())
@@ -475,40 +488,50 @@ pub async fn get_bundle(State(state): State<AppState>, Path(id): Path<String>) -
     .bind(&id)
     .fetch_all(state.db())
     .await?;
-    let memories = sqlx::query_as::<_, Memory>(
-        "SELECT * FROM memories WHERE (scope = 'project' AND project_id = ?) OR (scope = 'team' AND team_id = ?) OR scope = 'user' ORDER BY CASE scope WHEN 'project' THEN 0 WHEN 'team' THEN 1 ELSE 2 END, updated_at DESC",
-    )
-    .bind(&id)
-    .bind(&project.team_id)
-    .fetch_all(state.db())
-    .await?;
-    let events = sqlx::query_as::<_, Event>(
-        "SELECT * FROM events WHERE project_id = ? ORDER BY id DESC LIMIT 400",
-    )
-    .bind(&id)
-    .fetch_all(state.db())
-    .await?;
-    let schedules = sqlx::query_as::<_, Schedule>(
-        "SELECT * FROM schedules WHERE project_id = ? ORDER BY created_at ASC, rowid ASC",
-    )
-    .bind(&id)
-    .fetch_all(state.db())
-    .await?;
     let usage = collab::get_usage_summary(&state, &id).await?;
+    let chain_notice = compute_chain_notice(&state, &id).await?;
+    let latest_delivery: Option<Message> = sqlx::query_as::<_, Message>(
+        "SELECT * FROM messages WHERE project_id = ? AND kind = 'delivery' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_optional(state.db())
+    .await?;
     ok(json!({
         "project": decorated,
         "latest_team_revision": latest_rev,
         "members": member_views,
-        "conversations": conversations,
-        "messages": messages,
-        "work_items": work_items,
+        "conversations": conversations_json,
         "artifacts": artifacts,
         "decisions": decisions,
-        "memories": memories,
-        "events": events,
-        "schedules": schedules,
-        "usage": usage
+        "usage": usage,
+        "chain_notice": chain_notice,
+        "latest_delivery": latest_delivery
     }))
+}
+
+async fn compute_chain_notice(state: &AppState, project_id: &str) -> Result<Option<Event>, ApiError> {
+    let latest: Option<Event> = sqlx::query_as::<_, Event>(
+        "SELECT * FROM events WHERE project_id = ? AND event_type IN ('chain.stop', 'chain.limit') ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .fetch_optional(state.db())
+    .await?;
+    let Some(event) = latest else {
+        return Ok(None);
+    };
+    let continued: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE project_id = ? AND sender_type = 'user' AND created_at > ?",
+    )
+    .bind(project_id)
+    .bind(&event.created_at)
+    .fetch_one(state.db())
+    .await
+    .unwrap_or(0);
+    if continued > 0 {
+        Ok(None)
+    } else {
+        Ok(Some(event))
+    }
 }
 
 pub async fn pause_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
@@ -581,6 +604,88 @@ pub async fn archive_project(State(state): State<AppState>, Path(id): Path<Strin
     state.notify_scheduler();
     let project = collab::get_project(&state, &id).await?;
     ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RejectInput {
+    pub feedback: Option<String>,
+}
+
+pub async fn accept_project(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法验收"));
+    }
+    if !project.delivery_submitted {
+        return Err(ApiError::bad("项目当前没有待验收的交付"));
+    }
+    if project.accepted_at.is_some() {
+        return Err(ApiError::bad("项目已完成验收"));
+    }
+    let ts = now();
+    sqlx::query(
+        "UPDATE projects SET accepted_at = ?, updated_at = ?, last_activity_at = ? WHERE id = ?",
+    )
+    .bind(&ts)
+    .bind(&ts)
+    .bind(&ts)
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    sqlx::query(
+        "UPDATE inbox SET status = 'cancelled' WHERE project_id = ? AND status = 'pending' AND trigger_type <> 'user_message'",
+    )
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    state.broadcast(
+        Some(&id),
+        "project",
+        json!({ "project_id": id, "delivery_submitted": true, "accepted_at": ts }),
+    );
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await }))
+}
+
+pub async fn reject_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<RejectInput>,
+) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法退回"));
+    }
+    if !project.delivery_submitted {
+        return Err(ApiError::bad("项目当前没有待验收的交付"));
+    }
+    if project.accepted_at.is_some() {
+        return Err(ApiError::bad("项目已验收，无法退回"));
+    }
+    let feedback = input.feedback.unwrap_or_default().trim().to_string();
+    if feedback.is_empty() {
+        return Err(ApiError::bad("请填写退回修改意见"));
+    }
+    if feedback.chars().count() > 4000 {
+        return Err(ApiError::bad("退回修改意见不能超过 4000 字"));
+    }
+    let ts = now();
+    sqlx::query(
+        "UPDATE projects SET delivery_submitted = 0, accepted_at = NULL, updated_at = ?, last_activity_at = ? WHERE id = ?",
+    )
+    .bind(&ts)
+    .bind(&ts)
+    .bind(&id)
+    .execute(state.db())
+    .await?;
+    collab::restore_delivery_paused_schedules(&state, &id).await?;
+    let message = collab::user_send_message(&state, &id, &format!("【验收退回】{feedback}")).await?;
+    state.broadcast(Some(&id), "project", json!({ "project_id": id, "delivery_submitted": false, "accepted_at": null }));
+    state.broadcast(Some(&id), "message", json!({ "message_id": message.id, "conversation_id": message.conversation_id }));
+    state.notify_scheduler();
+    let project = collab::get_project(&state, &id).await?;
+    ok(json!({ "project": decorate_project(&state, &project).await, "message": message }))
 }
 
 pub async fn update_project_team(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {

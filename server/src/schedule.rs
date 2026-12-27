@@ -80,7 +80,8 @@ pub async fn trigger_due_schedules(state: &AppState, project_id: &str) -> Result
          JOIN projects p ON p.id = s.project_id
          JOIN project_members m ON m.id = s.member_id
          WHERE s.project_id = ? AND s.enabled = 1 AND s.next_run_at <= ?
-           AND p.status = 'active' AND m.status NOT IN ('paused', 'stopped')
+           AND p.status = 'active' AND p.delivery_submitted = 0 AND p.accepted_at IS NULL
+           AND m.status NOT IN ('paused', 'stopped')
          ORDER BY s.next_run_at ASC",
     )
     .bind(project_id)
@@ -92,19 +93,34 @@ pub async fn trigger_due_schedules(state: &AppState, project_id: &str) -> Result
     for s in due {
         let scheduled_for = s.next_run_at.clone();
         let now_utc = Utc::now();
-        let next = compute_next_run(&s.schedule_type, s.interval_minutes, &s.daily_time, now_utc)
-            .unwrap_or_else(|_| now_utc + Duration::minutes(60));
-        let next_ts = format_ts(next);
         let now_ts = format_ts(now_utc);
-        sqlx::query(
-            "UPDATE schedules SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(&next_ts)
-        .bind(&now_ts)
-        .bind(&now_ts)
-        .bind(&s.id)
-        .execute(state.db())
-        .await?;
+        let next_ts = if s.schedule_type == "once" {
+            // 一次性提醒触发后自动停用，不重复触发。
+            sqlx::query(
+                "UPDATE schedules SET enabled = 0, last_run_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&now_ts)
+            .bind(&now_ts)
+            .bind(&s.id)
+            .execute(state.db())
+            .await?;
+            scheduled_for.clone()
+        } else {
+            let next =
+                compute_next_run(&s.schedule_type, s.interval_minutes, &s.daily_time, now_utc)
+                    .unwrap_or_else(|_| now_utc + Duration::minutes(60));
+            let next_ts = format_ts(next);
+            sqlx::query(
+                "UPDATE schedules SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&next_ts)
+            .bind(&now_ts)
+            .bind(&now_ts)
+            .bind(&s.id)
+            .execute(state.db())
+            .await?;
+            next_ts
+        };
 
         let payload = json!({
             "schedule_id": s.id,
@@ -273,6 +289,93 @@ mod tests {
             .execute(env.state.db())
             .await
             .unwrap();
+        assert_eq!(trigger_due_schedules(&env.state, "p1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delivered_project_does_not_trigger_due_schedule() {
+        let env = test_env().await;
+        insert_fixture(&env.state, "active", "idle").await;
+        sqlx::query("UPDATE projects SET delivery_submitted = 1 WHERE id = 'p1'")
+            .execute(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(trigger_due_schedules(&env.state, "p1").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn delivery_freeze_pauses_schedules_and_restore_skips_expired_once() {
+        let env = test_env().await;
+        insert_fixture(&env.state, "active", "idle").await;
+        // 停用原周期任务，改为「已启用的一次性未来提醒」和「已启用的一次性过期提醒」各一条。
+        sqlx::query("UPDATE schedules SET schedule_type = 'once', next_run_at = '2999-01-01T00:00:00.000Z' WHERE id = 's1'")
+            .execute(env.state.db())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO schedules (id, project_id, member_id, name, prompt, schedule_type, interval_minutes, daily_time, enabled, next_run_at, last_run_at, created_at, updated_at) VALUES ('s2', 'p1', 'm1', '过期提醒', '检查', 'once', 60, '09:00', 1, '2000-01-01T00:00:00.000Z', NULL, ?, ?)",
+        )
+        .bind(now())
+        .bind(now())
+        .execute(env.state.db())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO inbox (id, project_id, member_id, trigger_type, source_message_id, conversation_id, payload, status, depth, created_at) VALUES ('i1', 'p1', 'm1', 'scheduled', 's1', NULL, '{}', 'pending', 0, ?)",
+        )
+        .bind(now())
+        .execute(env.state.db())
+        .await
+        .unwrap();
+        collab::freeze_project_for_delivery(&env.state, "p1").await.unwrap();
+        let enabled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM schedules WHERE project_id = 'p1' AND enabled = 1")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(enabled, 0);
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox WHERE project_id = 'p1' AND status = 'pending'")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+
+        collab::restore_delivery_paused_schedules(&env.state, "p1")
+            .await
+            .unwrap();
+        let s1_enabled: i64 = sqlx::query_scalar("SELECT enabled FROM schedules WHERE id = 's1'")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        let s2_enabled: i64 = sqlx::query_scalar("SELECT enabled FROM schedules WHERE id = 's2'")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(s1_enabled, 1);
+        assert_eq!(s2_enabled, 0);
+    }
+
+    #[tokio::test]
+    async fn once_schedule_triggers_once_and_disables_itself() {
+        let env = test_env().await;
+        insert_fixture(&env.state, "active", "idle").await;
+        sqlx::query(
+            "UPDATE schedules SET schedule_type = 'once', interval_minutes = 60, next_run_at = '2000-01-01T00:00:00.000Z' WHERE id = 's1'",
+        )
+        .execute(env.state.db())
+        .await
+        .unwrap();
+        assert_eq!(trigger_due_schedules(&env.state, "p1").await.unwrap(), 1);
+        let enabled: i64 = sqlx::query_scalar("SELECT enabled FROM schedules WHERE id = 's1'")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(enabled, 0);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM inbox WHERE project_id = 'p1'")
+            .fetch_one(env.state.db())
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        // 已停用，不会再次触发
         assert_eq!(trigger_due_schedules(&env.state, "p1").await.unwrap(), 0);
     }
 

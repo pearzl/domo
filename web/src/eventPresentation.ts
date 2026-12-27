@@ -140,25 +140,18 @@ export function presentEvent(ev: EventItem): EventPresentation {
       title = summary || '更新了工作项';
       tone = 'neutral';
       const status = str(data.status);
-      const waitingOn = str(data.waiting_on);
       if (status === 'blocked') {
-        if (waitingOn === 'team') {
-          tone = 'info';
-        } else if (waitingOn === 'user') {
-          tone = 'warn';
-          needsAttention = true;
-        } else if (waitingOn === 'external') {
-          tone = 'warn';
-        } else {
-          tone = 'warn';
-          needsAttention = true;
-        }
+        tone = 'warn';
       }
       break;
     }
     case 'project.created':
       title = summary || '创建了项目';
       tone = 'info';
+      break;
+    case 'project.no_progress':
+      title = summary || '项目长时间无新进展，已让小助检查当前状态';
+      tone = 'warn';
       break;
     case 'project.paused':
       title = summary || '项目已暂停';

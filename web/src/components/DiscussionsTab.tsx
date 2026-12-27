@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
-import type { Artifact, Conversation, Decision, Member, Message } from '../types';
+import type { Artifact, Conversation, Decision, Member, Message, MessagesPage } from '../types';
 import { api, errorMessage } from '../api';
 import { useToast } from './Toast';
 import { Modal } from './Modal';
@@ -14,13 +14,25 @@ import { cx, formatDateTime, relativeTime, sortByTimeAsc } from '../util';
 export interface DiscussionsTabProps {
   projectId: string;
   conversations: Conversation[];
-  messages: Message[];
   members: Member[];
   artifacts: Artifact[];
   decisions: Decision[];
   archived: boolean;
+  messageRevision: number;
   onRefetch: () => void | Promise<void>;
   onOpenArtifact: (artifactId: string) => void;
+}
+
+function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
+  const map = new Map<string, Message>();
+  for (const m of existing) map.set(m.id, m);
+  for (const m of incoming) map.set(m.id, m);
+  return [...map.values()].sort((a, b) => {
+    const ta = a.created_at || '';
+    const tb = b.created_at || '';
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    return String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0;
+  });
 }
 
 function convTitle(c: Conversation, members: Member[]): string {
@@ -49,11 +61,11 @@ const KIND_LABEL: Record<string, string> = {
 export function DiscussionsTab({
   projectId,
   conversations,
-  messages,
   members,
   artifacts,
   decisions,
   archived,
+  messageRevision,
   onRefetch,
   onOpenArtifact,
 }: DiscussionsTabProps) {
@@ -74,7 +86,7 @@ export function DiscussionsTab({
 
   const renderItem = (c: Conversation, threaded?: boolean) => {
     const title = convTitle(c, members);
-    const count = messages.filter((m) => m.conversation_id === c.id).length;
+    const count = c.message_count ?? 0;
     return (
       <button
         key={c.id}
@@ -146,7 +158,7 @@ export function DiscussionsTab({
             projectId={projectId}
             conversation={active}
             title={convTitle(active, members)}
-            allMessages={messages}
+            messageRevision={messageRevision}
             members={members}
             artifacts={artifacts}
             decisions={decisions}
@@ -188,7 +200,7 @@ interface ConversationViewerProps {
   projectId: string;
   conversation: Conversation;
   title: string;
-  allMessages: Message[];
+  messageRevision: number;
   members: Member[];
   artifacts: Artifact[];
   decisions: Decision[];
@@ -201,7 +213,7 @@ function ConversationViewer({
   projectId,
   conversation,
   title,
-  allMessages,
+  messageRevision,
   members,
   artifacts,
   decisions,
@@ -209,20 +221,62 @@ function ConversationViewer({
   onRefetch,
   onOpenArtifact,
 }: ConversationViewerProps) {
-  const msgs = useMemo(
-    () =>
-      sortByTimeAsc(
-        allMessages.filter((m) => String(m.conversation_id) === String(conversation.id)),
-        (m) => m.created_at,
-      ),
-    [allMessages, conversation.id],
-  );
-  const [text, setText] = useState('');
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [msgs, setMsgs] = useState<Message[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const msgsRef = useRef<Message[]>([]);
+  msgsRef.current = msgs;
+  const latestRequestRef = useRef(0);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const didScroll = useRef(false);
+  const prevFirstIdRef = useRef('');
+  const prevLastIdRef = useRef('');
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+
+  const loadLatest = useCallback(async (): Promise<void> => {
+    const seq = ++latestRequestRef.current;
+    const wasEmpty = msgsRef.current.length === 0;
+    const page = await api.get<MessagesPage>(
+      `/projects/${encodeURIComponent(projectId)}/messages?conversation_id=${encodeURIComponent(
+        conversation.id,
+      )}&limit=50`,
+    );
+    if (seq !== latestRequestRef.current) return;
+    const incoming = Array.isArray(page?.messages) ? page.messages : [];
+    setMsgs((prev) => mergeMessages(prev, incoming));
+    if (wasEmpty) setHasMore(Boolean(page?.has_more));
+  }, [conversation.id, projectId]);
+
+  const loadOlder = useCallback(async () => {
+    if (!hasMore || loadingOlder) return;
+    const oldest = msgsRef.current[0];
+    if (!oldest) return;
+    const el = scrollRef.current;
+    const anchor = el ? { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop } : null;
+    setLoadingOlder(true);
+    try {
+      const page = await api.get<MessagesPage>(
+        `/projects/${encodeURIComponent(projectId)}/messages?conversation_id=${encodeURIComponent(
+          conversation.id,
+        )}&before=${encodeURIComponent(oldest.id)}&limit=50`,
+      );
+      const incoming = Array.isArray(page?.messages) ? page.messages : [];
+      prependAnchorRef.current = anchor;
+      setMsgs((prev) => mergeMessages(incoming, prev));
+      setHasMore(Boolean(page?.has_more));
+    } finally {
+      setLoadingOlder(false);
+    }
+  }, [conversation.id, hasMore, loadingOlder, projectId]);
+
+  useEffect(() => {
+    void loadLatest().catch(() => undefined);
+  }, [loadLatest, messageRevision]);
+
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const voice = useVoiceInput({
     lang: 'zh-CN',
@@ -233,12 +287,29 @@ function ConversationViewer({
   const isRecording = voice.isRecording;
 
   const lastId = msgs.length > 0 ? msgs[msgs.length - 1].id : '';
+  const firstId = msgs.length > 0 ? msgs[0].id : '';
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: didScroll.current ? 'smooth' : 'auto' });
-    didScroll.current = true;
-  }, [lastId, msgs.length]);
+    const prevLast = prevLastIdRef.current;
+    const prevFirst = prevFirstIdRef.current;
+    prevLastIdRef.current = lastId;
+    prevFirstIdRef.current = firstId;
+    if (!didScroll.current) {
+      el.scrollTop = el.scrollHeight;
+      didScroll.current = true;
+      prependAnchorRef.current = null;
+      return;
+    }
+    if (prevFirst && firstId !== prevFirst && lastId === prevLast) {
+      const anchor = prependAnchorRef.current;
+      prependAnchorRef.current = null;
+      if (anchor) el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      return;
+    }
+    prependAnchorRef.current = null;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [lastId, firstId, msgs.length]);
 
   const mentioned = useMemo(
     () => members.filter((m) => m.name && text.includes(`@${m.name}`)).map((m) => m.name),
@@ -268,6 +339,7 @@ function ConversationViewer({
       );
       setText('');
       voice.clearVoiceFeedback();
+      await loadLatest().catch(() => undefined);
       await onRefetch();
     } catch (e) {
       setError(errorMessage(e));
@@ -317,6 +389,18 @@ function ConversationViewer({
           </div>
         ) : (
           <div className="msg-list msg-list-compact">
+            {hasMore ? (
+              <div className="msg-load-older">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loadingOlder}
+                  onClick={() => void loadOlder()}
+                >
+                  {loadingOlder ? '正在加载…' : '加载更早消息'}
+                </button>
+              </div>
+            ) : null}
             {msgs.map((m) => (
               <MessageItem
                 key={m.id}

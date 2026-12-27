@@ -1,0 +1,2008 @@
+/* ---------- Agent 自动发现面板 ---------- */
+.discover-panel {
+  padding: 18px 20px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.discover-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.discover-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.discover-head p {
+  margin: 0;
+}
+.discover-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.discover-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-3);
+  font-size: 13px;
+  padding: 6px 0;
+}
+.discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.discover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.discover-item.is-missing {
+  background: transparent;
+  opacity: 0.82;
+}
+.discover-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.discover-name-row,
+.discover-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.discover-item .agent-desc {
+  margin: 0;
+}
+.discover-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.discover-meta code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+.discover-note {
+  font-size: 12px;
+  color: var(--ink-3);
+  line-height: 1.5;
+}
+.discover-actions {
+  flex-shrink: 0;
+}
+.discover-missing {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px dashed var(--line);
+  padding-top: 10px;
+}
+.discover-missing .link-btn {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.discover-missing .link-btn:hover {
+  text-decoration: underline;
+}
+.discover-list-missing {
+  margin-top: 2px;
+}
+@media (max-width: 720px) {
+  .discover-item {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+/* ==========================================================================
+   Agent 自动发现
+   ========================================================================== */
+
+.discover-panel {
+  margin-bottom: 18px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.discover-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.discover-title {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.discover-head p {
+  margin: 0;
+  max-width: 660px;
+}
+
+.discover-head-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.discover-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+
+.discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.discover-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+
+.discover-item.is-missing {
+  background: var(--surface);
+  opacity: 0.86;
+}
+
+.discover-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.discover-name-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.discover-name {
+  font-size: 14px;
+  color: var(--ink);
+}
+
+.discover-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.discover-meta code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+
+.discover-note {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+
+.discover-actions {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.discover-missing {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.link-btn {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--primary);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  text-decoration: underline;
+}
+
+.discover-list-missing {
+  width: 100%;
+  opacity: 0.82;
+}
+
+@media (max-width: 720px) {
+  .discover-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .discover-actions {
+    justify-content: flex-end;
+  }
+}
+
+/* ---------- 模型选择与团队配置可读性优化 ---------- */
+.model-chip-btn {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+.model-chip-btn:hover {
+  transform: translateY(-1px);
+}
+
+.model-chip-btn.is-active {
+  cursor: default;
+}
+
+.editor-main {
+  gap: 18px;
+}
+
+.editor-card {
+  padding: 22px 24px 24px;
+  gap: 16px;
+}
+
+.role-list {
+  gap: 12px;
+}
+
+.role-card {
+  border-radius: 14px;
+}
+
+.role-card-head {
+  padding: 13px 16px;
+  gap: 12px;
+}
+
+.role-card-body {
+  padding: 18px 18px 20px;
+  background: #fcfcfe;
+}
+
+.role-head-name {
+  font-size: 14.5px;
+}
+
+.role-head-sub {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.role-expand {
+  width: 26px;
+  height: 26px;
+}
+
+.role-grid {
+  gap: 15px 18px;
+}
+
+.role-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 15px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.add-role-btn {
+  padding: 13px 14px;
+  gap: 12px;
+}
+
+/* ---------- 全局个人助理 Domo · 语音输入 · 文件夹选择器 ---------- */
+
+.domo-avatar {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  border-radius: 32%;
+  background: linear-gradient(145deg, #6d5efc 0%, #8b5cf6 46%, #22b8cf 100%);
+  box-shadow: 0 10px 24px -12px rgba(79, 70, 229, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  vertical-align: middle;
+}
+
+.domo-avatar-antenna {
+  position: absolute;
+  top: -11%;
+  left: 50%;
+  width: 2px;
+  height: 15%;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.85);
+  transform: translateX(-50%);
+}
+
+.domo-avatar-antenna::after {
+  content: "";
+  position: absolute;
+  top: -2px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fde68a;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 7px rgba(253, 230, 138, 0.95);
+}
+
+.domo-avatar-face {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 15%;
+  width: 68%;
+  height: 58%;
+  margin-top: 7%;
+  border-radius: 44%;
+  background: #ffffff;
+  box-shadow: inset 0 -2px 4px rgba(79, 70, 229, 0.12);
+}
+
+.domo-avatar-eye {
+  width: 15%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: #3b2f9c;
+  animation: domo-blink 4.8s infinite;
+}
+
+.domo-avatar-smile {
+  position: absolute;
+  bottom: 13%;
+  left: 50%;
+  width: 36%;
+  height: 24%;
+  border: 1.5px solid #6d5efc;
+  border-top: 0;
+  border-left-color: transparent;
+  border-right-color: transparent;
+  border-radius: 0 0 999px 999px;
+  transform: translateX(-50%);
+}
+
+.domo-avatar.is-active .domo-avatar-antenna::after {
+  animation: domo-antenna 1s ease-in-out infinite;
+}
+
+.domo-avatar.is-listening {
+  animation: domo-listen 1.4s ease-in-out infinite;
+}
+
+@keyframes domo-blink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  96% {
+    transform: scaleY(0.15);
+  }
+}
+
+@keyframes domo-antenna {
+  0%,
+  100% {
+    opacity: 0.65;
+    transform: translate(-50%, -50%) scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.25);
+  }
+}
+
+@keyframes domo-listen {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.35), 0 10px 24px -12px rgba(79, 70, 229, 0.65);
+  }
+  50% {
+    box-shadow: 0 0 0 9px rgba(239, 68, 68, 0), 0 10px 24px -12px rgba(79, 70, 229, 0.65);
+  }
+}
+
+.voice-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--primary);
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.voice-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.voice-btn.is-listening {
+  background: #ef4444;
+  border-color: #ef4444;
+  color: #fff;
+  animation: voice-pulse 1.4s ease-in-out infinite;
+}
+
+.voice-btn:disabled {
+  opacity: 0.55;
+}
+
+@keyframes voice-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(239, 68, 68, 0);
+  }
+}
+
+/* Domo 页面 */
+
+.domo-page {
+  max-width: 1440px;
+}
+
+.domo-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+
+.domo-hero-text {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+
+.domo-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.domo-title-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--c-violet-soft);
+  color: var(--c-violet);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.domo-hero-sub {
+  max-width: 780px;
+  margin-top: 6px;
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.domo-hero-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.domo-agent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.domo-agent-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  background: var(--c-muted);
+}
+
+.domo-agent-dot.is-ok {
+  background: var(--c-ok);
+  box-shadow: 0 0 0 3px rgba(14, 138, 95, 0.15);
+}
+
+.domo-agent-dot.is-error {
+  background: var(--c-danger);
+}
+
+.domo-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 16px;
+  align-items: start;
+}
+
+.domo-chat {
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 238px);
+  min-height: 520px;
+  max-height: 920px;
+  overflow: hidden;
+}
+
+.domo-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  background: linear-gradient(180deg, #fbfbff 0%, #ffffff 30%);
+}
+
+.domo-welcome {
+  max-width: 620px;
+  margin: auto;
+  padding: 20px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.domo-welcome h2 {
+  font-size: 19px;
+}
+
+.domo-welcome p {
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.domo-suggestions {
+  width: 100%;
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.domo-suggestion {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-align: left;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.domo-suggestion:hover:not(:disabled) {
+  border-color: rgba(79, 70, 229, 0.35);
+  background: #f8f7ff;
+  color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.domo-suggestion .icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--c-violet);
+}
+
+.domo-welcome-hint {
+  color: var(--ink-3) !important;
+  font-size: 12px !important;
+}
+
+.domo-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 92%;
+}
+
+.domo-msg.is-user {
+  align-self: flex-end;
+  flex-direction: row-reverse;
+}
+
+.domo-msg-avatar {
+  margin-top: 2px;
+}
+
+.domo-msg-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.domo-msg.is-user .domo-msg-col {
+  align-items: flex-end;
+}
+
+.domo-bubble {
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.domo-msg.is-assistant .domo-bubble {
+  border-color: rgba(124, 58, 237, 0.12);
+  border-top-left-radius: 4px;
+  background: #f7f6ff;
+}
+
+.domo-msg.is-user .domo-bubble {
+  border-color: transparent;
+  border-top-right-radius: 4px;
+  background: linear-gradient(135deg, #5b52f0 0%, #7c3aed 100%);
+  color: #fff;
+  box-shadow: 0 8px 18px -12px rgba(79, 70, 229, 0.7);
+}
+
+.domo-msg-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 2px;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.domo-draft-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-width: 540px;
+  padding: 12px 13px;
+  border: 1px solid rgba(79, 70, 229, 0.18);
+  border-radius: 13px;
+  background: linear-gradient(180deg, #f7f6ff 0%, #ffffff 100%);
+}
+
+.domo-draft-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.domo-draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+}
+
+.domo-draft-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.domo-draft-row dt {
+  color: var(--ink-3);
+}
+
+.domo-draft-row dd {
+  margin: 0;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.domo-draft-card .btn {
+  align-self: flex-start;
+}
+
+.domo-typing {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--ink-2);
+}
+
+.domo-typing-dots {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.domo-typing-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--c-violet);
+  opacity: 0.35;
+  animation: domo-dot 1.2s infinite ease-in-out;
+}
+
+.domo-typing-dots i:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.domo-typing-dots i:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes domo-dot {
+  0%,
+  80%,
+  100% {
+    opacity: 0.35;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-4px);
+  }
+}
+
+.domo-composer-error {
+  padding: 0 16px 8px;
+}
+
+.domo-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 12px 14px 8px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.domo-composer.is-listening {
+  background: #fdf8ff;
+}
+
+.domo-composer-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 150px;
+  padding: 9px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  font-size: 13.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.domo-composer-input:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-ring);
+}
+
+.domo-composer-input[readonly] {
+  border-color: rgba(124, 58, 237, 0.35);
+  background: #fbf5ff;
+}
+
+.domo-send-btn {
+  height: 40px;
+}
+
+.domo-composer-hint {
+  padding: 0 16px 12px;
+  background: var(--surface);
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.domo-composer.is-pending {
+  background: #f7fbff;
+}
+
+.domo-voice-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: #fdf8ff;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.domo-voice-actions.is-pending {
+  background: #f7fbff;
+}
+
+.domo-voice-status {
+  flex: 1;
+  min-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-voice-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.12);
+  color: #1d4ed8;
+  font-weight: 650;
+  font-size: 11.5px;
+}
+
+.domo-voice-buttons {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.domo-voice-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 14px 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: #f5f7ff;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.domo-voice-notice > span {
+  flex: 1;
+}
+
+.domo-fill-voice-actions {
+  padding: 8px 0 0;
+  border-top: 0;
+  background: transparent;
+}
+
+.domo-fill-notice {
+  margin: 0;
+}
+
+.domo-side {
+  position: sticky;
+  top: 16px;
+}
+
+.domo-side-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: calc(100vh - 120px);
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.domo-side-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.domo-side-head h3 {
+  font-size: 14px;
+}
+
+.domo-side-sub {
+  margin-top: 3px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.domo-side-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.domo-side-stats > div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 9px 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.domo-side-stats strong {
+  color: var(--primary);
+  font-size: 18px;
+  line-height: 1.3;
+}
+
+.domo-side-stats span {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.domo-side-section-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.domo-team-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.domo-team-card {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.domo-team-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 650;
+  text-align: left;
+}
+
+.domo-team-head:hover {
+  background: #f4f2ff;
+  color: var(--primary);
+}
+
+.domo-team-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-team-rev {
+  color: var(--ink-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.domo-role-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.domo-role-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 5px 10px;
+  border-top: 1px dashed var(--line);
+  font-size: 11.5px;
+}
+
+.domo-role-kind {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--c-neutral-soft);
+  color: var(--c-neutral);
+  font-size: 10px;
+  line-height: 1.6;
+}
+
+.domo-role-kind.is-assistant {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.domo-role-name {
+  flex: 0 1 auto;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-role-title {
+  flex: 1 1 40px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-role-model {
+  flex: 0 1 auto;
+  max-width: 44%;
+  overflow: hidden;
+  color: var(--c-violet);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.domo-agent-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.domo-agent-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-agent-status {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.domo-side-empty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.domo-side-tip {
+  display: flex;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--c-warn-soft);
+  color: #92400e;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.domo-side-tip .icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font-size: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* 新建项目弹窗里的 Domo 语音填写 */
+
+.domo-fill-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 13px 14px;
+  border: 1px solid rgba(124, 58, 237, 0.2);
+  border-radius: 14px;
+  background: linear-gradient(135deg, #f6f4ff 0%, #fbf9ff 55%, #f4fbff 100%);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.domo-fill-panel.is-listening {
+  border-color: rgba(239, 68, 68, 0.4);
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.08);
+}
+
+.domo-fill-panel.is-thinking {
+  border-color: rgba(124, 58, 237, 0.45);
+  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.08);
+}
+
+.domo-fill-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.domo-fill-text {
+  min-width: 0;
+}
+
+.domo-fill-title {
+  color: #3b2f9c;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.domo-fill-sub {
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.domo-fill-input-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.domo-fill-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  background: rgba(255, 255, 255, 0.86);
+  font-size: 13px;
+}
+
+.domo-fill-actions {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.domo-fill-actions .btn {
+  white-space: nowrap;
+}
+
+.domo-fill-status {
+  color: var(--c-violet);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.domo-fill-hint {
+  color: var(--ink-3);
+  font-size: 11.5px;
+}
+
+.domo-fill-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(124, 58, 237, 0.14);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.domo-fill-reply-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 工作区路径选择 */
+
+.workspace-pick-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.workspace-pick-display {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 7px 11px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.workspace-pick-display .icon {
+  flex: 0 0 auto;
+  color: #d9a514;
+}
+
+.workspace-pick-display.is-empty {
+  border-style: dashed;
+  color: var(--ink-3);
+}
+
+.workspace-pick-display.is-empty .icon {
+  color: var(--ink-3);
+}
+
+.workspace-pick-display.is-ai-filled {
+  border-color: rgba(124, 58, 237, 0.5);
+  background: #f8f7ff;
+}
+
+.workspace-pick-path {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-filled-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--c-violet-soft);
+  color: var(--c-violet);
+  font-size: 10.5px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.input.is-ai-filled,
+.textarea.is-ai-filled,
+.select.is-ai-filled {
+  border-color: rgba(124, 58, 237, 0.45);
+  background: #fbfaff;
+}
+
+/* 文件夹选择器 */
+
+.dir-picker-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dir-picker-roots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dir-root-chip {
+  max-width: 180px;
+  padding: 2px 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-root-chip:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.dir-root-chip.is-active {
+  border-color: rgba(79, 70, 229, 0.3);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.dir-picker-path {
+  padding: 8px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-3);
+  color: var(--ink-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.dir-picker-new {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dir-picker-new .input {
+  flex: 1;
+  height: 34px;
+}
+
+.dir-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 160px;
+  max-height: 300px;
+  padding: 4px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.dir-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  text-align: left;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.dir-picker-row:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.dir-picker-row-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: #d9a514;
+}
+
+.dir-picker-row-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-picker-row-arrow {
+  flex: 0 0 auto;
+  color: var(--ink-3);
+}
+
+.dir-picker-loading,
+.dir-picker-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 30px 18px;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.dir-picker-loading {
+  flex-direction: row;
+}
+
+.dir-picker-selected {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-right: auto;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.dir-picker-selected .icon {
+  flex: 0 0 auto;
+  color: #d9a514;
+}
+
+.dir-picker-selected span {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1080px) {
+  .domo-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .domo-side {
+    position: static;
+  }
+
+  .domo-side-card {
+    max-height: none;
+  }
+
+  .domo-chat {
+    height: 70vh;
+    min-height: 480px;
+  }
+}
+
+@media (max-width: 720px) {
+  .domo-fill-input-row {
+    flex-direction: column;
+  }
+
+  .domo-fill-actions {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .domo-fill-actions .btn {
+    flex: 1;
+  }
+
+  .workspace-pick-row {
+    flex-direction: column;
+  }
+}
+
+/* END-STYLES */
+
+/* 实施-13 / D-01 修复：计划页信息密度优化 —— 默认仅显示加粗标题，悬停/键盘聚焦以 fixed 浮层显示详情，避免被滚动容器裁剪 */
+.plan-item {
+  position: relative;
+}
+
+.plan-item-details {
+  position: fixed;
+  z-index: 1000;
+  padding: 10px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
+}
+
+.plan-item-detail-chips {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.plan-item-details .plan-item-desc {
+  margin-top: 4px;
+}
+
+/* 定时 Tab */
+
+.schedules-tab {
+  gap: 10px;
+}
+
+.schedule-note {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(180, 83, 9, 0.28);
+  background: #fffaf0;
+  color: var(--c-warn);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.schedule-card {
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.schedule-card.is-disabled {
+  background: var(--surface-2);
+}
+
+.schedule-card.is-disabled .schedule-name,
+.schedule-card.is-disabled .schedule-prompt {
+  color: var(--ink-3);
+}
+
+.schedule-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.schedule-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.schedule-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.schedule-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.schedule-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 7px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.schedule-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-prompt {
+  margin-top: 7px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.schedule-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+
+.schedule-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.schedule-check input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--primary);
+}
+
+/* 实施-12 前端：Domo 全局个人助理 Agent 与模型配置入口与弹层 */
+
+.domo-agent-chip {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.domo-agent-chip.is-warn {
+  border-color: rgba(180, 83, 9, 0.28);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-agent-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.domo-agent-dot.is-warn {
+  background: var(--c-warn);
+  box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.14);
+}
+
+.domo-agent-dot.is-warn.is-muted {
+  background: var(--c-muted);
+  box-shadow: none;
+}
+
+.domo-config-btn {
+  white-space: nowrap;
+}
+
+.domo-config-btn.is-attention {
+  border-color: rgba(180, 83, 9, 0.35);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-config-notice {
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+.domo-config-notice > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.domo-config-notice-text {
+  flex: 1 1 240px;
+  min-width: 0;
+  line-height: 1.55;
+}
+
+.domo-config-notice-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.domo-config-current {
+  padding: 11px 12px;
+  border: 1px solid #e0e7ff;
+  border-radius: 11px;
+  background: #f8f7ff;
+}
+
+.domo-config-current.is-warn {
+  border-color: rgba(180, 83, 9, 0.3);
+  background: var(--c-warn-soft);
+}
+
+.domo-config-current-label {
+  margin-bottom: 6px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.domo-config-current-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.domo-config-current-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.domo-config-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 999px;
+  background: #eef2ff;
+  color: #4338ca;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.7;
+  white-space: nowrap;
+}
+
+.domo-config-badge.is-muted {
+  border-color: var(--line);
+  background: var(--surface-3);
+  color: var(--ink-2);
+}
+
+.domo-config-current-sub {
+  margin-top: 5px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.domo-config-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  border-radius: 10px;
+  background: var(--c-warn-soft);
+  color: #92400e;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.domo-config-warn > svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.domo-config-field-info {
+  line-height: 1.55;
+}
+
+.domo-config-field-info.is-warn {
+  padding: 7px 9px;
+  border: 1px solid rgba(180, 83, 9, 0.25);
+  border-radius: 8px;
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-config-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.domo-config-info-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.domo-config-info-row > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.domo-config-reset {
+  margin-right: auto;
+}
+
+.domo-config-save-hint {
+  min-width: 0;
+  margin-left: auto;
+  margin-right: 4px;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: right;
+}
+
+.domo-fill-driver {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 9px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+
+.domo-fill-driver.is-warn {
+  border-color: rgba(180, 83, 9, 0.28);
+  background: var(--c-warn-soft);
+  color: #92400e;
+}
+
+.domo-fill-driver > svg {
+  flex: 0 0 auto;
+}
+
+.domo-fill-driver-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.domo-fill-driver-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-left: auto;
+}
+
+.domo-fill-driver-actions .link-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 640px) {
+  .domo-config-modal .modal-foot {
+    flex-wrap: wrap;
+  }
+
+  .domo-config-save-hint {
+    order: 5;
+    flex-basis: 100%;
+    margin-left: 0;
+    margin-right: 0;
+    text-align: left;
+  }
+
+  .domo-config-reset {
+    order: 4;
+    margin-left: auto;
+    margin-right: 0;
+  }
+}
+
+.domo-config-warn-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.domo-config-warn-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+
+/* ?????????+????? */
+.msg-load-older { display: flex; justify-content: center; padding: 6px 0 10px; }
+.activity-load-more { display: flex; justify-content: center; padding-top: 12px; }

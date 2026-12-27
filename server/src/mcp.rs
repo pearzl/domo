@@ -97,7 +97,7 @@ fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "domo_update_work_item",
-            "description": "创建或更新计划中的工作项（不传 id 则新建）。owner 可填成员姓名/岗位名，或用空字符串清空负责人。状态语义：todo=尚未开始；in_progress=正在由团队推进（不要用它表示等待用户）；blocked=当前无法推进，必须在 note 写清原因并用 waiting_on 标明等待谁。",
+            "description": "创建或更新计划中的工作项（不传 id 则新建）。owner 可填成员姓名/岗位名，或用空字符串清空负责人。状态：todo=尚未开始；in_progress=正在推进；blocked=当前卡住（在 note 里写清原因）；done=完成；cancelled=取消。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -107,9 +107,21 @@ fn tool_defs() -> Vec<Value> {
                     "status": {"type": "string", "enum": ["todo", "in_progress", "blocked", "done", "cancelled"]},
                     "owner": {"type": "string", "description": "负责人姓名/岗位名/ID，或空字符串"},
                     "priority": {"type": "string", "enum": ["low", "normal", "high", "urgent"]},
-                    "note": {"type": "string", "description": "备注/进展说明；blocked 时必须写明具体阻塞原因"},
-                    "waiting_on": {"type": "string", "enum": ["", "user", "team", "external"], "description": "等待/阻塞对象：user=等待用户拍板/确认/提供信息（需要用户处理）；team=等待团队内部依赖/其他成员完成（可自行解除，无需用户干预）；external=等待外部条件；空=不适用。blocked 时必须填写。"}
+                    "note": {"type": "string", "description": "备注/进展说明；blocked 时写清具体原因"}
                 }
+            }
+        }),
+        json!({
+            "name": "domo_schedule_wake",
+            "description": "给自己或同事定一个一次性延迟唤醒（像定闹钟）：多少分钟后，通知目标成员处理 note 里的事。适合启动长任务、等待外部结果或需要稍后跟进时使用；到点后会以新的触发进入目标成员的 inbox。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "minutes": {"type": "integer", "description": "多少分钟后唤醒（1 到 43200 分钟）"},
+                    "note": {"type": "string", "description": "到点后要做的事，自然语言即可，例如：检查渲染进度，完成后通知后期"},
+                    "to": {"type": "string", "description": "可选：唤醒谁，成员姓名/岗位名/ID，或 assistant；默认自己"}
+                },
+                "required": ["minutes", "note"]
             }
         }),
         json!({
@@ -288,6 +300,14 @@ async fn call_tool(env: &Env, name: &str, args: &Value) -> Result<Value, String>
         }
         "domo_update_work_item" => {
             http_client::post_json(&env.url("/api/member/work-item"), token, &args).await
+        }
+        "domo_schedule_wake" => {
+            let body = json!({
+                "minutes": args.get("minutes"),
+                "note": args.get("note"),
+                "to": args.get("to"),
+            });
+            http_client::post_json(&env.url("/api/member/schedule-wake"), token, &body).await
         }
         "domo_request_decision" => {
             http_client::post_json(&env.url("/api/member/decision"), token, &args).await
