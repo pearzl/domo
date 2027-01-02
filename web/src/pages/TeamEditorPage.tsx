@@ -14,6 +14,11 @@ import { useToast } from '../components/Toast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Icon } from '../components/Icon';
 import { Avatar, Chip, ErrorBanner, LoadingBlock, PageHeader, Spinner } from '../components/ui';
+import {
+  agentDetectedModels,
+  agentDisabledModels,
+  agentEnabledModels,
+} from '../agentModels';
 import { cx, formatDateTime, navigate, relativeTime } from '../util';
 
 /* ------------------------------- 草稿模型 ------------------------------- */
@@ -1079,6 +1084,17 @@ export function TeamEditorPage({ teamId }: { teamId?: string }) {
 
   function renderRoleCard(role: RoleDraft, index: number) {
     const roleAgent = role.agent_profile_id ? agents.find((a) => a.id === role.agent_profile_id) : undefined;
+    const roleDetectedModels = agentDetectedModels(roleAgent);
+    const roleModels = agentEnabledModels(roleAgent);
+    const roleModelDisabled =
+      !!roleAgent &&
+      !!role.model.trim() &&
+      agentDisabledModels(roleAgent).includes(role.model.trim());
+    const roleModelUnavailable =
+      !!roleAgent &&
+      roleDetectedModels.length > 0 &&
+      !!role.model.trim() &&
+      !roleModels.includes(role.model.trim());
     const subParts = [
       role.title.trim(),
       roleAgent ? roleAgent.name : role.agent_profile_id ? '未知 Agent 配置' : '未选择 Agent',
@@ -1242,20 +1258,29 @@ export function TeamEditorPage({ teamId }: { teamId?: string }) {
                   <option value="">
                     {roleAgent?.default_model ? `跟随 Agent 默认（${roleAgent.default_model}）` : '跟随 Agent 默认模型'}
                   </option>
-                  {(roleAgent?.models || []).map((m) => (
+                  {roleModels.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
                   ))}
-                  {role.model && !(roleAgent?.models || []).includes(role.model) ? (
-                    <option value={role.model}>{role.model}</option>
+                  {role.model && (roleDetectedModels.length === 0 || roleModelUnavailable) ? (
+                    <option value={role.model}>
+                      {role.model}
+                      {roleModelUnavailable ? (roleModelDisabled ? '（已禁用）' : '（当前不可用）') : ''}
+                    </option>
                   ) : null}
                 </select>
-                <div className="hint">
+                <div className={cx('hint', roleModelUnavailable && 'hint-warn')}>
                   {roleAgent
-                    ? (roleAgent.models || []).length > 0
-                      ? '从所选 Agent 检测到的可用模型中选择，留空则使用 Agent 默认模型。'
-                      : '该 Agent 尚未检测到模型列表，可在「Agent 接入」页点击检测获取。'
+                    ? roleDetectedModels.length === 0
+                      ? '该 Agent 尚未检测到模型列表，可在「Agent 接入」页点击检测获取。'
+                      : roleModelUnavailable
+                        ? roleModelDisabled
+                          ? '当前角色使用的模型已在「Agent 接入」中被禁用，执行时会回退到 Agent 默认模型，请重新选择。'
+                          : '当前角色使用的模型不在 Agent 当前可用列表中，执行时会回退到 Agent 默认模型，请重新选择。'
+                        : roleModels.length > 0
+                          ? '从所选 Agent 已启用的模型中选择，留空则使用 Agent 默认模型。'
+                          : '该 Agent 暂未启用任何可用模型，请到「Agent 接入」页启用模型。'
                     : '先选择 Agent 配置，再选择模型。'}
                 </div>
               </div>

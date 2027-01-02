@@ -1,7 +1,7 @@
 //! 本机 Agent 自动发现。
 //!
-//! 内置常见 ACP / CLI 编程 Agent 的启动配置（OpenCode、Codex、Pi/Pai、Claude Code、
-//! CodeBuddy、Gemini CLI、Qwen Code、Cursor、Copilot、Cline、Kilo、Goose 等），
+//! 内置常见 ACP / CLI 编程 Agent 的启动配置（OpenCode、Codex、Google Antigravity、Pi/Pai、
+//! Claude Code、CodeBuddy、Gemini CLI、Qwen Code、Cursor、Copilot、Cline、Kilo、Goose 等），
 //! 在 PATH 与常见安装目录中检测可执行文件；同时扫描任意 `*-acp` 适配器，并支持
 //! 通过 `DOMO_EXTRA_AGENTS` 注入自定义 Agent 预设（JSON 数组或 JSON 文件路径）。
 
@@ -35,6 +35,12 @@ const PRESETS: &[PresetSpec] = &[
         name: "Codex",
         description: "OpenAI Codex CLI，DOMO 通过内置 Codex exec 适配器接入（自动注入 domo_collab MCP 工具）。",
         install_hint: "安装 OpenAI Codex CLI 并运行 codex login；若已安装 codex-acp 适配器则优先走 ACP",
+    },
+    PresetSpec {
+        key: "antigravity",
+        name: "Google Antigravity",
+        description: "Google Antigravity CLI（agy），原生 ACP 服务器（agy acp），支持 MCP 工具与模型选择。",
+        install_hint: "安装 Antigravity CLI（https://antigravity.google/cli）并登录（agy login 或 agy acp --login），确保 agy 在 PATH 中；需要 1.5.0 及以上版本",
     },
     PresetSpec {
         key: "codebuddy",
@@ -167,7 +173,13 @@ fn search_dirs_uncached() -> Vec<PathBuf> {
             }
         }
         if let Some(local) = env_dir("LOCALAPPDATA") {
-            for sub in ["pnpm", "pnpm/bin", "Programs/OpenAI/Codex/bin", "Programs/cursor/resources/app/bin"] {
+            for sub in [
+                "pnpm",
+                "pnpm/bin",
+                "Programs/OpenAI/Codex/bin",
+                "Programs/cursor/resources/app/bin",
+                "agy/bin",
+            ] {
                 dirs.push(local.join(sub));
             }
             if let Ok(entries) = std::fs::read_dir(local.join("fnm_multishells")) {
@@ -454,6 +466,39 @@ async fn detect_preset(spec: &PresetSpec) -> Detection {
                 };
             }
             detect_acp(spec.key, spec.name, spec.description, spec.install_hint, &["codex"], &[])
+        }
+        "antigravity" => {
+            // Antigravity CLI 1.5.0+ 提供原生 ACP 服务器：agy acp。
+            // 若本机安装的是较旧版本（不支持 acp 子命令），保留已检测提示。
+            let d = detect_acp(
+                spec.key,
+                spec.name,
+                spec.description,
+                spec.install_hint,
+                &["agy", "antigravity-cli"],
+                &["acp"],
+            );
+            if d.installed {
+                let help = capture(&d.command, &["acp", "--help"], 5)
+                    .await
+                    .map(|(_, t)| t)
+                    .unwrap_or_default();
+                let looks_like_acp = help.contains("Agent Client Protocol")
+                    || help.contains("--add-dir")
+                    || help.contains("--stdio");
+                if !looks_like_acp {
+                    return Detection {
+                        installed: false,
+                        usable: false,
+                        note: format!(
+                            "检测到 Antigravity CLI（{}），但其版本可能不支持 ACP；请运行 agy update 升级到 1.5.0 及以上",
+                            d.resolved.clone().unwrap_or_else(|| d.command.clone())
+                        ),
+                        ..d
+                    };
+                }
+            }
+            d
         }
         "codebuddy" => detect_acp(
             spec.key,
@@ -893,49 +938,54 @@ pub async fn probe_and_update(pool: &SqlitePool, profile_id: &str, cwd: &Path) -
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let mut capabilities = result
-        .get("capabilities")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    // 保留自动发现时记录的元数据（preset_key 等），便于去重与再次扫描。
-    if let (Some(obj), Some(prev)) = (capabilities.as_object_mut(), profile.capabilities.as_object()) {
-        for key in ["preset_key", "auto_discovered", "detected_version", "detected_path", "install_hint"] {
-            if !obj.contains_key(key) {
-                if let Some(value) = prev.get(key) {
-                    obj.insert(key.to_string(), value.clone());
-                }
-            }
-        }
-    }
-    let models = capabilities
+    // 仅保留自动发现/去重所需的内部元数据；探测到的能力明细不保存。
+    let capabilities = crate::models::agent_capabilities_metadata(&profile.capabilities);
+    let models: Vec<String> = result
         .get("models")
-        .and_then(|v| v.as_array())
-        .cloned()
+        .map(crate::models::model_list)
         .unwrap_or_default();
-    // OpenCode 的默认模型可能来自用户全局配置且认证不可用；首次探测时若未指定模型，选用它列出的首个可用模型。
+    let mut disabled_models = profile.disabled_models();
+    if status == "ok" && !models.is_empty() {
+        disabled_models.retain(|m| models.iter().any(|d| d == m));
+    }
     let mut default_model = profile.default_model.clone();
-    if default_model.trim().is_empty() && status == "ok" {
-        let is_opencode = profile.name.to_lowercase().contains("opencode")
-            || profile
-                .capabilities
-                .get("preset_key")
-                .and_then(|v| v.as_str())
-                == Some("opencode");
-        if is_opencode {
-            if let Some(first) = models.iter().find_map(|v| v.as_str()) {
-                default_model = first.to_string();
+    if status == "ok" && !models.is_empty() {
+        let current = default_model.trim().to_string();
+        if !current.is_empty() && disabled_models.iter().any(|m| m == &current) {
+            default_model = models
+                .iter()
+                .find(|m| !disabled_models.iter().any(|d| *d == **m))
+                .cloned()
+                .unwrap_or_default();
+        }
+        // OpenCode 的默认模型可能来自用户全局配置且认证不可用；首次探测时若未指定模型，选用首个启用的模型。
+        if default_model.trim().is_empty() {
+            let is_opencode = profile.name.to_lowercase().contains("opencode")
+                || profile
+                    .capabilities
+                    .get("preset_key")
+                    .and_then(|v| v.as_str())
+                    == Some("opencode");
+            if is_opencode {
+                if let Some(first) = models
+                    .iter()
+                    .find(|m| !disabled_models.iter().any(|d| *d == **m))
+                {
+                    default_model = first.clone();
+                }
             }
         }
     }
     let ts = now();
     sqlx::query(
-        "UPDATE agent_profiles SET default_model = ?, status = ?, status_message = ?, capabilities = ?, models = ?, last_checked_at = ?, updated_at = ? WHERE id = ?",
+        "UPDATE agent_profiles SET default_model = ?, disabled_models = ?, status = ?, status_message = ?, capabilities = ?, models = ?, last_checked_at = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&default_model)
+    .bind(json!(disabled_models).to_string())
     .bind(&status)
     .bind(&status_message)
     .bind(capabilities.to_string())
-    .bind(Value::Array(models).to_string())
+    .bind(json!(models).to_string())
     .bind(&ts)
     .bind(&ts)
     .bind(profile_id)
@@ -1172,32 +1222,20 @@ pub async fn probe_profiles(state: crate::state::AppState, ids: Vec<String>) {
     futures::future::join_all(futs).await;
 }
 
-/// 页面起来后由后台任务执行：扫描/导入本机已安装 Agent，再并发握手探测并补齐模型。
+/// 页面起来后由后台任务执行：仅并发探测已手动接入的 Agent 并补齐模型。
+/// 自动发现结果只在「Agent 接入」页作为候选项展示，不会自动导入或启用。
 pub async fn background_initialize(state: crate::state::AppState) {
     let pool = state.db().clone();
-    state.broadcast(None, "agent", json!({ "discovering": true }));
-    match import_detected(&pool, None, None).await {
-        Ok(created) => {
-            if !created.is_empty() {
-                tracing::info!("后台自动发现并接入 {} 个本机 Agent", created.len());
-                state.broadcast(
-                    None,
-                    "agent",
-                    json!({ "imported": created.len(), "discovering": true }),
-                );
-            }
-        }
-        Err(error) => tracing::warn!("后台扫描本机 Agent 失败: {error:#}"),
-    }
     let profiles = fetch_profiles(&pool).await.unwrap_or_default();
     let pending: Vec<String> = profiles
         .into_iter()
         .filter(needs_probe)
         .map(|p| p.id)
         .collect();
-    if !pending.is_empty() {
-        state.broadcast(None, "agent", json!({ "probing": true, "count": pending.len() }));
-        probe_profiles(state.clone(), pending).await;
+    if pending.is_empty() {
+        return;
     }
+    state.broadcast(None, "agent", json!({ "probing": true, "count": pending.len() }));
+    probe_profiles(state.clone(), pending).await;
     state.broadcast(None, "agent", json!({ "discovering": false, "probing": false }));
 }

@@ -35,9 +35,9 @@ export interface AgentProfile {
   env: Record<string, string>;
   default_model: string;
   models: string[];
+  disabled_models?: string[];
   status: AgentStatus | string;
   status_message: string;
-  capabilities: unknown;
   last_checked_at?: string | null;
   is_builtin: boolean;
   protocol?: string;
@@ -171,6 +171,38 @@ export interface ProjectCard extends Project {
   assistant_name?: string;
 }
 
+export interface QuotaWait {
+  project_id?: string;
+  member_id: string;
+  member_name: string;
+  message: string;
+  reset_at?: string | null;
+  since: string;
+}
+
+export interface RecoveryWait {
+  project_id?: string;
+  member_id: string;
+  member_name: string;
+  anomaly_kind: string;
+  message: string;
+  action: string;
+  attempts: number;
+  max_attempts: number;
+  session_rotated: boolean;
+  upstream: boolean;
+  resume_at?: string | null;
+  since: string;
+}
+
+export interface LatestTrace {
+  turn_id: string;
+  kind: string;
+  summary: string;
+  ts: string;
+  turn_status?: string;
+}
+
 export interface Member {
   id: string;
   project_id: string;
@@ -188,12 +220,53 @@ export interface Member {
   mcp: string[];
   knowledge: string;
   status: MemberStatus | string;
+  quota_wait?: QuotaWait | null;
+  recovery_wait?: RecoveryWait | null;
   active_tasks?: Array<{ id: string; title: string; status: string }>;
+  latest_trace?: LatestTrace | null;
   current_work: string;
   last_active_at?: string | null;
   sort_order: number;
   created_at: string;
 }
+
+export interface MemberTurn {
+  id: string;
+  project_id: string;
+  member_id: string;
+  status: string;
+  summary: string;
+  model: string;
+  agent_profile_id?: string | null;
+  started_at: string;
+  ended_at?: string | null;
+  updated_at: string;
+  last_seq: number;
+  event_count: number;
+  error: string;
+  latest_event_kind?: string;
+  latest_event_summary?: string;
+  latest_event_ts?: string;
+}
+
+export interface MemberTurnEvent {
+  id: number;
+  turn_id: string;
+  project_id?: string;
+  member_id?: string;
+  seq: number;
+  ts: string;
+  kind: string;
+  item_id: string;
+  summary: string;
+  payload?: unknown;
+  created_at: string;
+}
+
+export type TraceStreamUpdate =
+  | { type: 'event'; memberId: string; turnId: string; event: MemberTurnEvent; turnStatus?: string }
+  | { type: 'turn'; memberId: string; turn: MemberTurn }
+  | { type: 'resync' };
 
 export interface Schedule {
   id: string;
@@ -352,10 +425,21 @@ export interface ProjectSkeleton {
 export interface MessagesPage {
   messages: Message[];
   has_more: boolean;
+  queued_messages?: Message[];
 }
 
 export interface EventsPage {
   events: EventItem[];
+  has_more: boolean;
+}
+
+export interface MemberTurnsPage {
+  turns: MemberTurn[];
+  has_more: boolean;
+}
+
+export interface MemberTurnEventsPage {
+  events: MemberTurnEvent[];
   has_more: boolean;
 }
 
@@ -420,6 +504,7 @@ export interface DomoConfigAgent {
   status_message?: string;
   default_model?: string;
   models?: string[];
+  disabled_models?: string[];
   protocol?: string;
   last_checked_at?: string | null;
   is_builtin?: boolean;

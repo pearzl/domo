@@ -53,6 +53,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
     sseOnline,
     liveActive,
     chatMessages,
+    queuedChatMessages,
     chatHasMore,
     loadOlderChat,
     workItems,
@@ -67,6 +68,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
     ensureEvents,
     loadMoreEvents,
     refetch,
+    subscribeTrace,
   } = useProjectWorkspace(projectId);
 
   const handleResetLayout = () => {
@@ -314,6 +316,7 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
           decisions={skeleton.decisions}
           artifacts={skeleton.artifacts}
           messages={chatMessages}
+          queuedMessages={queuedChatMessages}
           messagesHasMore={chatHasMore}
           onLoadOlderMessages={loadOlderChat}
           chainNotice={skeleton.chain_notice ?? null}
@@ -321,6 +324,8 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
           onOpenArtifact={setPreviewId}
           liveActive={liveActive}
           onOpenDecisions={() => setTab('decisions')}
+          latestDelivery={skeleton.latest_delivery ?? null}
+          onOpenAcceptance={() => setTab('acceptance')}
         />
 
         {layout.canDrag ? (
@@ -369,7 +374,12 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
               />
             ) : null}
             {tab === 'team' ? (
-              <TeamTab projectId={projectId} members={skeleton.members} onRefetch={refetch} />
+              <TeamTab
+                projectId={projectId}
+                members={skeleton.members}
+                subscribeTrace={subscribeTrace}
+                onRefetch={refetch}
+              />
             ) : null}
             {tab === 'plan' ? (
               <PlanTab
@@ -393,6 +403,10 @@ export function ProjectWorkspacePage({ projectId }: { projectId: string }) {
                 projectId={projectId}
                 artifacts={skeleton.artifacts}
                 members={skeleton.members}
+                latestDelivery={skeleton.latest_delivery ?? null}
+                deliverySubmitted={Boolean(project.delivery_submitted)}
+                accepted={Boolean(project.accepted_at)}
+                onOpenAcceptance={() => setTab('acceptance')}
                 onOpenArtifact={setPreviewId}
                 onRefetch={refetch}
               />

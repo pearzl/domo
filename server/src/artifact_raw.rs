@@ -1,5 +1,5 @@
-//! 产物原始文件安全读取：仅允许读取项目工作区内的图片/视频等可预览文件，
-//! 支持图片/视频直出与视频 Range 分段请求（便于浏览器播放器拖动）。
+//! 产物原始文件安全读取：仅允许读取项目工作区内的图片/视频/音频/PDF 等可预览文件，
+//! 支持媒体与 PDF 直出及 Range 分段请求（便于浏览器播放器/PDF 阅读器拖动和翻页）。
 
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ fn unsupported_type(ext: &str) -> ApiError {
     ApiError {
         status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
         message: format!(
-            "暂不支持在线预览该文件类型（{}）。目前支持图片（png/jpg/jpeg/gif/webp/svg/bmp/avif）与视频（mp4/webm/ogv/mov/m4v），其他类型请在工作区打开。",
+            "暂不支持直接读取该文件类型（{}）。目前支持图片（png/jpg/jpeg/gif/webp/svg/bmp/avif）、视频（mp4/webm/ogv/mov/m4v）、音频（mp3/wav/ogg/m4a/aac/flac）与 PDF；其他类型请在文件浏览器中打开。",
             if ext.is_empty() { "无扩展名" } else { ext }
         ),
     }
@@ -44,8 +44,15 @@ fn content_type_for(ext: &str) -> Option<&'static str> {
         "avif" => Some("image/avif"),
         "mp4" | "m4v" => Some("video/mp4"),
         "webm" => Some("video/webm"),
-        "ogv" | "ogg" => Some("video/ogg"),
+        "ogv" => Some("video/ogg"),
+        "ogg" | "oga" => Some("audio/ogg"),
         "mov" => Some("video/quicktime"),
+        "pdf" => Some("application/pdf"),
+        "mp3" => Some("audio/mpeg"),
+        "wav" => Some("audio/wav"),
+        "m4a" => Some("audio/mp4"),
+        "aac" => Some("audio/aac"),
+        "flac" => Some("audio/flac"),
         _ => None,
     }
 }

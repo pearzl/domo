@@ -1,27 +1,62 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import type { Member } from '../types';
+import type { LatestTrace, Member, TraceStreamUpdate } from '../types';
 import { api, errorMessage } from '../api';
 import { useToast } from './Toast';
 import { Avatar, Chip, EmptyState, Spinner } from './ui';
 import { Icon } from './Icon';
 import { ConfirmDialog } from './ConfirmDialog';
-import { Modal } from './Modal';
-import { formatDateTime, memberStatusMeta, relativeTime } from '../util';
+import { MemberTraceDrawer, traceKindLabel } from './MemberTraceDrawer';
+import { formatClock, formatDateTime, memberStatusMeta, relativeTime } from '../util';
 
 export interface TeamTabProps {
   projectId: string;
   members: Member[];
+  subscribeTrace: (listener: (update: TraceStreamUpdate) => void) => () => void;
   onRefetch: () => void | Promise<void>;
 }
 
 type MemberAction = 'pause' | 'resume' | 'stop';
 
-export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
+function newerTrace(a?: LatestTrace | null, b?: LatestTrace | null): LatestTrace | null {
+  if (!a) return b || null;
+  if (!b) return a;
+  return String(b.ts || '') > String(a.ts || '') ? b : a;
+}
+
+export function TeamTab({ projectId, members, subscribeTrace, onRefetch }: TeamTabProps) {
   const toast = useToast();
   const [pending, setPending] = useState<Record<string, MemberAction | undefined>>({});
+  const [quotaRetrying, setQuotaRetrying] = useState<Record<string, boolean | undefined>>({});
   const [detailId, setDetailId] = useState<string | null>(null);
   const [stopTarget, setStopTarget] = useState<Member | null>(null);
+  const [liveTraces, setLiveTraces] = useState<Record<string, LatestTrace>>({});
+
+  useEffect(() => {
+    return subscribeTrace((update) => {
+      if (update.type === 'event') {
+        const event = update.event;
+        if (!event.summary) return;
+        setLiveTraces((prev) => ({
+          ...prev,
+          [update.memberId]: {
+            turn_id: update.turnId,
+            kind: event.kind,
+            summary: event.summary,
+            ts: event.ts,
+            turn_status: update.turnStatus,
+          },
+        }));
+      } else if (update.type === 'turn') {
+        const turn = update.turn;
+        setLiveTraces((prev) => {
+          const current = prev[update.memberId];
+          if (!current || current.turn_id !== turn.id) return prev;
+          return { ...prev, [update.memberId]: { ...current, turn_status: turn.status } };
+        });
+      }
+    });
+  }, [subscribeTrace]);
 
   const sorted = useMemo(() => {
     return [...members].sort((a, b) => {
@@ -49,6 +84,22 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
     }
   };
 
+  const retryQuota = async (member: Member) => {
+    if (quotaRetrying[member.id]) return;
+    setQuotaRetrying((p) => ({ ...p, [member.id]: true }));
+    try {
+      await api.post(
+        `/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(member.id)}/quota-retry`,
+      );
+      toast(`${member.name} 已开始立即重试`);
+      await onRefetch();
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setQuotaRetrying((p) => ({ ...p, [member.id]: undefined }));
+    }
+  };
+
   if (sorted.length === 0) {
     return (
       <EmptyState
@@ -65,7 +116,13 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
       <div className="member-list">
         {sorted.map((m) => {
           const effectiveStatus = m.status;
-          const statusMeta = memberStatusMeta(effectiveStatus);
+          const quotaWait = m.quota_wait || null;
+          const recoveryWait = m.recovery_wait || null;
+          const statusMeta = quotaWait
+            ? { label: quotaWait.reset_at ? '额度等待中' : '额度用尽', tone: 'warn' }
+            : recoveryWait
+              ? { label: recoveryWait.action === 'circuit_open' ? '恢复受阻' : '自动恢复中', tone: 'warn' }
+              : memberStatusMeta(effectiveStatus);
           const isPending = !!pending[m.id];
           const isAssistant = m.kind === 'assistant';
           const stopped = m.status === 'stopped';
@@ -77,6 +134,7 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
               setDetailId(m.id);
             }
           };
+          const latestTrace = newerTrace(m.latest_trace, liveTraces[m.id]);
           return (
             <div
               key={m.id}
@@ -104,12 +162,51 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
                 </span>
               </div>
 
-              {m.current_work ? (
+              {quotaWait ? (
+                <div className="member-current member-quota-note">
+                  <span className="member-current-label">额度等待</span>
+                  <span className="member-current-text">
+                    {quotaWait.reset_at
+                      ? `预计 ${formatClock(quotaWait.reset_at)} 自动继续；等待期间新消息会排队合并处理`
+                      : '恢复时间未知；排队事项将保持等待，可点击「立即重试」手动继续'}
+                  </span>
+                </div>
+              ) : recoveryWait ? (
+                <div className="member-current member-quota-note">
+                  <span className="member-current-label">自动恢复</span>
+                  <span className="member-current-text">
+                    {recoveryWait.action === 'circuit_open'
+                      ? `已连续异常 ${recoveryWait.attempts} 次并暂停自动重试，已通知项目助理处理${
+                          recoveryWait.resume_at ? `；预计 ${formatClock(recoveryWait.resume_at)} 自动探测` : ''
+                        }`
+                      : recoveryWait.upstream
+                        ? `检测到同一 Agent 多成员同时异常，${
+                            recoveryWait.resume_at ? `预计 ${formatClock(recoveryWait.resume_at)} ` : ''
+                          }自动重试`
+                        : `${recoveryWait.session_rotated ? '已自动重建会话' : '系统等待'}，${
+                            recoveryWait.resume_at ? `预计 ${formatClock(recoveryWait.resume_at)} ` : ''
+                          }自动重试（第 ${recoveryWait.attempts}/${recoveryWait.max_attempts} 次异常）`}
+                  </span>
+                </div>
+              ) : m.current_work ? (
                 <div className="member-current">
                   <span className="member-current-label">
                     {effectiveStatus === 'working' ? '当前工作' : '名下事项'}
                   </span>
                   <span className="member-current-text">{m.current_work}</span>
+                </div>
+              ) : null}
+
+              {latestTrace && latestTrace.summary ? (
+                <div
+                  className="member-trace-line"
+                  title={`${traceKindLabel(latestTrace.kind)}：${latestTrace.summary}`}
+                >
+                  <span className="member-trace-kind">{traceKindLabel(latestTrace.kind)}</span>
+                  <span className="member-trace-text">{latestTrace.summary}</span>
+                  <span className="member-trace-time" title={formatDateTime(latestTrace.ts)}>
+                    {formatClock(latestTrace.ts)}
+                  </span>
                 </div>
               ) : null}
 
@@ -135,6 +232,24 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
               </div>
 
               <div className="member-actions" onClick={(e) => e.stopPropagation()}>
+                {quotaWait ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!!quotaRetrying[m.id] || paused || stopped}
+                    onClick={() => void retryQuota(m)}
+                    title={
+                      paused
+                        ? '项目已暂停，恢复项目后可立即重试'
+                        : stopped
+                          ? '成员已停止，无法重试'
+                          : '立即放行一轮，不等重置时间'
+                    }
+                  >
+                    {quotaRetrying[m.id] ? <Spinner size={13} /> : <Icon name="refresh" size={13} />}
+                    立即重试
+                  </button>
+                ) : null}
                 {!paused && !stopped ? (
                   <button
                     type="button"
@@ -188,97 +303,12 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
       </div>
 
       {detail ? (
-        <Modal
-          title={
-            <span className="member-detail-title">
-              <Avatar name={detail.name} size={34} assistant={detail.kind === 'assistant'} />
-              <span>
-                {detail.name}
-                <span className="member-detail-sub">
-                  {detail.title || '团队成员'}
-                  {detail.kind === 'assistant' ? ' · 团队助理' : ''}
-                </span>
-              </span>
-            </span>
-          }
-          size="lg"
+        <MemberTraceDrawer
+          projectId={projectId}
+          member={detail}
+          subscribeTrace={subscribeTrace}
           onClose={() => setDetailId(null)}
-          footer={
-            <button type="button" className="btn btn-secondary" onClick={() => setDetailId(null)}>
-              关闭
-            </button>
-          }
-        >
-          <div className="detail-status-row">
-            {(() => {
-              const meta = memberStatusMeta(detail.status);
-              return (
-                <span className={`chip chip-${meta.tone}`}>
-                  <span className="status-dot" />
-                  {meta.label}
-                </span>
-              );
-            })()}
-            {detail.model ? <Chip tone="muted" icon="zap">{detail.model}</Chip> : null}
-            {detail.role_key ? <Chip tone="neutral">标识：{detail.role_key}</Chip> : null}
-            {detail.last_active_at ? (
-              <span className="muted small" title={formatDateTime(detail.last_active_at)}>
-                最近活跃：{relativeTime(detail.last_active_at)}
-              </span>
-            ) : null}
-          </div>
-
-          {detail.current_work ? (
-            <div className="detail-block detail-current">
-              <div className="detail-label">当前工作</div>
-              <div>{detail.current_work}</div>
-            </div>
-          ) : null}
-
-          <DetailText label="岗位说明" value={detail.description} />
-          <DetailText label="职责清单" value={detail.responsibilities} />
-          <DetailText label="工作方式" value={detail.working_style} />
-          <DetailText label="岗位知识" value={detail.knowledge} />
-
-          {(detail.skills || []).length > 0 || (detail.mcp || []).length > 0 ? (
-            <div className="detail-grid-2">
-              <div>
-                <div className="detail-label">Skills</div>
-                <div className="chip-row">
-                  {(detail.skills || []).length ? (
-                    (detail.skills || []).map((s) => (
-                      <Chip key={s} tone="teal">
-                        {s}
-                      </Chip>
-                    ))
-                  ) : (
-                    <span className="muted small">未配置</span>
-                  )}
-                </div>
-              </div>
-              <div>
-                <div className="detail-label">MCP</div>
-                <div className="chip-row">
-                  {(detail.mcp || []).length ? (
-                    (detail.mcp || []).map((s) => (
-                      <Chip key={s} tone="violet">
-                        {s}
-                      </Chip>
-                    ))
-                  ) : (
-                    <span className="muted small">未配置</span>
-                  )}
-                </div>
-              </div>
-            </div>
-          ) : null}
-
-          {detail.agent_profile_id ? (
-            <div className="detail-agent muted small">
-              <Icon name="terminal" size={13} /> Agent 配置 ID：<code>{detail.agent_profile_id}</code>
-            </div>
-          ) : null}
-        </Modal>
+        />
       ) : null}
 
       {stopTarget ? (
@@ -299,16 +329,6 @@ export function TeamTab({ projectId, members, onRefetch }: TeamTabProps) {
           停止后，该成员将不再响应本项目的任务与提及，也不会再被重新唤起。此操作不能通过界面撤销（重新更新团队版本可能重新生成成员）。
         </ConfirmDialog>
       ) : null}
-    </div>
-  );
-}
-
-function DetailText({ label, value }: { label: string; value?: string | null }) {
-  if (!value || !value.trim()) return null;
-  return (
-    <div className="detail-block">
-      <div className="detail-label">{label}</div>
-      <div className="detail-text">{value}</div>
     </div>
   );
 }

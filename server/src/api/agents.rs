@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use super::{ok, ApiError, ApiResult};
 use crate::collab;
-use crate::models::{new_id, now, AgentProfile};
+use crate::models::{model_list, new_id, now, AgentProfile};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -16,6 +16,7 @@ pub struct AgentInput {
     pub args: Option<Value>,
     pub env: Option<Value>,
     pub default_model: Option<String>,
+    pub disabled_models: Option<Value>,
     pub protocol: Option<String>,
 }
 
@@ -117,10 +118,11 @@ pub async fn create_agent(
     let args = normalize_args(&input.args.unwrap_or_else(|| json!([])));
     let env = normalize_env(&input.env.unwrap_or_else(|| json!({})));
     let default_model = input.default_model.unwrap_or_default().trim().to_string();
+    let disabled_models = model_list(&input.disabled_models.unwrap_or_else(|| json!([])));
     let protocol = normalize_protocol(input.protocol.as_deref(), "acp");
     sqlx::query(
-        "INSERT INTO agent_profiles (id, name, description, command, args, env, default_model, models, status, status_message, capabilities, last_checked_at, is_builtin, protocol, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', 'unknown', '尚未检测', '{}', NULL, 0, ?, ?, ?)",
+        "INSERT INTO agent_profiles (id, name, description, command, args, env, default_model, models, disabled_models, status, status_message, capabilities, last_checked_at, is_builtin, protocol, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 'unknown', '尚未检测', '{}', NULL, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&name)
@@ -129,6 +131,7 @@ pub async fn create_agent(
     .bind(args.to_string())
     .bind(env.to_string())
     .bind(&default_model)
+    .bind(json!(disabled_models))
     .bind(&protocol)
     .bind(&ts)
     .bind(&ts)
@@ -179,10 +182,55 @@ pub async fn update_agent(
         Some(v) => normalize_env(&v),
         None => existing.env.clone(),
     };
-    let default_model = match input.default_model {
-        Some(v) => v.trim().to_string(),
+    let detected_models = existing.detected_models();
+    let mut disabled_models = match input.disabled_models {
+        Some(v) => {
+            let list = model_list(&v);
+            if detected_models.is_empty() {
+                list
+            } else {
+                list.into_iter()
+                    .filter(|m| detected_models.iter().any(|d| d == m))
+                    .collect()
+            }
+        }
+        None => existing.disabled_models(),
+    };
+    if !detected_models.is_empty()
+        && detected_models
+            .iter()
+            .all(|m| disabled_models.iter().any(|d| d == m))
+    {
+        return Err(ApiError::bad("至少保留一个启用的模型"));
+    }
+    let explicit_default = input.default_model.map(|v| v.trim().to_string());
+    let mut default_model = match &explicit_default {
+        Some(v) => v.clone(),
         None => existing.default_model.clone(),
     };
+    if !default_model.is_empty() && disabled_models.iter().any(|m| m == &default_model) {
+        let default_changed = explicit_default
+            .as_deref()
+            .is_some_and(|v| v != existing.default_model.trim());
+        if default_changed {
+            return Err(ApiError::bad(format!(
+                "模型「{}」已禁用，无法设为默认模型",
+                default_model
+            )));
+        }
+        // 当前默认模型被禁用时自动回落到首个启用模型。
+        default_model = detected_models
+            .iter()
+            .find(|m| !disabled_models.iter().any(|d| *d == **m))
+            .cloned()
+            .unwrap_or_default();
+    }
+    disabled_models.sort_by_key(|m| {
+        detected_models
+            .iter()
+            .position(|d| d == m)
+            .unwrap_or(usize::MAX)
+    });
     let description = input.description.unwrap_or(existing.description.clone());
     let protocol = normalize_protocol(input.protocol.as_deref(), &existing.protocol);
     let config_changed = command != existing.command
@@ -201,7 +249,7 @@ pub async fn update_agent(
     };
     let ts = now();
     sqlx::query(
-        "UPDATE agent_profiles SET name = ?, description = ?, command = ?, args = ?, env = ?, default_model = ?, protocol = ?, status = ?, status_message = ?, updated_at = ? WHERE id = ?",
+        "UPDATE agent_profiles SET name = ?, description = ?, command = ?, args = ?, env = ?, default_model = ?, disabled_models = ?, protocol = ?, status = ?, status_message = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&description)
@@ -209,6 +257,7 @@ pub async fn update_agent(
     .bind(args.to_string())
     .bind(env.to_string())
     .bind(&default_model)
+    .bind(json!(disabled_models))
     .bind(&protocol)
     .bind(&status)
     .bind(&status_message)

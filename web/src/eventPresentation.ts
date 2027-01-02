@@ -70,6 +70,37 @@ export function presentEvent(ev: EventItem): EventPresentation {
       title = summary || `${who || '成员'} 本次执行已取消`;
       tone = 'neutral';
       break;
+    case 'member.turn_anomaly': {
+      title = summary || `${who || '成员'} 本轮出现异常，系统正在自动恢复`;
+      tone = 'warn';
+      const action = str(data.action);
+      isAbnormal = true;
+      needsAttention = action === 'circuit_open';
+      break;
+    }
+    case 'member.turn_recovered':
+      title = summary || `${who || '成员'} 已从异常中自动恢复`;
+      tone = 'ok';
+      break;
+    case 'member.quota_limited': {
+      const resetAt = str(data.reset_at);
+      title =
+        summary ||
+        (resetAt
+          ? `${who || '成员'} 额度已用完，等待重置后自动继续`
+          : `${who || '成员'} 额度已用完，恢复时间未知，请手动重试`);
+      tone = 'warn';
+      needsAttention = !resetAt;
+      break;
+    }
+    case 'member.quota_resumed':
+      title = summary || `${who || '成员'} 的额度限制已恢复，自动继续处理排队事项`;
+      tone = 'ok';
+      break;
+    case 'member.quota_retry_requested':
+      title = summary || `已要求 ${who || '成员'} 立即重试`;
+      tone = 'info';
+      break;
     case 'memory.updated': {
       let scope = str(data.scope);
       if (!SCOPE_LABEL[scope]) {

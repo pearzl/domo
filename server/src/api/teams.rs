@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{ok, ApiError, ApiResult};
-use crate::models::{new_id, now, Team, TeamRevision, TeamRole};
+use crate::models::{new_id, now, AgentProfile, Team, TeamRevision, TeamRole};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -124,9 +124,9 @@ pub fn default_assistant_role() -> RoleInput {
     }
 }
 
-async fn agent_profiles(state: &AppState) -> Vec<(String, String, i64)> {
-    sqlx::query_as::<_, (String, String, i64)>(
-        "SELECT id, default_model, is_builtin FROM agent_profiles ORDER BY is_builtin DESC, created_at ASC",
+async fn agent_profiles(state: &AppState) -> Vec<AgentProfile> {
+    sqlx::query_as::<_, AgentProfile>(
+        "SELECT * FROM agent_profiles ORDER BY is_builtin DESC, created_at ASC",
     )
     .fetch_all(state.db())
     .await
@@ -172,8 +172,8 @@ pub async fn prepare_roles(
     let model_for = |agent_id: &str| -> String {
         profiles
             .iter()
-            .find(|(id, _, _)| id == agent_id)
-            .map(|(_, model, _)| model.clone())
+            .find(|a| a.id == agent_id)
+            .map(|a| a.default_model.trim().to_string())
             .unwrap_or_default()
     };
 
@@ -243,17 +243,30 @@ pub async fn prepare_roles(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .filter(|s| profiles.iter().any(|(id, _, _)| id == s))
+            .filter(|s| profiles.iter().any(|a| a.id == *s))
             .map(|s| s.to_string())
-            .or_else(|| default_agent.as_ref().map(|(id, _, _)| id.clone()));
+            .or_else(|| default_agent.as_ref().map(|a| a.id.clone()));
         let mut model = r.model.trim().to_string();
         if model.is_empty() {
             if let Some(aid) = agent_id.as_deref() {
                 model = model_for(aid);
             }
             if model.is_empty() {
-                if let Some((_, dm, _)) = &default_agent {
-                    model = dm.clone();
+                if let Some(agent) = &default_agent {
+                    model = agent.default_model.trim().to_string();
+                }
+            }
+        }
+        if !model.is_empty() {
+            if let Some(agent) = agent_id
+                .as_deref()
+                .and_then(|aid| profiles.iter().find(|a| a.id == aid))
+            {
+                if agent.disabled_models().iter().any(|m| m == &model) {
+                    return Err(ApiError::bad(format!(
+                        "角色「{}」所选模型「{}」已在 Agent「{}」中被禁用，请重新选择模型",
+                        name, model, agent.name
+                    )));
                 }
             }
         }
@@ -781,10 +794,10 @@ pub async fn suggest_team(
         name.clone()
     };
     let profiles = agent_profiles(&state).await;
-    let agent_id = profiles.first().map(|p| p.0.clone());
+    let agent_id = profiles.first().map(|p| p.id.clone());
     let model = profiles
         .first()
-        .map(|p| p.1.clone())
+        .map(|p| p.default_model.clone())
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "domo-mock".to_string());
     let aid = agent_id.as_deref();

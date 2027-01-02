@@ -19,6 +19,8 @@ export interface MessageItemProps {
   compact?: boolean;
   /** 仅主对话 AssistantChat 启用折叠；DiscussionsTab / compact 保持原样 */
   collapsible?: boolean;
+  /** 助理正在处理上一轮时暂存在队列中的用户消息 */
+  queued?: boolean;
   /** 会话层按 message.id 缓存的展开状态 */
   expanded?: boolean;
   onToggleExpanded?: (messageId: string, expanded: boolean) => void;
@@ -160,6 +162,7 @@ export function MessageItem({
   onRefetch,
   compact,
   collapsible = false,
+  queued = false,
   expanded,
   onToggleExpanded,
 }: MessageItemProps) {
@@ -206,7 +209,9 @@ export function MessageItem({
   const legacySummary = isLegacyLong ? `${Array.from(content).slice(0, 300).join('').trimEnd()}…` : '';
 
   const renderMarkdown = (text: string, limit: number, enableAt: number, className?: string) => {
-    const md = <Markdown text={text} />;
+    const md = (
+      <Markdown text={text} projectId={projectId} basePath={primaryArtifact?.path || undefined} />
+    );
     if (!collapsible) {
       return className ? <div className={className}>{md}</div> : md;
     }
@@ -238,6 +243,7 @@ export function MessageItem({
       <span className="msg-time" title={fullTimeLabel}>
         {clockLabel}
       </span>
+      {queued ? <span className="msg-queued-chip">排队中</span> : null}
     </div>
   );
 
@@ -266,7 +272,7 @@ export function MessageItem({
             isLegacyLong ? (
               <>
                 <div className="msg-summary" id={`${detailPanelId}-history`}>
-                  <Markdown text={historyExpanded ? content : legacySummary} />
+                  <Markdown text={historyExpanded ? content : legacySummary} projectId={projectId} />
                 </div>
                 <div className="collapsible-bar">
                   <button
@@ -286,7 +292,7 @@ export function MessageItem({
               </>
             ) : (
               <>
-                <Markdown text={content} />
+                <Markdown text={content} projectId={projectId} />
                 {detailMarkdown ? (
                   <>
                     <div className="collapsible-bar detail-bar">
@@ -302,7 +308,7 @@ export function MessageItem({
                     </div>
                     {historyExpanded ? (
                       <div className="msg-detail" id={`${detailPanelId}-detail`}>
-                        <Markdown text={detailMarkdown} />
+                        <Markdown text={detailMarkdown} projectId={projectId} />
                       </div>
                     ) : null}
                   </>
@@ -321,7 +327,7 @@ export function MessageItem({
     );
     return (
       <div
-        className={cx('msg', `msg-${roleClass}`, compact && 'msg-compact')}
+        className={cx('msg', `msg-${roleClass}`, compact && 'msg-compact', queued && 'is-queued')}
         role="article"
         aria-label={speakerAria}
       >
@@ -363,6 +369,7 @@ export function MessageItem({
           <div className="report-body">
             <Markdown
               text={content || '决策详情暂时无法加载，请稍后在「决策」标签页查看或刷新重试。'}
+              projectId={projectId}
             />
           </div>
         </div>

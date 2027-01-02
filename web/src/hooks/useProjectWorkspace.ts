@@ -7,9 +7,12 @@ import type {
   Memory,
   Message,
   MessagesPage,
+  MemberTurn,
+  MemberTurnEvent,
   ProjectSkeleton,
   Schedule,
   SseEvent,
+  TraceStreamUpdate,
   WorkItem,
 } from '../types';
 
@@ -72,6 +75,7 @@ export interface ProjectWorkspaceData {
   sseOnline: boolean;
   liveActive: boolean;
   chatMessages: Message[];
+  queuedChatMessages: Message[];
   chatHasMore: boolean;
   loadOlderChat: () => Promise<void>;
   workItems: WorkItem[] | null;
@@ -86,6 +90,7 @@ export interface ProjectWorkspaceData {
   ensureEvents: (force?: boolean) => Promise<void>;
   loadMoreEvents: () => Promise<void>;
   refetch: () => Promise<void>;
+  subscribeTrace: (listener: (update: TraceStreamUpdate) => void) => () => void;
 }
 
 export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
@@ -95,6 +100,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
   const [sseOnline, setSseOnline] = useState(false);
   const [liveActive, setLiveActive] = useState(false);
   const [chatMessages, setChatMessages] = useState<Message[]>([]);
+  const [queuedChatMessages, setQueuedChatMessages] = useState<Message[]>([]);
   const [chatHasMore, setChatHasMore] = useState(false);
   const [workItems, setWorkItems] = useState<WorkItem[] | null>(null);
   const [memories, setMemories] = useState<Memory[] | null>(null);
@@ -116,6 +122,14 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
   const sseOnlineRef = useRef(false);
   const liveTimerRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
+  const traceListenersRef = useRef<Set<(update: TraceStreamUpdate) => void>>(new Set());
+
+  const subscribeTrace = useCallback((listener: (update: TraceStreamUpdate) => void) => {
+    traceListenersRef.current.add(listener);
+    return () => {
+      traceListenersRef.current.delete(listener);
+    };
+  }, []);
 
   chatMessagesRef.current = chatMessages;
   chatHasMoreRef.current = chatHasMore;
@@ -155,6 +169,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       if (!convId) {
         if (initial) {
           setChatMessages([]);
+          setQueuedChatMessages([]);
           setChatHasMore(false);
         }
         return;
@@ -163,6 +178,8 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
         `/projects/${encodeURIComponent(projectId)}/messages?conversation_id=${encodeURIComponent(convId)}&limit=50`,
       );
       const incoming = Array.isArray(page?.messages) ? page.messages : [];
+      const queued = Array.isArray(page?.queued_messages) ? page.queued_messages : [];
+      setQueuedChatMessages(queued);
       if (initial) {
         setChatMessages(mergeMessages([], incoming));
         setChatHasMore(Boolean(page?.has_more));
@@ -313,6 +330,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
     skeletonRef.current = null;
     setChatMessages([]);
     chatMessagesRef.current = [];
+    setQueuedChatMessages([]);
     setChatHasMore(false);
     setWorkItems(null);
     memoriesLoadedRef.current = false;
@@ -409,6 +427,16 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       if (eventsLoadedRef.current) pending.events = true;
     };
 
+    const emitTrace = (update: TraceStreamUpdate) => {
+      traceListenersRef.current.forEach((listener) => {
+        try {
+          listener(update);
+        } catch {
+          /* 单个订阅者异常不影响其他订阅者 */
+        }
+      });
+    };
+
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/events');
@@ -431,6 +459,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       if (openedOnce) {
         markAllLoaded();
         schedule();
+        emitTrace({ type: 'resync' });
       }
       openedOnce = true;
     };
@@ -451,6 +480,33 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       if (payload.kind === 'resync') {
         markAllLoaded();
         schedule();
+        emitTrace({ type: 'resync' });
+        return;
+      }
+      if (payload.kind === 'trace') {
+        if (payload.project_id == null || String(payload.project_id) !== String(projectId)) return;
+        const data = payload.data || {};
+        const memberId = typeof data.member_id === 'string' ? data.member_id : '';
+        const turnRaw = data.turn;
+        if (turnRaw && typeof turnRaw === 'object') {
+          const turn = turnRaw as MemberTurn;
+          emitTrace({
+            type: 'turn',
+            memberId: memberId || turn.member_id || '',
+            turn,
+          });
+        }
+        const eventRaw = data.event;
+        if (eventRaw && typeof eventRaw === 'object') {
+          const event = eventRaw as MemberTurnEvent;
+          emitTrace({
+            type: 'event',
+            memberId: memberId || event.member_id || '',
+            turnId: typeof data.turn_id === 'string' ? data.turn_id : event.turn_id,
+            event,
+            turnStatus: typeof data.turn_status === 'string' ? data.turn_status : undefined,
+          });
+        }
         return;
       }
       if (payload.kind === 'live') {
@@ -560,6 +616,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       sseOnline,
       liveActive,
       chatMessages,
+      queuedChatMessages,
       chatHasMore,
       loadOlderChat,
       workItems,
@@ -574,6 +631,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       ensureEvents,
       loadMoreEvents,
       refetch,
+      subscribeTrace,
     }),
     [
       skeleton,
@@ -582,6 +640,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       sseOnline,
       liveActive,
       chatMessages,
+      queuedChatMessages,
       chatHasMore,
       loadOlderChat,
       workItems,
@@ -596,6 +655,7 @@ export function useProjectWorkspace(projectId: string): ProjectWorkspaceData {
       ensureEvents,
       loadMoreEvents,
       refetch,
+      subscribeTrace,
     ],
   );
 }

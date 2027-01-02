@@ -10,7 +10,7 @@ use sqlx::SqlitePool;
 use crate::models::{new_id, now};
 
 /// 当前数据库 schema 版本；通过 SQLite `PRAGMA user_version` 记录。
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// 旧版 v0.1 数据库的特征表；出现任意一个即视为不兼容旧库。
 const LEGACY_TABLES: &[&str] = &[
@@ -29,8 +29,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "agent_profiles",
         &[
             "id", "name", "description", "command", "args", "env", "default_model", "models",
-            "status", "status_message", "capabilities", "last_checked_at", "is_builtin",
-            "protocol", "created_at", "updated_at",
+            "disabled_models", "status", "status_message", "capabilities", "last_checked_at",
+            "is_builtin", "protocol", "created_at", "updated_at",
         ],
     ),
     (
@@ -168,6 +168,21 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "last_run_at", "created_at", "updated_at",
         ],
     ),
+    (
+        "member_turns",
+        &[
+            "id", "project_id", "member_id", "status", "summary", "model",
+            "agent_profile_id", "started_at", "ended_at", "updated_at", "last_seq",
+            "event_count", "error",
+        ],
+    ),
+    (
+        "member_turn_events",
+        &[
+            "id", "turn_id", "project_id", "member_id", "seq", "ts", "kind",
+            "item_id", "summary", "payload", "created_at",
+        ],
+    ),
 ];
 
 /// 在打开/写入任何数据前，以只读方式校验既有数据库是否与当前版本兼容。
@@ -230,7 +245,8 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             .filter(|table| !existing_set.contains(table))
             .filter(|table| {
                 let migratable = (version < 4 && matches!(*table, "quotas" | "price_rules"))
-                    || (version < 8 && *table == "schedules");
+                    || (version < 8 && *table == "schedules")
+                    || (version < 11 && matches!(*table, "member_turns" | "member_turn_events"));
                 !migratable
             })
             .collect();
@@ -260,6 +276,10 @@ pub async fn validate_schema_path(path: &Path) -> Result<()> {
             if *table == "agent_profiles" {
                 // protocol 列由 migrate 增量补齐，属于可兼容旧 v0.2 库的字段。
                 missing.retain(|column| *column != "protocol");
+                if version < 10 {
+                    // v9 → v10 增量迁移会补齐可用模型禁用名单字段。
+                    missing.retain(|column| *column != "disabled_models");
+                }
             }
             if *table == "memories" && version < 3 {
                 // v0.2 → v0.3 增量迁移会补齐记忆治理新列，旧库校验阶段不视为不兼容。
@@ -346,6 +366,7 @@ CREATE TABLE IF NOT EXISTS agent_profiles (
   env TEXT NOT NULL DEFAULT '{}',
   default_model TEXT NOT NULL DEFAULT '',
   models TEXT NOT NULL DEFAULT '[]',
+  disabled_models TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'unknown',
   status_message TEXT NOT NULL DEFAULT '',
   capabilities TEXT NOT NULL DEFAULT '{}',
@@ -662,6 +683,41 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
 CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);
+
+CREATE TABLE IF NOT EXISTS member_turns (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'running',
+  summary TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  agent_profile_id TEXT,
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  updated_at TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  event_count INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_member_turns_member ON member_turns(project_id, member_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_member_turns_status ON member_turns(status);
+
+CREATE TABLE IF NOT EXISTS member_turn_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  turn_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  member_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  item_id TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  payload TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  UNIQUE(turn_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_member_turn_events_turn ON member_turn_events(turn_id, seq);
+CREATE INDEX IF NOT EXISTS idx_member_turn_events_member ON member_turn_events(member_id, id);
 "#;
     sqlx::raw_sql(schema).execute(pool).await?;
     // 兼容旧数据库：agent_profiles 早期没有 protocol 列
@@ -674,6 +730,19 @@ CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);
         > 0;
     if !has_protocol {
         sqlx::query("ALTER TABLE agent_profiles ADD COLUMN protocol TEXT NOT NULL DEFAULT 'acp'")
+            .execute(pool)
+            .await?;
+    }
+    // v9 → v10：Agent 可用模型禁用名单（不改变已探测模型列表本身）。
+    let has_disabled_models: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('agent_profiles') WHERE name = 'disabled_models'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0)
+        > 0;
+    if !has_disabled_models {
+        sqlx::query("ALTER TABLE agent_profiles ADD COLUMN disabled_models TEXT NOT NULL DEFAULT '[]'")
             .execute(pool)
             .await?;
     }
@@ -843,6 +912,22 @@ CREATE INDEX IF NOT EXISTS idx_schedules_project ON schedules(project_id);
         .execute(pool)
         .await?;
     }
+    // 清理历史探测到的能力明细，仅保留自动发现/去重所需的内部元数据。
+    let caps_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, capabilities FROM agent_profiles")
+            .fetch_all(pool)
+            .await?;
+    for (id, raw) in caps_rows {
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        let cleaned = crate::models::agent_capabilities_metadata(&parsed).to_string();
+        if cleaned != raw {
+            sqlx::query("UPDATE agent_profiles SET capabilities = ? WHERE id = ?")
+                .bind(cleaned)
+                .bind(id)
+                .execute(pool)
+                .await?;
+        }
+    }
     let ts = now();
     sqlx::query(
         "INSERT OR IGNORE INTO price_rules (id, model, input_price_per_m, output_price_per_m, created_at, updated_at) VALUES ('price_default', '', 3.0, 15.0, ?, ?)",
@@ -866,7 +951,7 @@ pub async fn seed(pool: &SqlitePool) -> Result<()> {
         .fetch_one(pool)
         .await?;
     let _ = profile_count;
-    // 团队的默认 Agent：使用已自动发现/已登记的第一个真实 Agent；若本机没有任何 Agent，则为空，稍后由用户在「Agent 接入」中补充。
+    // 团队的默认 Agent：使用已手动接入的第一个真实 Agent；若尚未接入任何 Agent，则为空，稍后由用户在「Agent 接入」中补充。
     let default_profile_id: Option<String> = sqlx::query_scalar::<_, String>(
         "SELECT id FROM agent_profiles ORDER BY rowid ASC LIMIT 1",
     )

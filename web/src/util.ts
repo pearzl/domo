@@ -393,6 +393,27 @@ export function isHtmlArtifact(kind?: string | null, path?: string | null): bool
   return /\.html?(\?.*)?$/i.test(path || '');
 }
 
+/** 从消息 refs 中提取去重后的产物 ID 列表（兼容 artifact_id / artifact_ids）。 */
+export function artifactIdsFromRefs(refs: unknown): string[] {
+  if (!refs || typeof refs !== 'object' || Array.isArray(refs)) return [];
+  const record = refs as Record<string, unknown>;
+  const raw: unknown[] = Array.isArray(record.artifact_ids)
+    ? record.artifact_ids
+    : record.artifact_id != null
+      ? [record.artifact_id]
+      : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (item == null) continue;
+    const id = String(item);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 /* ------------------------------- 其他 ------------------------------- */
 
 export function sortByTimeDesc<T>(items: T[], getTime: (item: T) => string | null | undefined): T[] {

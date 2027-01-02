@@ -81,14 +81,30 @@ pub(super) fn payload_summary(item: &InboxItem) -> String {
     }
 }
 
-/// 角色显式选择的模型优先；仅当角色模型留空时才回落到 Agent 默认模型。
-pub(super) fn resolve_member_model<'a>(member: &'a Member, profile: &'a AgentProfile) -> &'a str {
+/// 角色显式选择的模型优先；若角色模型为空或已被 Agent 禁用，则回落到 Agent 默认模型
+/// （默认模型也被禁用时取首个启用模型；Agent 未上报模型列表时保持原行为）。
+pub(super) fn resolve_member_model(member: &Member, profile: &AgentProfile) -> String {
+    let detected = profile.detected_models();
+    let enabled = profile.enabled_models();
     let role_model = member.model.trim();
-    if role_model.is_empty() {
-        profile.default_model.trim()
-    } else {
-        role_model
+    if !role_model.is_empty() && (detected.is_empty() || enabled.iter().any(|m| m == role_model)) {
+        return role_model.to_string();
     }
+    let default_model = profile.default_model.trim();
+    if detected.is_empty() {
+        return if default_model.is_empty() {
+            role_model.to_string()
+        } else {
+            default_model.to_string()
+        };
+    }
+    if !default_model.is_empty() && enabled.iter().any(|m| m == default_model) {
+        return default_model.to_string();
+    }
+    if !default_model.is_empty() || !role_model.is_empty() {
+        return enabled.first().cloned().unwrap_or_default();
+    }
+    String::new()
 }
 
 fn joined_list(value: &Value, fallback: &str) -> String {
@@ -184,7 +200,7 @@ pub(super) fn build_instructions(
             ("kind_label", kind_label),
             ("role_key", &member.role_key),
             ("agent_name", &profile.name),
-            ("model", model),
+            ("model", &model),
             ("description", &member.description),
             ("responsibilities", &member.responsibilities),
             ("working_style", &member.working_style),

@@ -36,8 +36,12 @@ pub struct AgentProfile {
     pub env: Value,
     pub default_model: String,
     pub models: Value,
+    #[serde(default)]
+    pub disabled_models: Value,
     pub status: String,
     pub status_message: String,
+    /// 仅用于内部自动发现/去重元数据；探测到的能力明细不持久化、不对外返回。
+    #[serde(skip_serializing)]
     pub capabilities: Value,
     pub last_checked_at: Option<String>,
     pub is_builtin: bool,
@@ -49,6 +53,90 @@ pub struct AgentProfile {
 
 fn default_protocol() -> String {
     "acp".to_string()
+}
+
+/// 仅保留 Agent 自动发现/去重所需的内部元数据，丢弃探测到的能力明细。
+pub fn agent_capabilities_metadata(value: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = value.as_object() {
+        for key in [
+            "preset_key",
+            "auto_discovered",
+            "detected_version",
+            "detected_path",
+            "install_hint",
+            "protocol",
+            "builtin",
+        ] {
+            if let Some(v) = obj.get(key) {
+                out.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// 解析模型列表（JSON 数组或换行/逗号分隔字符串），去空白、去重并保持原始顺序。
+pub fn model_list(value: &Value) -> Vec<String> {
+    fn push_unique(out: &mut Vec<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !out.iter().any(|m| m == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    push_unique(&mut out, text);
+                }
+            }
+        }
+        Value::String(text) => {
+            for part in text.split(['\n', ',', '，']) {
+                push_unique(&mut out, part);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+impl AgentProfile {
+    /// 探测到的全部模型（含禁用项）。
+    pub fn detected_models(&self) -> Vec<String> {
+        model_list(&self.models)
+    }
+
+    /// 被用户禁用的模型。
+    pub fn disabled_models(&self) -> Vec<String> {
+        model_list(&self.disabled_models)
+    }
+
+    /// 当前启用、允许在角色与 Domo 配置中选择的模型。
+    pub fn enabled_models(&self) -> Vec<String> {
+        let disabled = self.disabled_models();
+        self.detected_models()
+            .into_iter()
+            .filter(|m| !disabled.iter().any(|d| d == m))
+            .collect()
+    }
+
+    /// 实际生效的默认模型：显式默认模型可用时优先，否则取首个启用模型；未上报模型时保留原值。
+    pub fn effective_default_model(&self) -> String {
+        let detected = self.detected_models();
+        let enabled = self.enabled_models();
+        let dm = self.default_model.trim();
+        if detected.is_empty() {
+            return dm.to_string();
+        }
+        if !dm.is_empty() && enabled.iter().any(|m| m == dm) {
+            dm.to_string()
+        } else {
+            enabled.first().cloned().unwrap_or_default()
+        }
+    }
 }
 
 impl FromRow<'_, SqliteRow> for AgentProfile {
@@ -67,6 +155,7 @@ impl FromRow<'_, SqliteRow> for AgentProfile {
             env: j(row, "env")?,
             default_model: row.try_get("default_model")?,
             models: j(row, "models")?,
+            disabled_models: j(row, "disabled_models").unwrap_or_else(|_| serde_json::json!([])),
             status: row.try_get("status")?,
             status_message: row.try_get("status_message")?,
             capabilities: j(row, "capabilities")?,
@@ -585,6 +674,56 @@ impl FromRow<'_, SqliteRow> for InboxItem {
             payload: j(row, "payload")?,
             status: row.try_get("status")?,
             depth: row.try_get("depth")?,
+            created_at: row.try_get("created_at")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct MemberTurn {
+    pub id: String,
+    pub project_id: String,
+    pub member_id: String,
+    pub status: String,
+    pub summary: String,
+    pub model: String,
+    pub agent_profile_id: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub updated_at: String,
+    pub last_seq: i64,
+    pub event_count: i64,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberTurnEvent {
+    pub id: i64,
+    pub turn_id: String,
+    pub project_id: String,
+    pub member_id: String,
+    pub seq: i64,
+    pub ts: String,
+    pub kind: String,
+    pub item_id: String,
+    pub summary: String,
+    pub payload: Value,
+    pub created_at: String,
+}
+
+impl FromRow<'_, SqliteRow> for MemberTurnEvent {
+    fn from_row(row: &SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            turn_id: row.try_get("turn_id")?,
+            project_id: row.try_get("project_id")?,
+            member_id: row.try_get("member_id")?,
+            seq: row.try_get("seq")?,
+            ts: row.try_get("ts")?,
+            kind: row.try_get("kind")?,
+            item_id: row.try_get("item_id")?,
+            summary: row.try_get("summary")?,
+            payload: j(row, "payload")?,
             created_at: row.try_get("created_at")?,
         })
     }

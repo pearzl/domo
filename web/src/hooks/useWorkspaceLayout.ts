@@ -2,12 +2,12 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 
 export const WORKSPACE_LAYOUT_KEY = 'domo.workspace.layout.v1';
 export const WORKSPACE_DEFAULT_RATIO = 0.42;
-export const WORKSPACE_MIN_RATIO = 0.28;
-export const WORKSPACE_MAX_RATIO = 0.58;
+export const WORKSPACE_MIN_RATIO = 0.24;
+export const WORKSPACE_MAX_RATIO = 0.72;
 export const WORKSPACE_GAP_PX = 12;
-export const WORKSPACE_LEFT_MIN_PX = 420;
-export const WORKSPACE_RIGHT_MIN_PX = 360;
-export const WORKSPACE_RIGHT_MAX_PX = 640;
+export const WORKSPACE_LEFT_MIN_PX = 320;
+export const WORKSPACE_RIGHT_MIN_PX = 320;
+export const WORKSPACE_RIGHT_MAX_PX = 1200;
 export const WORKSPACE_DRAG_MIN_WIDTH = 920;
 export const WORKSPACE_DRAG_MIN_VIEWPORT = 1081;
 
@@ -67,7 +67,11 @@ export function workspaceBounds(width: number): WorkspaceBounds {
   }
   const maxRight = Math.max(
     0,
-    Math.min(WORKSPACE_RIGHT_MAX_PX, width * 0.58, width - WORKSPACE_GAP_PX - WORKSPACE_LEFT_MIN_PX),
+    Math.min(
+      WORKSPACE_RIGHT_MAX_PX,
+      width * WORKSPACE_MAX_RATIO,
+      width - WORKSPACE_GAP_PX - WORKSPACE_LEFT_MIN_PX,
+    ),
   );
   const ratioMinRight = width * WORKSPACE_MIN_RATIO;
   const minRight = Math.min(Math.max(WORKSPACE_RIGHT_MIN_PX, ratioMinRight), maxRight);

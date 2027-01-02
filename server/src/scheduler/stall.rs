@@ -390,6 +390,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn anomaly_events_do_not_refresh_progress() {
+        let env = test_env().await;
+        insert_project(&env.state, "p1").await;
+        let old = std::time::Instant::now() - Duration::from_secs(120);
+        env.state
+            .inner
+            .project_progress
+            .lock()
+            .insert("p1".to_string(), old);
+
+        collab::emit_event(
+            &env.state,
+            Some("p1"),
+            Some("m1"),
+            "member.turn_anomaly",
+            "成员本轮异常，系统正在自动恢复",
+            json!({ "action": "rotate_session" }),
+        )
+        .await;
+        let after = *env.state.inner.project_progress.lock().get("p1").unwrap();
+        assert_eq!(after, old);
+    }
+
+    #[tokio::test]
     async fn scheduled_noise_events_do_not_refresh_progress() {
         let env = test_env().await;
         insert_project(&env.state, "p1").await;

@@ -58,29 +58,11 @@ fn conflict(message: impl Into<String>) -> ApiError {
 }
 
 fn normalize_models(profile: &AgentProfile) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    if let Some(arr) = profile.models.as_array() {
-        for value in arr {
-            let Some(raw) = value.as_str() else { continue };
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !out.iter().any(|m| m == trimmed) {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
+    profile.enabled_models()
 }
 
-fn default_model_for(profile: &AgentProfile, models: &[String]) -> String {
-    let dm = profile.default_model.trim();
-    if !dm.is_empty() {
-        dm.to_string()
-    } else {
-        models.first().cloned().unwrap_or_default()
-    }
+fn default_model_for(profile: &AgentProfile) -> String {
+    profile.effective_default_model()
 }
 
 async fn read_saved(state: &AppState) -> Result<Option<SavedDomoConfig>, ApiError> {
@@ -164,7 +146,8 @@ fn resolve_with(
                 };
             };
             let models = normalize_models(&agent);
-            let default_model = default_model_for(&agent, &models);
+            let model_unreported = agent.detected_models().is_empty();
+            let default_model = default_model_for(&agent);
             if agent.status != "ok" {
                 let detail = if agent.status_message.trim().is_empty() {
                     "检测异常或尚未就绪".to_string()
@@ -177,7 +160,7 @@ fn resolve_with(
                     agent: Some(agent.clone()),
                     model: String::new(),
                     model_mode: "unavailable".to_string(),
-                    model_unreported: models.is_empty(),
+                    model_unreported,
                     default_model,
                     reason: Some(format!(
                         "Domo 绑定的 Agent「{}」当前不可用：{}。请切换 Agent 后重试",
@@ -187,9 +170,9 @@ fn resolve_with(
             }
             let saved_model = saved_cfg.model.trim().to_string();
             if saved_model.is_empty() {
-                // 跟随 Agent 默认：default_model 为空则取 models[0]，再为空则未上报模型。
+                // 跟随 Agent 默认：default_model 为空则取首个启用模型，再为空则未上报模型。
                 let model = default_model.clone();
-                let model_mode = if model.is_empty() && models.is_empty() {
+                let model_mode = if model.is_empty() && model_unreported {
                     "unreported"
                 } else {
                     "default"
@@ -200,12 +183,12 @@ fn resolve_with(
                     agent: Some(agent),
                     model,
                     model_mode: model_mode.to_string(),
-                    model_unreported: models.is_empty(),
+                    model_unreported,
                     default_model,
                     reason: None,
                 };
             }
-            if !models.is_empty() && !models.iter().any(|m| m == &saved_model) {
+            if !model_unreported && !models.iter().any(|m| m == &saved_model) {
                 return ResolvedDomoConfig {
                     state: "model_unavailable".to_string(),
                     source,
@@ -227,7 +210,7 @@ fn resolve_with(
                 agent: Some(agent),
                 model: saved_model,
                 model_mode: "explicit".to_string(),
-                model_unreported: models.is_empty(),
+                model_unreported,
                 default_model,
                 reason: None,
             }
@@ -250,9 +233,9 @@ fn resolve_with(
                     ),
                 };
             };
-            let models = normalize_models(&agent);
-            let default_model = default_model_for(&agent, &models);
-            let model_mode = if default_model.is_empty() && models.is_empty() {
+            let model_unreported = agent.detected_models().is_empty();
+            let default_model = default_model_for(&agent);
+            let model_mode = if default_model.is_empty() && model_unreported {
                 "unreported"
             } else {
                 "default"
@@ -263,7 +246,7 @@ fn resolve_with(
                 agent: Some(agent),
                 model: default_model.clone(),
                 model_mode: model_mode.to_string(),
-                model_unreported: models.is_empty(),
+                model_unreported,
                 default_model,
                 reason: None,
             }
@@ -285,8 +268,9 @@ fn agent_json(profile: &AgentProfile) -> Value {
         "description": profile.description,
         "status": profile.status,
         "status_message": profile.status_message,
-        "default_model": profile.default_model,
+        "default_model": profile.effective_default_model(),
         "models": normalize_models(profile),
+        "disabled_models": profile.disabled_models(),
         "protocol": profile.protocol,
         "last_checked_at": profile.last_checked_at,
         "is_builtin": profile.is_builtin,
@@ -372,10 +356,18 @@ pub async fn put_config(
     let models = normalize_models(&agent);
     if !model.is_empty() {
         if models.is_empty() {
-            return Err(ApiError::bad(format!(
-                "Agent「{}」未上报可用模型列表，请选择「跟随 Agent 默认」后保存",
-                agent.name
-            )));
+            let message = if agent.detected_models().is_empty() {
+                format!(
+                    "Agent「{}」未上报可用模型列表，请选择「跟随 Agent 默认」后保存",
+                    agent.name
+                )
+            } else {
+                format!(
+                    "Agent「{}」当前未启用任何可用模型，请先到 Agent 接入页启用模型",
+                    agent.name
+                )
+            };
+            return Err(ApiError::bad(message));
         }
         if !models.iter().any(|m| m == &model) {
             return Err(ApiError::bad(format!(

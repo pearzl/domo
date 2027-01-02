@@ -10,12 +10,22 @@ import type {
   ProjectCard,
 } from '../types';
 import { api, errorMessage } from '../api';
-import { MessageItem } from './MessageItem';
-import { Avatar, EmptyState, Spinner, numOrZero } from './ui';
+import { ArtifactChips, MessageItem } from './MessageItem';
+import { Avatar, Chip, EmptyState, Spinner, numOrZero } from './ui';
 import { Icon } from './Icon';
+import { Markdown } from './Markdown';
 import { VoiceFeedback, VoiceMicButton } from './VoiceInput';
 import { useVoiceInput } from '../hooks/useVoiceInput';
-import { cx, isSilentAssistantNotice, sortByTimeAsc } from '../util';
+import {
+  artifactIdsFromRefs,
+  cx,
+  formatClock,
+  formatDateTime,
+  isSilentAssistantNotice,
+  relativeTime,
+  sortByTimeAsc,
+  truncate,
+} from '../util';
 
 export interface AssistantChatProps {
   project: ProjectCard;
@@ -24,6 +34,7 @@ export interface AssistantChatProps {
   decisions: Decision[];
   artifacts: Artifact[];
   messages: Message[];
+  queuedMessages: Message[];
   messagesHasMore: boolean;
   onLoadOlderMessages: () => Promise<void>;
   chainNotice: EventItem | null;
@@ -31,7 +42,15 @@ export interface AssistantChatProps {
   onOpenArtifact: (artifactId: string) => void;
   liveActive: boolean;
   onOpenDecisions: () => void;
+  latestDelivery?: Message | null;
+  onOpenAcceptance: () => void;
 }
+
+const MEMBER_REPORT_KIND: Record<string, string> = {
+  progress: '进展汇报',
+  report: '阶段报告',
+  delivery: '交付说明',
+};
 
 const SUGGESTIONS = [
   '请汇报当前进展和下一步计划',
@@ -56,6 +75,7 @@ export function AssistantChat({
   decisions,
   artifacts,
   messages,
+  queuedMessages,
   messagesHasMore,
   onLoadOlderMessages,
   chainNotice,
@@ -63,6 +83,8 @@ export function AssistantChat({
   onOpenArtifact,
   liveActive,
   onOpenDecisions,
+  latestDelivery,
+  onOpenAcceptance,
 }: AssistantChatProps) {
   const archived = project.status === 'archived' || project.display_status === 'archived';
   const paused = project.status === 'paused' || project.display_status === 'paused';
@@ -71,24 +93,52 @@ export function AssistantChat({
   const assistantMember = useMemo(() => members.find((m) => m.kind === 'assistant'), [members]);
   const assistantName = assistantMember?.name || project.assistant_name || '团队助理';
 
-  const chatMessages = useMemo(() => {
-    if (!assistantConv) return [];
-    const list = messages.filter((m) => {
-      if (String(m.conversation_id) !== String(assistantConv.id)) return false;
-      // 历史存量占位话术（内部进展已归档/本轮无需你操作等）不再展示给用户；
-      // 仅过滤助理纯聊天消息，带决策/产物的消息始终保留。
+  const { chatMessages, memberReports } = useMemo(() => {
+    if (!assistantConv) return { chatMessages: [] as Message[], memberReports: [] as Message[] };
+    const visible: Message[] = [];
+    const reports: Message[] = [];
+    for (const m of messages) {
+      if (String(m.conversation_id) !== String(assistantConv.id)) continue;
       const fromAssistant = assistantMember
         ? String(m.sender_member_id || '') === String(assistantMember.id)
         : m.sender_type === 'member' && m.sender_name === assistantName;
-      if (!fromAssistant) return true;
-      if ((m.kind || 'chat') !== 'chat') return true;
+      const kind = m.kind || 'chat';
       const refs = m.refs && typeof m.refs === 'object' ? (m.refs as Record<string, unknown>) : null;
-      const artifactIds = Array.isArray(refs?.artifact_ids) ? refs?.artifact_ids : [];
-      if (refs?.decision_id || refs?.artifact_id || artifactIds.length > 0) return true;
-      return !isSilentAssistantNotice(m.content);
-    });
-    return sortByTimeAsc(list, (m) => m.created_at);
+      const isDecision = kind === 'decision' || kind === 'approval' || Boolean(refs?.decision_id);
+      // 其他成员发到助理会话的进展/报告/交付/聊天消息，若不涉及拍板，统一折叠到独立面板，
+      // 避免淹没用户与助理的主对话；需要用户拍板的决策卡片仍保留在主对话中。
+      if (!fromAssistant && m.sender_type === 'member' && m.sender_member_id && !isDecision) {
+        reports.push(m);
+        continue;
+      }
+      if (fromAssistant) {
+        // 历史存量占位话术（内部进展已归档/本轮无需你操作等）不再展示给用户；
+        // 仅过滤助理纯聊天消息，带决策/产物的消息始终保留。
+        if (kind !== 'chat') {
+          visible.push(m);
+          continue;
+        }
+        const artifactIds = artifactIdsFromRefs(refs);
+        if (refs?.decision_id || refs?.artifact_id || artifactIds.length > 0) {
+          visible.push(m);
+          continue;
+        }
+        if (isSilentAssistantNotice(m.content)) continue;
+      }
+      visible.push(m);
+    }
+    return {
+      chatMessages: sortByTimeAsc(visible, (m) => m.created_at),
+      memberReports: sortByTimeAsc(reports, (m) => m.created_at),
+    };
   }, [assistantConv, assistantMember, assistantName, messages]);
+
+  const accepted = Boolean(project.accepted_at);
+  const deliveryActive = accepted || Boolean(project.delivery_submitted);
+  const deliveryArtifactIds = useMemo(
+    () => artifactIdsFromRefs(latestDelivery?.refs),
+    [latestDelivery],
+  );
 
   const openDecisionCount = useMemo(() => {
     const fromList = decisions.filter((d) => d.status !== 'resolved').length;
@@ -96,15 +146,20 @@ export function AssistantChat({
   }, [decisions, project.open_decisions]);
 
   const workingMembers = useMemo(() => members.filter((m) => m.status === 'working'), [members]);
+  const quotaWaitMembers = useMemo(() => members.filter((m) => Boolean(m.quota_wait)), [members]);
   const pendingInbox = numOrZero(project.pending_inbox);
-  const showWorking = workingMembers.length > 0 || pendingInbox > 0 || liveActive;
+  // 等待额度恢复的排队事项不是“正在处理”，避免同时出现处理中动画与额度等待提示。
+  const showWorking =
+    workingMembers.length > 0 || (pendingInbox > 0 && quotaWaitMembers.length === 0) || liveActive;
 
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const [continueSending, setContinueSending] = useState(false);
+  const [quotaRetrying, setQuotaRetrying] = useState<Record<string, boolean | undefined>>({});
   const [error, setError] = useState<string | null>(null);
   const [expandedMessages, setExpandedMessages] = useState<Set<string>>(() => new Set());
   const [showNewMessages, setShowNewMessages] = useState(false);
+  const [showReports, setShowReports] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const didInitialScroll = useRef(false);
@@ -116,10 +171,18 @@ export function AssistantChat({
   const prevFirstIdRef = useRef('');
   const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
 
-  const lastId = chatMessages.length > 0 ? chatMessages[chatMessages.length - 1].id : '';
-  const firstId = chatMessages.length > 0 ? chatMessages[0].id : '';
+  const displayMessages = useMemo(
+    () => [...chatMessages, ...queuedMessages],
+    [chatMessages, queuedMessages],
+  );
+  const queuedIds = useMemo(
+    () => new Set(queuedMessages.map((m) => String(m.id))),
+    [queuedMessages],
+  );
+  const lastId = displayMessages.length > 0 ? displayMessages[displayMessages.length - 1].id : '';
+  const firstId = displayMessages.length > 0 ? displayMessages[0].id : '';
   const convId = assistantConv?.id || '';
-  const hasMessages = chatMessages.length > 0;
+  const hasMessages = displayMessages.length > 0;
 
   const handleLoadOlder = useCallback(async () => {
     const el = scrollRef.current;
@@ -192,6 +255,7 @@ export function AssistantChat({
     prevFirstIdRef.current = '';
     prependAnchorRef.current = null;
     setShowNewMessages(false);
+    setShowReports(false);
   }, [convId]);
 
   useEffect(() => {
@@ -227,7 +291,7 @@ export function AssistantChat({
     const prevCount = prevCountRef.current;
     prevLastIdRef.current = lastId;
     prevFirstIdRef.current = firstId;
-    prevCountRef.current = chatMessages.length;
+    prevCountRef.current = displayMessages.length;
     if (!didInitialScroll.current) {
       didInitialScroll.current = true;
       el.scrollTop = el.scrollHeight;
@@ -247,8 +311,8 @@ export function AssistantChat({
       return;
     }
     prependAnchorRef.current = null;
-    const addedCount = Math.max(0, chatMessages.length - prevCount);
-    const hasNewMessage = lastId !== prevLastId || chatMessages.length > prevCount;
+    const addedCount = Math.max(0, displayMessages.length - prevCount);
+    const hasNewMessage = lastId !== prevLastId || displayMessages.length > prevCount;
     if (hasNewMessage) {
       let addedHeight = 0;
       if (addedCount > 0) {
@@ -268,7 +332,7 @@ export function AssistantChat({
     } else if (hasNewMessage) {
       setShowNewMessages(true);
     }
-  }, [convId, lastId, firstId, chatMessages.length, scrollToBottom]);
+  }, [convId, lastId, firstId, displayMessages.length, scrollToBottom]);
 
   // 成员处理中状态出现/消失时，仅在用户本来就靠近底部时跟随
   useEffect(() => {
@@ -329,6 +393,22 @@ export function AssistantChat({
     }
   };
 
+  const retryQuota = async (memberId: string) => {
+    if (quotaRetrying[memberId] || archived || paused) return;
+    setQuotaRetrying((prev) => ({ ...prev, [memberId]: true }));
+    setError(null);
+    try {
+      await api.post(
+        `/projects/${encodeURIComponent(project.id)}/members/${encodeURIComponent(memberId)}/quota-retry`,
+      );
+      await onRefetch();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setQuotaRetrying((prev) => ({ ...prev, [memberId]: undefined }));
+    }
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (voice.handleKeyDown(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -345,7 +425,7 @@ export function AssistantChat({
           <Avatar name={assistantName} size={38} assistant />
           <div className="chat-head-text">
             <h2 className="chat-title">与{assistantName}的对话</h2>
-            <p className="chat-subtitle">团队助理 · 交代目标、调整方向，或静候团队进展汇报</p>
+            <p className="chat-subtitle">团队助理 · 交代目标、调整方向；成员汇报已折叠，随时可展开</p>
           </div>
         </div>
         <div className="chat-head-right">
@@ -364,19 +444,109 @@ export function AssistantChat({
         </div>
       </header>
 
+      {deliveryActive && latestDelivery ? (
+        <div className={cx('chat-delivery-banner', accepted && 'is-accepted')} role="status">
+          <span className="chat-delivery-icon" aria-hidden="true">
+            <Icon name="box" size={17} />
+          </span>
+          <div className="chat-delivery-main">
+            <div className="chat-delivery-title-row">
+              <span className="chat-delivery-title">{accepted ? '项目已验收' : '最终交付已就绪'}</span>
+              <Chip tone={accepted ? 'ok' : 'violet'} dot>
+                {accepted ? '已验收' : '待你验收'}
+              </Chip>
+            </div>
+            <div className="chat-delivery-sub" title={formatDateTime(latestDelivery.created_at)}>
+              {latestDelivery.title || '交付说明'} · {latestDelivery.sender_name || '团队'} ·{' '}
+              {relativeTime(latestDelivery.created_at)}
+            </div>
+            {deliveryArtifactIds.length > 0 ? (
+              <ArtifactChips ids={deliveryArtifactIds} artifacts={artifacts} onOpenArtifact={onOpenArtifact} />
+            ) : null}
+          </div>
+          <button type="button" className="btn btn-primary btn-sm chat-delivery-action" onClick={onOpenAcceptance}>
+            <Icon name="check-circle" size={14} />
+            {accepted ? '查看验收' : '查看并验收'}
+          </button>
+        </div>
+      ) : null}
+
+      {memberReports.length > 0 ? (
+        <div className="member-report-strip">
+          <button
+            type="button"
+            className="member-report-toggle"
+            onClick={() => setShowReports((v) => !v)}
+            aria-expanded={showReports}
+            aria-controls="chat-member-reports"
+          >
+            <span className="member-report-toggle-main">
+              <Icon name="file-text" size={13} />
+              已折叠 {memberReports.length} 条成员进展与汇报
+            </span>
+            <span className="member-report-toggle-action">
+              {showReports ? '收起' : '展开查看'}
+              <Icon name={showReports ? 'chevron-up' : 'chevron-down'} size={12} />
+            </span>
+          </button>
+          {showReports ? (
+            <div className="member-report-panel" id="chat-member-reports">
+              {memberReports.map((m) => {
+                const kind = m.kind || 'report';
+                const ids = artifactIdsFromRefs(m.refs);
+                const preview =
+                  truncate((m.title || m.content || '').replace(/\s+/g, ' ').trim(), 90) || '无标题汇报';
+                return (
+                  <details key={m.id} className={cx('member-report-item', `report-${kind}`)}>
+                    <summary>
+                      <span className="member-report-kind">{MEMBER_REPORT_KIND[kind] || '成员汇报'}</span>
+                      <span className="member-report-sender">{m.sender_name || '团队成员'}</span>
+                      <span className="member-report-title" title={preview}>
+                        {preview}
+                      </span>
+                      <span className="member-report-time" title={formatDateTime(m.created_at)}>
+                        {relativeTime(m.created_at)}
+                      </span>
+                    </summary>
+                    <div className="member-report-body">
+                      {m.title ? <div className="member-report-body-title">{m.title}</div> : null}
+                      {m.content ? <Markdown text={m.content} projectId={project.id} /> : null}
+                      {ids.length > 0 ? (
+                        <ArtifactChips ids={ids} artifacts={artifacts} onOpenArtifact={onOpenArtifact} />
+                      ) : null}
+                    </div>
+                  </details>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="chat-messages-shell">
         <div className="chat-messages" ref={scrollRef} onScroll={onMessagesScroll}>
-          {chatMessages.length === 0 ? (
+          {displayMessages.length === 0 ? (
             <div className="chat-empty">
               <EmptyState
                 icon="message"
-                title="还没有对话"
+                title={memberReports.length > 0 ? '暂无助理对话' : '还没有对话'}
                 hint={
-                  archived
-                    ? '这个项目没有留下与团队助理的对话记录。'
-                    : `向${assistantName}说明目标、补充约束，或者问问当前进展。助理会把任务分派给合适的角色，并在需要你拍板时回来找你。`
+                  memberReports.length > 0
+                    ? `其他成员的进展与汇报已折叠在上方，可展开查看；向${assistantName}发消息后会显示在这里。`
+                    : archived
+                      ? '这个项目没有留下与团队助理的对话记录。'
+                      : `向${assistantName}说明目标、补充约束，或者问问当前进展。助理会把任务分派给合适的角色，并在需要你拍板时回来找你。`
                 }
               />
+              {messagesHasMore && displayMessages.length === 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm chat-empty-load-older"
+                  onClick={() => void handleLoadOlder()}
+                >
+                  加载更早消息
+                </button>
+              ) : null}
               {!archived ? (
                 <div className="chat-suggestions">
                   {SUGGESTIONS.map((s) => (
@@ -408,7 +578,7 @@ export function AssistantChat({
                   </button>
                 </div>
               ) : null}
-              {chatMessages.map((m) => (
+              {displayMessages.map((m) => (
                 <MessageItem
                   key={m.id}
                   message={m}
@@ -419,6 +589,7 @@ export function AssistantChat({
                   onOpenArtifact={onOpenArtifact}
                   onRefetch={onRefetch}
                   collapsible
+                  queued={queuedIds.has(String(m.id))}
                   expanded={expandedMessages.has(m.id)}
                   onToggleExpanded={toggleExpanded}
                 />
@@ -439,6 +610,33 @@ export function AssistantChat({
       </div>
 
       <footer className="chat-foot">
+        {!archived && quotaWaitMembers.length > 0 ? (
+          <div className="chat-quota-waits">
+            {quotaWaitMembers.map((member) => {
+              const wait = member.quota_wait;
+              if (!wait) return null;
+              const retrying = Boolean(quotaRetrying[member.id]);
+              return (
+                <div key={member.id} className="chat-chain-notice chat-quota-notice" role="status">
+                  <span>
+                    {wait.reset_at
+                      ? `${member.name} 额度已用完，预计 ${formatClock(wait.reset_at)} 自动继续；等待期间的新消息会排队合并处理。`
+                      : `${member.name} 额度已用完，恢复时间未知；排队事项会保持等待，可点击「立即重试」手动继续。`}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={retrying || paused}
+                    title={paused ? '项目已暂停，恢复项目后可立即重试' : '不等重置时间，立即放行一轮'}
+                    onClick={() => void retryQuota(member.id)}
+                  >
+                    {retrying ? <Spinner size={13} /> : <Icon name="refresh" size={13} />} 立即重试
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
         {chainNotice && !archived && !paused && !showWorking && !continueSending ? (
           <div className="chat-chain-notice" role="status">
             <span>自动协作已达本次任务轮次上限，已暂停自动继续。</span>

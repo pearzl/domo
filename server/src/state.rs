@@ -1,10 +1,11 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, Notify};
@@ -12,6 +13,52 @@ use tokio_util::sync::CancellationToken;
 
 /// SSE 事件回放缓冲上限：客户端断线重连时按 Last-Event-ID 补发最近的事件。
 pub const EVENT_LOG_CAPACITY: usize = 1024;
+
+/// 成员因 Agent 额度用尽进入的等待状态（仅内存；服务重启后按新提示重新判断）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuotaWait {
+    pub project_id: String,
+    pub member_id: String,
+    pub member_name: String,
+    /// Agent 返回的额度提示摘要（仅用于提示/排查）。
+    pub message: String,
+    /// 自动续跑时间（UTC ISO8601，已包含重置缓冲）；为空表示重置时间未知，需手动立即重试。
+    pub reset_at: Option<String>,
+    pub since: String,
+}
+
+/// 一次性续跑标记：额度恢复放行后，下一次轮次会携带续跑说明并消费掉。
+#[derive(Debug, Clone)]
+pub struct QuotaResumeHint;
+
+/// 轮次异常后的自动恢复等待状态（仅内存；重试次数持久化在 settings 中）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryWait {
+    pub project_id: String,
+    pub member_id: String,
+    pub member_name: String,
+    pub anomaly_kind: String,
+    /// Agent 返回的异常提示摘要（仅用于提示/排查）。
+    pub message: String,
+    /// rotate_session / upstream_wait / circuit_open
+    pub action: String,
+    pub attempts: i64,
+    pub max_attempts: i64,
+    pub session_rotated: bool,
+    pub upstream: bool,
+    /// 下一次自动重试时间（UTC ISO8601）；熔断时使用较长的冷却时间做半开探测。
+    pub resume_at: Option<String>,
+    pub since: String,
+}
+
+/// 一次性异常恢复续跑标记：等待结束后下一轮携带续跑说明。
+#[derive(Debug, Clone)]
+pub struct RecoveryResumeHint {
+    pub anomaly_kind: String,
+    /// 此前已经连续失败的异常轮次数。
+    pub attempts: i64,
+    pub session_rotated: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -30,6 +77,16 @@ pub struct Inner {
     pub running_projects: Mutex<HashMap<String, usize>>,
     /// 项目最近一次真实进展时间（内存计时，服务重启后随轮次恢复重新开始）。
     pub project_progress: Mutex<HashMap<String, Instant>>,
+    /// 额度等待状态：按成员保存，不在数据库持久化。
+    pub quota_waits: Mutex<HashMap<String, QuotaWait>>,
+    /// 额度恢复后待注入的续跑说明：按成员保存，仅在下一轮消费一次。
+    pub quota_resume_hints: Mutex<HashMap<String, QuotaResumeHint>>,
+    /// 轮次异常后的自动恢复等待状态：按成员保存，不在数据库持久化。
+    pub recovery_waits: Mutex<HashMap<String, RecoveryWait>>,
+    /// 异常恢复后待注入的续跑说明：按成员保存，仅在下一轮消费一次。
+    pub recovery_resume_hints: Mutex<HashMap<String, RecoveryResumeHint>>,
+    /// 同一 Agent Profile 最近发生的异常记录（用于判断是否上游整体故障）。
+    pub profile_anomalies: Mutex<HashMap<String, VecDeque<(Instant, String)>>>,
     pub event_seq: AtomicU64,
     pub event_log: Mutex<VecDeque<(u64, String)>>,
 }
@@ -53,6 +110,11 @@ impl AppState {
                 running_members: Mutex::new(HashMap::new()),
                 running_projects: Mutex::new(HashMap::new()),
                 project_progress: Mutex::new(HashMap::new()),
+                quota_waits: Mutex::new(HashMap::new()),
+                quota_resume_hints: Mutex::new(HashMap::new()),
+                recovery_waits: Mutex::new(HashMap::new()),
+                recovery_resume_hints: Mutex::new(HashMap::new()),
+                profile_anomalies: Mutex::new(HashMap::new()),
                 event_seq: AtomicU64::new(0),
                 event_log: Mutex::new(VecDeque::with_capacity(EVENT_LOG_CAPACITY)),
             }),
@@ -136,5 +198,134 @@ impl AppState {
     /// 将某项目的进展计时重置为当前时间（例如触发无进展检查后重新等待下一周期）。
     pub fn reset_project_progress_clock(&self, project_id: &str) {
         self.touch_project_progress(project_id);
+    }
+
+    pub fn set_quota_wait(&self, wait: QuotaWait) {
+        self.inner
+            .quota_waits
+            .lock()
+            .insert(wait.member_id.clone(), wait);
+    }
+
+    pub fn clear_quota_wait(&self, member_id: &str) -> Option<QuotaWait> {
+        self.inner.quota_waits.lock().remove(member_id)
+    }
+
+    pub fn quota_wait(&self, member_id: &str) -> Option<QuotaWait> {
+        self.inner.quota_waits.lock().get(member_id).cloned()
+    }
+
+    pub fn all_quota_waits(&self) -> Vec<QuotaWait> {
+        self.inner.quota_waits.lock().values().cloned().collect()
+    }
+
+    pub fn clear_project_quota_waits(&self, project_id: &str) {
+        let mut waits = self.inner.quota_waits.lock();
+        let member_ids: Vec<String> = waits
+            .iter()
+            .filter(|(_, wait)| wait.project_id == project_id)
+            .map(|(member_id, _)| member_id.clone())
+            .collect();
+        for member_id in &member_ids {
+            waits.remove(member_id);
+        }
+        drop(waits);
+        let mut hints = self.inner.quota_resume_hints.lock();
+        for member_id in member_ids {
+            hints.remove(&member_id);
+        }
+    }
+
+    pub fn set_quota_resume_hint(&self, member_id: &str, hint: QuotaResumeHint) {
+        self.inner
+            .quota_resume_hints
+            .lock()
+            .insert(member_id.to_string(), hint);
+    }
+
+    pub fn take_quota_resume_hint(&self, member_id: &str) -> Option<QuotaResumeHint> {
+        self.inner.quota_resume_hints.lock().remove(member_id)
+    }
+
+    pub fn clear_quota_resume_hint(&self, member_id: &str) {
+        self.inner.quota_resume_hints.lock().remove(member_id);
+    }
+
+    pub fn set_recovery_wait(&self, wait: RecoveryWait) {
+        self.inner
+            .recovery_waits
+            .lock()
+            .insert(wait.member_id.clone(), wait);
+    }
+
+    pub fn clear_recovery_wait(&self, member_id: &str) -> Option<RecoveryWait> {
+        self.inner.recovery_waits.lock().remove(member_id)
+    }
+
+    pub fn recovery_wait(&self, member_id: &str) -> Option<RecoveryWait> {
+        self.inner.recovery_waits.lock().get(member_id).cloned()
+    }
+
+    pub fn all_recovery_waits(&self) -> Vec<RecoveryWait> {
+        self.inner.recovery_waits.lock().values().cloned().collect()
+    }
+
+    pub fn clear_project_recovery_waits(&self, project_id: &str) {
+        let mut waits = self.inner.recovery_waits.lock();
+        let member_ids: Vec<String> = waits
+            .iter()
+            .filter(|(_, wait)| wait.project_id == project_id)
+            .map(|(member_id, _)| member_id.clone())
+            .collect();
+        for member_id in &member_ids {
+            waits.remove(member_id);
+        }
+        drop(waits);
+        let mut hints = self.inner.recovery_resume_hints.lock();
+        for member_id in member_ids {
+            hints.remove(&member_id);
+        }
+    }
+
+    pub fn set_recovery_resume_hint(&self, member_id: &str, hint: RecoveryResumeHint) {
+        self.inner
+            .recovery_resume_hints
+            .lock()
+            .insert(member_id.to_string(), hint);
+    }
+
+    pub fn take_recovery_resume_hint(&self, member_id: &str) -> Option<RecoveryResumeHint> {
+        self.inner.recovery_resume_hints.lock().remove(member_id)
+    }
+
+    pub fn clear_recovery_resume_hint(&self, member_id: &str) {
+        self.inner.recovery_resume_hints.lock().remove(member_id);
+    }
+
+    /// 记录某 Agent Profile 的一次异常，返回窗口内出现异常的不同成员数。
+    pub fn record_profile_anomaly(
+        &self,
+        profile_id: &str,
+        member_id: &str,
+        window_secs: u64,
+    ) -> usize {
+        let profile_id = profile_id.trim();
+        if profile_id.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(window_secs.max(1));
+        let mut map = self.inner.profile_anomalies.lock();
+        let entries = map.entry(profile_id.to_string()).or_default();
+        while let Some((at, _)) = entries.front() {
+            if now.duration_since(*at) > window {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+        entries.push_back((now, member_id.to_string()));
+        let distinct: HashSet<&str> = entries.iter().map(|(_, id)| id.as_str()).collect();
+        distinct.len()
     }
 }

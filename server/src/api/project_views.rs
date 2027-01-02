@@ -127,7 +127,56 @@ pub async fn list_messages_page(
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     rows.reverse();
-    ok(json!({ "messages": rows, "has_more": has_more }))
+    let mut queued_messages = Vec::new();
+    if let Some(cid) = conversation_id {
+        if let Ok(conv) = collab::get_conversation(&state, cid).await {
+            if conv.kind == "assistant" {
+                if let Ok(assistant) = collab::assistant_member(&state, &id).await {
+                    let queued_rows: Vec<(String, String)> = sqlx::query_as(
+                        "SELECT payload, created_at FROM inbox \
+                         WHERE project_id = ? AND member_id = ? AND conversation_id = ? \
+                           AND trigger_type = 'user_message' AND source_message_id IS NULL \
+                           AND status IN ('pending', 'processing') \
+                         ORDER BY created_at ASC, rowid ASC",
+                    )
+                    .bind(&id)
+                    .bind(&assistant.id)
+                    .bind(cid)
+                    .fetch_all(state.db())
+                    .await?;
+                    for (payload_raw, created_at) in queued_rows {
+                        let payload: Value =
+                            serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+                        let Some(content) = payload.get("content").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let message_id = payload
+                            .get("message_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if message_id.is_empty() {
+                            continue;
+                        }
+                        queued_messages.push(json!({
+                            "id": message_id,
+                            "project_id": id,
+                            "conversation_id": cid,
+                            "sender_type": "user",
+                            "sender_member_id": null,
+                            "sender_name": payload.get("sender_name").and_then(Value::as_str).unwrap_or("我"),
+                            "kind": "chat",
+                            "title": null,
+                            "content": content,
+                            "refs": {},
+                            "mentions": [],
+                            "created_at": created_at,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    ok(json!({ "messages": rows, "has_more": has_more, "queued_messages": queued_messages }))
 }
 
 pub async fn list_work_items(

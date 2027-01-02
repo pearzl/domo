@@ -22,6 +22,7 @@ import type {
   DomoMessage,
   ProjectCard,
   ProjectDraft,
+  SseEvent,
   TeamWithRoles,
 } from '../types';
 import { cx, formatClock, navigate } from '../util';
@@ -38,6 +39,10 @@ function agentStatusLabel(status?: string): string {
   return '检测中';
 }
 
+function isPendingMessage(message: DomoMessage): boolean {
+  return message.role === 'assistant' && Boolean(message.meta && message.meta.pending === true);
+}
+
 export function DomoPage() {
   const [messages, setMessages] = useState<DomoMessage[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(true);
@@ -51,11 +56,18 @@ export function DomoPage() {
   const [projects, setProjects] = useState<ProjectCard[]>([]);
   const [configOpen, setConfigOpen] = useState(false);
   const sendingRef = useRef(false);
+  const pendingRef = useRef(false);
   const messagesRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const configBtnRef = useRef<HTMLButtonElement>(null);
   const composingRef = useRef(false);
   const clearTimerRef = useRef<number | null>(null);
+
+  const pendingMessage = useMemo(() => messages.find(isPendingMessage) || null, [messages]);
+  const visibleMessages = useMemo(() => messages.filter((m) => !isPendingMessage(m)), [messages]);
+  const pending = pendingMessage !== null;
+  const thinking = sending || pending;
+  pendingRef.current = pending;
 
   const {
     config: domoConfig,
@@ -73,7 +85,7 @@ export function DomoPage() {
     lang: 'zh-CN',
     value: input,
     onValueChange: setInput,
-    disabled: sending,
+    disabled: thinking,
   });
 
   const loadSide = useCallback(async () => {
@@ -87,16 +99,19 @@ export function DomoPage() {
     if (agentsRes) setAgents(Array.isArray(agentsRes.agents) ? agentsRes.agents : []);
   }, []);
 
-  const loadHistory = useCallback(async () => {
-    setLoadingHistory(true);
-    setHistoryError(null);
+  const loadHistory = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoadingHistory(true);
+      setHistoryError(null);
+    }
     try {
       const res = await api.get<{ messages?: DomoMessage[] }>('/api/domo/messages');
       setMessages(Array.isArray(res?.messages) ? res.messages : []);
+      if (silent) setHistoryError(null);
     } catch (e) {
-      setHistoryError(errorMessage(e));
+      if (!silent) setHistoryError(errorMessage(e));
     } finally {
-      setLoadingHistory(false);
+      if (!silent) setLoadingHistory(false);
     }
   }, []);
 
@@ -104,6 +119,49 @@ export function DomoPage() {
     void loadHistory();
     void loadSide();
   }, [loadHistory, loadSide]);
+
+  // 监听全局事件流：发送页切换离开后重新回来时，本轮回复完成/失败能实时刷新对话记录。
+  useEffect(() => {
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/events');
+    } catch {
+      return;
+    }
+    es.onmessage = (ev) => {
+      let payload: SseEvent;
+      try {
+        payload = JSON.parse(ev.data) as SseEvent;
+      } catch {
+        return;
+      }
+      if (!payload) return;
+      if (payload.kind === 'resync') {
+        if (!sendingRef.current) void loadHistory(true);
+        return;
+      }
+      if (payload.kind !== 'domo') return;
+      if (sendingRef.current) return;
+      const data = payload.data || {};
+      if (data.phase === 'error' && typeof data.error === 'string') {
+        setSendError(data.error);
+      }
+      void loadHistory(true);
+      if (data.phase === 'done' || data.phase === 'cleared') void loadSide();
+    };
+    return () => es?.close();
+  }, [loadHistory, loadSide]);
+
+  // SSE 不可用时的兜底：只要历史里还有「思考中」占位回复，就轻量轮询直到结果落库。
+  useEffect(() => {
+    if (!pending) return;
+    const timer = window.setInterval(() => {
+      if (sendingRef.current) return;
+      if (document.visibilityState !== 'visible') return;
+      void loadHistory(true);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [pending, loadHistory]);
 
   // Agent 列表在启动后异步检测：若还没有可用 Agent，短暂轮询刷新侧栏状态。
   useEffect(() => {
@@ -139,7 +197,7 @@ export function DomoPage() {
   useEffect(() => {
     const el = messagesRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, sending]);
+  }, [messages, thinking]);
 
   useEffect(() => {
     return () => {
@@ -150,7 +208,7 @@ export function DomoPage() {
   const send = useCallback(
     async (raw: string): Promise<boolean> => {
       const text = raw.trim();
-      if (!text || sendingRef.current) return false;
+      if (!text || sendingRef.current || pendingRef.current) return false;
       if (configBlocked) return false;
       sendingRef.current = true;
       setSending(true);
@@ -285,7 +343,7 @@ export function DomoPage() {
   }
 
   const sendBlocked = configBlocked;
-  const sendDisabled = sending || isRecording || !input.trim() || sendBlocked;
+  const sendDisabled = thinking || isRecording || !input.trim() || sendBlocked;
   const sendTitle = sendBlocked
     ? eff?.state === 'agent_unavailable'
       ? '请先重新配置 Domo 的 Agent'
@@ -297,7 +355,7 @@ export function DomoPage() {
   return (
     <div className="page domo-page">
       <div className="domo-hero">
-        <DomoAvatar size={68} active={sending || isRecording} listening={isRecording} />
+        <DomoAvatar size={68} active={thinking || isRecording} listening={isRecording} />
         <div className="domo-hero-text">
           <div className="page-eyebrow">全局个人助理</div>
           <h1 className="page-title domo-title">
@@ -323,7 +381,12 @@ export function DomoPage() {
             <Icon name="settings" size={14} />
             配置 Agent 与模型
           </button>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void clearHistory()}>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            disabled={thinking}
+            onClick={() => void clearHistory()}
+          >
             <Icon name="trash" size={14} />
             {confirmClear ? '再点一次确认清空' : '清空对话'}
           </button>
@@ -376,7 +439,7 @@ export function DomoPage() {
               <LoadingBlock label="正在读取与 Domo 的对话…" />
             ) : historyError ? (
               <ErrorBanner message={historyError} onRetry={() => void loadHistory()} />
-            ) : messages.length === 0 ? (
+            ) : visibleMessages.length === 0 ? (
               <div className="domo-welcome">
                 <DomoAvatar size={58} />
                 <h2>你好，我是 Domo 👋</h2>
@@ -390,7 +453,7 @@ export function DomoPage() {
                       key={text}
                       type="button"
                       className="domo-suggestion"
-                      disabled={sending || isRecording || sendBlocked}
+                      disabled={thinking || isRecording || sendBlocked}
                       onClick={() => {
                         setInput(text);
                         void send(text);
@@ -408,7 +471,7 @@ export function DomoPage() {
                 </p>
               </div>
             ) : (
-              messages.map((m) => {
+              visibleMessages.map((m) => {
                 const isUser = m.role === 'user';
                 const draftItems = !isUser ? draftSummary(m.draft) : [];
                 const meta = (m.meta || {}) as Record<string, unknown>;
@@ -456,7 +519,7 @@ export function DomoPage() {
               })
             )}
 
-            {sending ? (
+            {thinking ? (
               <div className="domo-msg is-assistant">
                 <DomoAvatar size={34} active className="domo-msg-avatar" />
                 <div className="domo-msg-col">
@@ -495,7 +558,7 @@ export function DomoPage() {
                 composingRef.current = false;
                 setInput(e.currentTarget.value);
               }}
-              readOnly={isRecording || sending}
+              readOnly={isRecording || thinking}
               rows={1}
               placeholder={
                 isRecording
@@ -518,7 +581,7 @@ export function DomoPage() {
               disabled={sendDisabled}
               title={sendTitle}
             >
-              {sending ? <Spinner size={15} /> : <Icon name="send" size={16} />}
+              {thinking ? <Spinner size={15} /> : <Icon name="send" size={16} />}
               <span>发送</span>
             </button>
           </div>

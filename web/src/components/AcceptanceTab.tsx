@@ -180,7 +180,7 @@ export function AcceptanceTab({
             </span>
           </div>
           {latestDelivery.title ? <div className="acceptance-delivery-title">{latestDelivery.title}</div> : null}
-          <Markdown text={latestDelivery.content} className="acceptance-delivery-body" />
+          <Markdown text={latestDelivery.content} className="acceptance-delivery-body" projectId={projectId} />
         </div>
       ) : (
         <div className="acceptance-section muted small">暂无提交的交付说明。</div>

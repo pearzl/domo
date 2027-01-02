@@ -1,26 +1,16 @@
 // Domo 全局个人助理 Agent / 模型配置：纯函数文案与解析辅助（与服务端 domo_config.rs 口径保持一致）。
 
+import { agentEffectiveDefaultModel, agentEnabledModels } from './agentModels';
 import type { DomoConfigAgent, DomoConfigResponse, DomoEffectiveConfig } from './types';
 
-/** 可用模型列表：去首尾空白、去空串、去重并保持原顺序 */
+/** 可用模型列表：过滤被禁用模型、去首尾空白、去空串、去重并保持原顺序 */
 export function normalizeAgentModels(agent?: DomoConfigAgent | null): string[] {
-  const raw = Array.isArray(agent?.models) ? agent!.models : [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || out.includes(trimmed)) continue;
-    out.push(trimmed);
-  }
-  return out;
+  return agentEnabledModels(agent);
 }
 
-/** Agent 默认模型：default_model 优先，为空则取可用模型列表首个 */
+/** Agent 默认模型：启用中的 default_model 优先，为空则取首个启用模型 */
 export function agentDefaultModel(agent?: DomoConfigAgent | null): string {
-  if (!agent) return '';
-  const dm = typeof agent.default_model === 'string' ? agent.default_model.trim() : '';
-  if (dm) return dm;
-  return normalizeAgentModels(agent)[0] || '';
+  return agentEffectiveDefaultModel(agent);
 }
 
 export function agentUnavailableReason(agent: DomoConfigAgent): string {
@@ -87,7 +77,7 @@ export function domoProblemMessage(eff: DomoEffectiveConfig, staleModel = ''): s
 
 export function domoAgentSummaryLine(agent: DomoConfigAgent): string {
   const models = normalizeAgentModels(agent);
-  const defaultModel = (agent.default_model || '').trim() || '未设置';
+  const defaultModel = agentDefaultModel(agent) || '未设置';
   if (models.length === 0) {
     return `可用 · 默认模型 ${defaultModel} · 未上报可用模型`;
   }

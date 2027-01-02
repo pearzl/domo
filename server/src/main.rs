@@ -1,5 +1,6 @@
 mod agents;
 mod api;
+mod artifact_open;
 mod artifact_raw;
 mod collab;
 mod contracts;
@@ -11,10 +12,14 @@ mod http_client;
 mod mcp;
 mod models;
 mod prompts;
+mod quota_limit;
 mod requirement_handoff;
 mod schedule;
 mod scheduler;
 mod state;
+mod trace;
+mod turn_anomaly;
+mod workspace_file;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -84,9 +89,24 @@ async fn main() -> Result<()> {
 
     let (events_tx, _) = tokio::sync::broadcast::channel::<String>(512);
     let state = AppState::new(db, data_dir.clone(), base_url.clone(), events_tx);
+    if let Err(error) = domo::recover_interrupted_turns(&state).await {
+        tracing::warn!("恢复中断的 Domo 对话失败: {error:#}");
+    }
     if let Err(error) = scheduler::recover_orphaned_turns(&state).await {
         tracing::warn!("恢复中断的成员轮次失败: {error:#}");
     }
+    trace::cleanup(&state).await;
+    tokio::spawn({
+        let state = state.clone();
+        async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                trace::cleanup(&state).await;
+            }
+        }
+    });
     scheduler::start(state.clone());
     // 页面/服务已就绪后再在后台异步扫描并探测本机 Agent，不阻塞启动。
     tokio::spawn({

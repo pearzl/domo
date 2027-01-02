@@ -8,7 +8,7 @@ DOMO 是一个在本机运行的 AI 团队协作工作空间：你只面对一�
 
 ## 快速开始
 
-要求：Node.js 18+，Rust 工具链，以及至少一个本机已安装并登录的真实 Agent（如 OpenCode、Codex、CodeBuddy）。
+要求：Node.js 18+，Rust 工具链，以及至少一个本机已安装并登录的真实 Agent（如 OpenCode、Codex、Google Antigravity、CodeBuddy）。
 
 ```powershell
 node run.mjs
@@ -27,7 +27,7 @@ npm install
 npm run build
 ```
 
-服务端启动后访问 <http://127.0.0.1:4310>。启动阶段不会等待外部检测，页面会立即出现；随后服务在后台异步扫描本机已安装的真实 Agent、导入接入配置并并发握手探测，完成后页面自动刷新。示例团队「产品迭代小组」的角色会绑定到检测到的可用 Agent（通常是 OpenCode）。
+服务端启动后访问 <http://127.0.0.1:4310>。启动阶段不会等待外部检测，页面会立即出现；随后服务在后台异步探测已手动接入的 Agent 并补齐模型，完成后页面自动刷新。自动发现扫描到的本机 Agent 只会作为候选项展示，不会自动接入或启用，需要你在「Agent 接入」页手动点击「添加并检测」。示例团队「产品迭代小组」的角色会绑定到已接入的可用 Agent（通常是 OpenCode）。
 
 ## 开发与提交检查
 
@@ -52,6 +52,7 @@ git config core.hooksPath .githooks
 | --- | --- | --- |
 | OpenCode | 原生 ACP | `opencode acp`（或 `opencode2 acp`） |
 | Codex | 内置 Codex CLI 适配器 | 直接调用 `codex --no-daemon exec --json` 流程，自动注入 `domo_collab` MCP 工具并支持会话续跑；若本机装了 `codex-acp` 适配器则优先走 ACP |
+| Google Antigravity | 原生 ACP | `agy acp`（需 Antigravity CLI 1.5.0+，先完成 `agy login` 或 `agy acp --login`；自动探测 `~/.local/bin/agy` 与 `%LOCALAPPDATA%\agy\bin`） |
 | CodeBuddy | 原生 ACP | `codebuddy --acp` |
 | Pi / Pai | ACP 适配器 | 自动发现 `pi-acp` / `pai-acp`，并提示安装适配器 |
 | Claude Code | ACP 适配器 | 自动发现 `claude-agent-acp` / `claude-code-acp` |
@@ -59,7 +60,7 @@ git config core.hooksPath .githooks
 | Cursor Agent、GitHub Copilot CLI、Cline、Kilo Code、Goose | 原生 ACP | 各自对应的 ACP 启动参数 |
 | 任意 `*-acp` 适配器 | 通用自动发现 | 扫描 PATH 与常见目录中的 `*-acp` 可执行文件，直接添加 |
 
-检测通过后，Agent 配置与团队角色里的「模型」都会变成下拉选框：模型列表来自实际探测（OpenCode 的 configOptions、Codex 的可用模型目录等），直接选择即可，无需手写模型名。Agent 卡片上的模型标签也可以直接点击设为默认模型。DOMO 会通过 ACP `session/set_config_option` 或 Codex `-m` 把所选模型传给 Agent。
+检测通过后，Agent 配置与团队角色里的「模型」都会变成下拉选框：模型列表来自实际探测（OpenCode 的 configOptions、Codex 的可用模型目录等），直接选择即可，无需手写模型名。Agent 卡片上的模型标签也可以直接点击设为默认模型；点击「管理模型」可以在检测到的模型列表中启用或禁用模型（至少保留一个启用模型），被禁用的模型不会出现在团队角色与 Domo 的模型选择中，也不会用于执行。DOMO 会通过 ACP `session/set_config_option` 或 Codex `-m` 把所选模型传给 Agent。
 
 ### 扩展自定义 Agent
 
@@ -113,7 +114,7 @@ git config core.hooksPath .githooks
 
 ## 功能一览
 
-- **Agent 接入**：内置常见 Agent 自动发现与握手检测、ACP 协议适配、Codex CLI 适配器、协议/模型配置、自定义 `*-acp` 与 `DOMO_EXTRA_AGENTS` 扩展。
+- **Agent 接入**：内置常见 Agent 自动发现与握手检测、ACP 协议适配、Codex CLI 适配器、协议/模型配置、检测模型的启用/禁用管理、自定义 `*-acp` 与 `DOMO_EXTRA_AGENTS` 扩展。
 - **团队与角色**：配置助理与角色（职责、工作方式、知识、技能、MCP、Agent 与模型），每次修改生成版本快照，支持查看历史、回滚、复制团队、按目标生成团队建议。
 - **项目**：创建时绑定团队快照，支持更新到最新团队版本、暂停/恢复/归档、预算上限与用量、约束/把关规则、工作区路径查看。
 - **助理对话**：用户的统一入口；消息、进展、决策/审批卡片、交付汇总都在这里汇总。
@@ -122,6 +123,7 @@ git config core.hooksPath .githooks
 - **计划 / 产物 / 决策 / 记忆 / 活动**：工作项由用户和 Agent 共同维护；产物带版本与内容预览，可写入真实工作区文件；决策与审批卡片支持选项与自定义回复；记忆分为项目 / 团队 / 用户范围；活动流展示事件、成员轮次与文件变更。
 - **定时任务**：按间隔、每日固定时间或一次性时间自动触发指定成员执行检查/处理（如运维角色定期巡检 GitHub issue/PR，或成员为长任务设定稍后提醒），支持立即执行、启停与编辑；无变化时保持静默，外部操作交由成员的 Skills / MCP / Agent 完成。
 - **无进展检查**：项目有非定时任务在运行时，若连续 1800 秒没有新的更新、产出或 Agent 输出，系统会记录活动事件并通知团队助理检查当前状态；阈值可用 `DOMO_PROJECT_NO_PROGRESS_SECS` 调整，纯定时任务活动不计入进展。
+- **成员执行轨迹**：点击「团队」页成员卡片可打开只读轨迹抽屉，实时查看该成员当前轮与历史轮的思考、输出与工具调用（含状态、参数/结果摘要）；团队卡片同时展示最新活动。轨迹存入 SQLite（`member_turns` / `member_turn_events`），通过 SSE `trace` 事件增量推送，不触发额外 Agent 调用；仅从本版本启用后开始记录，不回填更早的底层 Agent 会话历史。
 - **实时与用量**：SSE 推送实时刷新；记录 token 估算与费用；预算达到上限时自动生成审批卡片（追加预算并继续 / 暂停等待）。
 - **内置 MCP stdio 服务**：`domo-server mcp-stdio`（协作工具集，供项目成员调用成员内部 API）与 `domo-server global-mcp-stdio`（全局工具集，供 Domo 查看/操作团队配置）。
 - **Domo 全局助理**：拟人化个人助理，独立于团队；支持语音/文字对话、查看全部团队角色配置并通过真实工具修改、整理项目草稿并带入新建项目表单、语音填写新建项目。
@@ -137,6 +139,8 @@ git config core.hooksPath .githooks
 | `DOMO_MAX_CONCURRENT_TURNS` | `4` | 全局并发执行的成员轮次上限 |
 | `DOMO_MAX_PROJECT_TURNS` | `3` | 单个项目并发轮次上限 |
 | `DOMO_PROJECT_NO_PROGRESS_SECS` | `1800` | 项目有非定时任务在运行但连续无新进展/产出/Agent 输出时，通知团队助理检查状态的阈值（秒） |
+| `DOMO_TRACE_RETENTION_DAYS` | `14` | 成员执行轨迹保留天数，超期已结束轮次会被清理 |
+| `DOMO_TRACE_MAX_TURNS_PER_MEMBER` | `100` | 每个成员最多保留的已结束轮次数（超出按时间清理最旧轮次） |
 | `DOMO_PROBE_TIMEOUT_SECS` | `25` | Agent 探测超时（秒） |
 | `DOMO_EXTRA_AGENTS` | 未设置 | 自定义 Agent 预设 JSON 数组或 JSON 文件路径 |
 | `DOMO_AGENT_SEARCH_PATHS` | 未设置 | 额外扫描可执行文件的目录（PATH 风格，用 `;`/`:` 分隔） |

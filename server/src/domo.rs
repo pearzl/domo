@@ -60,7 +60,69 @@ pub async fn clear_messages(State(state): State<AppState>) -> ApiResult {
     sqlx::query("DELETE FROM domo_messages")
         .execute(state.db())
         .await?;
+    state.broadcast(None, "domo", json!({ "phase": "cleared" }));
     ok(json!({ "ok": true }))
+}
+
+fn is_pending_meta(meta: &Value) -> bool {
+    meta.get("pending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+async fn abort_pending_turn(state: &AppState, user_id: &str, assistant_id: &str, reason: &str) {
+    let _ = sqlx::query("DELETE FROM domo_messages WHERE id IN (?, ?)")
+        .bind(user_id)
+        .bind(assistant_id)
+        .execute(state.db())
+        .await;
+    state.broadcast(
+        None,
+        "domo",
+        json!({
+            "phase": "error",
+            "error": reason,
+            "user_message_id": user_id,
+            "message_id": assistant_id,
+        }),
+    );
+}
+
+async fn has_pending_turn(state: &AppState) -> Result<bool, ApiError> {
+    let metas: Vec<String> = sqlx::query_scalar(
+        "SELECT meta FROM domo_messages WHERE role = 'assistant' ORDER BY rowid DESC LIMIT 20",
+    )
+    .fetch_all(state.db())
+    .await?;
+    Ok(metas
+        .iter()
+        .any(|raw| is_pending_meta(&parse_json_text(raw, json!({})))))
+}
+
+/// 服务启动时收敛上次进程异常退出遗留的 pending 占位回复，避免页面一直显示正在思考。
+pub async fn recover_interrupted_turns(state: &AppState) -> Result<(), sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, meta FROM domo_messages WHERE role = 'assistant'",
+    )
+    .fetch_all(state.db())
+    .await?;
+    for (id, raw) in rows {
+        let mut meta = parse_json_text(&raw, json!({}));
+        if !is_pending_meta(&meta) {
+            continue;
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.remove("pending");
+            obj.insert("interrupted".to_string(), json!(true));
+        }
+        sqlx::query("UPDATE domo_messages SET content = ?, meta = ? WHERE id = ?")
+            .bind("（本轮回复因服务中断未完成，请重新发送。）")
+            .bind(meta.to_string())
+            .bind(id)
+            .execute(state.db())
+            .await?;
+    }
+    Ok(())
 }
 
 async fn build_world(state: &AppState) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), ApiError> {
@@ -114,8 +176,9 @@ async fn build_world(state: &AppState) -> Result<(Vec<Value>, Vec<Value>, Vec<Va
                 "description": p.description,
                 "status": p.status,
                 "status_message": p.status_message,
-                "default_model": p.default_model,
-                "models": p.models,
+                "default_model": p.effective_default_model(),
+                "models": p.enabled_models(),
+                "disabled_models": p.disabled_models(),
                 "protocol": p.protocol,
             })
         })
@@ -446,6 +509,12 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
         .to_string();
     let mode = if mode.is_empty() { "chat".to_string() } else { mode };
     let context = input.context.unwrap_or_else(|| json!({}));
+    if has_pending_turn(&state).await? {
+        return Err(ApiError {
+            status: axum::http::StatusCode::CONFLICT,
+            message: "Domo 正在思考上一条消息，请稍候再发送".to_string(),
+        });
+    }
 
     // 统一走 Domo 专属配置解析（默认首个可用 Agent / 已保存 Agent + 模型），异常时不静默回退。
     let resolved = crate::domo_config::resolve_domo_config(&state).await?;
@@ -538,102 +607,18 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
         callbacks: None,
     };
 
-    let started = Instant::now();
-    let outcome = agents::run_turn(spec, CancellationToken::new()).await;
-    let _ = std::fs::remove_file(&context_path);
-    let elapsed_ms = started.elapsed().as_millis() as i64;
-
-    // 全局 Domo 对话补计量：source=global_domo、project_id 为空串哨兵、不更新任何项目预算；
-    // 无论成功/失败/空输出均在返回前记录已发生的估算消耗。
-    let input_tokens = collab::estimate_usage_tokens(context_payload.to_string().chars().count());
-    let output_tokens = collab::estimate_usage_tokens(
-        outcome.output.chars().count() + outcome.thoughts.chars().count(),
-    );
-    let usage_status = if outcome.error.is_some() || outcome.output.trim().is_empty() {
-        "error"
-    } else {
-        "ok"
-    };
-    let usage_result = collab::write_usage(
-        &state,
-        collab::UsageWrite {
-            project_id: "",
-            member_id: None,
-            member_name: "全局 Domo",
-            model: &model,
-            input_tokens,
-            output_tokens,
-            source: "global_domo",
-            agent_profile_id: Some(&profile.id),
-            agent_name: &profile.name,
-            role_key: "",
-            project_name_snapshot: "",
-            status: usage_status,
-            duration_ms: elapsed_ms,
-            meta: json!({
-                "mode": &mode,
-                "tool_calls": outcome.tool_calls.len(),
-                "prompt_version": prompts::version(),
-            }),
-        },
-    )
-    .await;
-    let (usage_id, usage_cost_usd) = match usage_result {
-        Ok(written) => {
-            state.broadcast(
-                None,
-                "usage",
-                json!({
-                    "usage_id": written.id,
-                    "source": "global_domo",
-                    "agent_profile_id": profile.id,
-                    "cost_usd": written.cost_usd
-                }),
-            );
-            (Some(written.id), Some(written.cost_usd))
-        }
-        Err(error) => {
-            tracing::warn!("写入全局 Domo 用量记录失败: {error:#}");
-            (None, None)
-        }
-    };
-
-    let output = outcome.output.trim().to_string();
-    if output.is_empty() {
-        let reason = outcome
-            .error
-            .clone()
-            .filter(|e| !e.trim().is_empty())
-            .unwrap_or_else(|| "Agent 没有返回内容".to_string());
-        return Err(ApiError::bad(format!("Domo 暂时无法回应：{reason}")));
-    }
-
-    let (reply_raw, draft_raw) = parse_domo_output(&output);
-    let reply = reply_raw.trim().to_string();
-    if reply.is_empty() {
-        return Err(ApiError::bad("Domo 没有给出有效回复，请再试一次"));
-    }
-    let draft = draft_raw
-        .map(|d| sanitize_draft(d, &teams))
-        .unwrap_or_else(|| json!({}));
-    let meta = json!({
+    // 先把用户消息与「思考中」占位回复落库，切换页面后重新进入仍能看到本轮对话；
+    // 回复完成后再原地更新占位记录，并通过 SSE 通知前端刷新。
+    let user_id = new_id("dm");
+    let assistant_id = new_id("dm");
+    let ts_user = now();
+    let pending_meta = json!({
         "mode": mode,
         "agent": profile.name,
         "agent_profile_id": profile.id,
         "model": model,
-        "elapsed_ms": elapsed_ms,
-        "tool_calls": outcome.tool_calls.len(),
-        "usage_id": usage_id,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "cost_usd": usage_cost_usd,
-        "prompt_version": prompts::version(),
+        "pending": true,
     });
-
-    let user_id = new_id("dm");
-    let assistant_id = new_id("dm");
-    let ts_user = now();
-    let ts_assistant = now();
     sqlx::query(
         "INSERT INTO domo_messages (id, role, content, draft, meta, created_at) VALUES (?, 'user', ?, '{}', '{}', ?)",
     )
@@ -642,35 +627,190 @@ pub async fn chat(State(state): State<AppState>, Json(input): Json<DomoChatInput
     .bind(&ts_user)
     .execute(state.db())
     .await?;
-    sqlx::query(
-        "INSERT INTO domo_messages (id, role, content, draft, meta, created_at) VALUES (?, 'assistant', ?, ?, ?, ?)",
+    if let Err(error) = sqlx::query(
+        "INSERT INTO domo_messages (id, role, content, draft, meta, created_at) VALUES (?, 'assistant', '', '{}', ?, ?)",
     )
     .bind(&assistant_id)
-    .bind(&reply)
-    .bind(draft.to_string())
-    .bind(meta.to_string())
-    .bind(&ts_assistant)
+    .bind(pending_meta.to_string())
+    .bind(&ts_user)
     .execute(state.db())
-    .await?;
+    .await
+    {
+        let _ = sqlx::query("DELETE FROM domo_messages WHERE id = ?")
+            .bind(&user_id)
+            .execute(state.db())
+            .await;
+        return Err(error.into());
+    }
+    state.broadcast(
+        None,
+        "domo",
+        json!({
+            "phase": "pending",
+            "user_message_id": user_id,
+            "message_id": assistant_id,
+        }),
+    );
 
-    ok(json!({
-        "reply": reply,
-        "project_draft": draft,
-        "message": {
-            "id": assistant_id,
-            "role": "assistant",
-            "content": reply,
-            "draft": draft,
-            "meta": meta,
-            "created_at": ts_assistant,
-        },
-        "user_message": {
-            "id": user_id,
-            "role": "user",
-            "content": message,
-            "draft": {},
-            "meta": {},
-            "created_at": ts_user,
+    let input_tokens = collab::estimate_usage_tokens(context_payload.to_string().chars().count());
+    let turn_state = state.clone();
+    let turn_user_id = user_id.clone();
+    let turn_assistant_id = assistant_id.clone();
+    let turn_ts_user = ts_user.clone();
+    let handle = tokio::spawn(async move {
+        let started = Instant::now();
+        let outcome = agents::run_turn(spec, CancellationToken::new()).await;
+        let _ = std::fs::remove_file(&context_path);
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+
+        // 全局 Domo 对话补计量：source=global_domo、project_id 为空串哨兵、不更新任何项目预算；
+        // 无论成功/失败/空输出均在返回前记录已发生的估算消耗。
+        let output_tokens = collab::estimate_usage_tokens(
+            outcome.output.chars().count() + outcome.thoughts.chars().count(),
+        );
+        let usage_status = if outcome.error.is_some() || outcome.output.trim().is_empty() {
+            "error"
+        } else {
+            "ok"
+        };
+        let usage_result = collab::write_usage(
+            &turn_state,
+            collab::UsageWrite {
+                project_id: "",
+                member_id: None,
+                member_name: "全局 Domo",
+                model: &model,
+                input_tokens,
+                output_tokens,
+                source: "global_domo",
+                agent_profile_id: Some(&profile.id),
+                agent_name: &profile.name,
+                role_key: "",
+                project_name_snapshot: "",
+                status: usage_status,
+                duration_ms: elapsed_ms,
+                meta: json!({
+                    "mode": &mode,
+                    "tool_calls": outcome.tool_calls.len(),
+                    "prompt_version": prompts::version(),
+                }),
+            },
+        )
+        .await;
+        let (usage_id, usage_cost_usd) = match usage_result {
+            Ok(written) => {
+                turn_state.broadcast(
+                    None,
+                    "usage",
+                    json!({
+                        "usage_id": written.id,
+                        "source": "global_domo",
+                        "agent_profile_id": profile.id,
+                        "cost_usd": written.cost_usd
+                    }),
+                );
+                (Some(written.id), Some(written.cost_usd))
+            }
+            Err(error) => {
+                tracing::warn!("写入全局 Domo 用量记录失败: {error:#}");
+                (None, None)
+            }
+        };
+
+        let output = outcome.output.trim().to_string();
+        if output.is_empty() {
+            let reason = outcome
+                .error
+                .clone()
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| "Agent 没有返回内容".to_string());
+            let reason = format!("Domo 暂时无法回应：{reason}");
+            abort_pending_turn(&turn_state, &turn_user_id, &turn_assistant_id, &reason).await;
+            return Err(ApiError::bad(reason));
         }
-    }))
+
+        let (reply_raw, draft_raw) = parse_domo_output(&output);
+        let reply = reply_raw.trim().to_string();
+        if reply.is_empty() {
+            let reason = "Domo 没有给出有效回复，请再试一次".to_string();
+            abort_pending_turn(&turn_state, &turn_user_id, &turn_assistant_id, &reason).await;
+            return Err(ApiError::bad(reason));
+        }
+        let draft = draft_raw
+            .map(|d| sanitize_draft(d, &teams))
+            .unwrap_or_else(|| json!({}));
+        let meta = json!({
+            "mode": mode,
+            "agent": profile.name,
+            "agent_profile_id": profile.id,
+            "model": model,
+            "elapsed_ms": elapsed_ms,
+            "tool_calls": outcome.tool_calls.len(),
+            "usage_id": usage_id,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cost_usd": usage_cost_usd,
+            "prompt_version": prompts::version(),
+        });
+
+        let ts_assistant = now();
+        let update = sqlx::query(
+            "UPDATE domo_messages SET content = ?, draft = ?, meta = ?, created_at = ? WHERE id = ?",
+        )
+        .bind(&reply)
+        .bind(draft.to_string())
+        .bind(meta.to_string())
+        .bind(&ts_assistant)
+        .bind(&turn_assistant_id)
+        .execute(turn_state.db())
+        .await;
+        if let Err(error) = update {
+            let reason = "保存 Domo 回复失败，请重试".to_string();
+            abort_pending_turn(&turn_state, &turn_user_id, &turn_assistant_id, &reason).await;
+            return Err(error.into());
+        }
+
+        turn_state.broadcast(
+            None,
+            "domo",
+            json!({
+                "phase": "done",
+                "user_message_id": turn_user_id,
+                "message_id": turn_assistant_id,
+            }),
+        );
+
+        ok(json!({
+            "reply": reply,
+            "project_draft": draft,
+            "message": {
+                "id": turn_assistant_id,
+                "role": "assistant",
+                "content": reply,
+                "draft": draft,
+                "meta": meta,
+                "created_at": ts_assistant,
+            },
+            "user_message": {
+                "id": turn_user_id,
+                "role": "user",
+                "content": message,
+                "draft": {},
+                "meta": {},
+                "created_at": turn_ts_user,
+            }
+        }))
+    });
+    match handle.await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!("Domo 对话任务异常终止: {error}");
+            let reason = "Domo 处理对话时发生内部错误，请重试".to_string();
+            abort_pending_turn(&state, &user_id, &assistant_id, &reason).await;
+            Err(ApiError {
+                status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                message: reason,
+            })
+        }
+    }
 }

@@ -25,6 +25,7 @@ mod projects;
 mod quotas;
 mod schedules;
 mod teams;
+mod traces;
 mod usage;
 
 #[derive(Debug)]
@@ -161,6 +162,14 @@ pub fn router() -> Router<AppState> {
         )
         .route("/api/projects/{id}/work-items", get(project_views::list_work_items))
         .route("/api/projects/{id}/events", get(project_views::list_events_page))
+        .route(
+            "/api/projects/{id}/members/{mid}/turns",
+            get(traces::list_turns),
+        )
+        .route(
+            "/api/projects/{id}/members/{mid}/turns/{tid}/events",
+            get(traces::list_turn_events),
+        )
         .route("/api/projects/{id}/pause", post(projects::pause_project))
         .route("/api/projects/{id}/resume", post(projects::resume_project))
         .route("/api/projects/{id}/archive", post(projects::archive_project))
@@ -179,6 +188,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/projects/{id}/members/{mid}/pause", post(project_items::pause_member))
         .route("/api/projects/{id}/members/{mid}/resume", post(project_items::resume_member))
         .route("/api/projects/{id}/members/{mid}/stop", post(project_items::stop_member))
+        .route(
+            "/api/projects/{id}/members/{mid}/quota-retry",
+            post(project_items::retry_quota_member),
+        )
         .route("/api/projects/{id}/work-items", post(project_items::upsert_work_item))
         .route("/api/projects/{id}/artifacts", post(project_items::create_artifact))
         .route(
@@ -188,6 +201,18 @@ pub fn router() -> Router<AppState> {
         .route(
             "/api/projects/{id}/artifacts/{aid}/raw",
             get(crate::artifact_raw::artifact_raw),
+        )
+        .route(
+            "/api/projects/{id}/artifacts/{aid}/open",
+            post(crate::artifact_open::open_artifact),
+        )
+        .route(
+            "/api/projects/{id}/workspace/file",
+            get(crate::workspace_file::workspace_file),
+        )
+        .route(
+            "/api/projects/{id}/workspace/open",
+            post(crate::artifact_open::open_project_workspace),
         )
         .route(
             "/api/projects/{id}/decisions/{did}/resolve",
@@ -505,7 +530,7 @@ pub fn infer_artifact_kind(kind: Option<&str>, path: Option<&str>) -> String {
         "md" | "txt" | "doc" | "docx" | "pdf" => "doc",
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "json" | "toml" | "yaml" | "yml"
         | "css" | "sh" => "code",
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => "image",
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "avif" => "image",
         _ => "file",
     }
     .to_string()
@@ -537,20 +562,28 @@ pub async fn read_artifact_body_checked(
         let clean = collab::sanitize_relative_path(path)
             .map_err(|_| ApiError::bad("非法的产物路径"))?;
         let full = std::path::PathBuf::from(&project.workspace_path).join(clean);
+        let meta = match std::fs::metadata(&full) {
+            Ok(meta) => meta,
+            Err(_) => return Err(ApiError::not_found(ARTIFACT_MISSING_MESSAGE)),
+        };
+        if meta.is_dir() {
+            return Err(ApiError::bad("产物路径不是可读取的文件"));
+        }
+        let size = meta.len();
+        // 大文件直接返回元信息，避免把大体积 PDF/视频/文档整份读入内存。
+        if size > 400_000 {
+            return Ok(ArtifactBody {
+                content: format!(
+                    "[文件较大（{} 字节），请在本地工作区打开：{}]",
+                    size,
+                    full.display()
+                ),
+                too_large: true,
+                size_bytes: Some(size),
+            });
+        }
         match std::fs::read(&full) {
             Ok(bytes) => {
-                let size = bytes.len() as u64;
-                if bytes.len() > 400_000 {
-                    return Ok(ArtifactBody {
-                        content: format!(
-                            "[文件较大（{} 字节），请在本地工作区打开：{}]",
-                            size,
-                            full.display()
-                        ),
-                        too_large: true,
-                        size_bytes: Some(size),
-                    });
-                }
                 let content = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(_) => "[二进制文件，请在本地工作区打开查看]".to_string(),

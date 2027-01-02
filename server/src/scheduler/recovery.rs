@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::json;
 
 use crate::collab;
+use crate::models::{now, MemberTurn};
 use crate::state::AppState;
 
 type ProcessingInboxRow = (
@@ -41,6 +42,47 @@ pub async fn recover_orphaned_turns(state: &AppState) -> anyhow::Result<()> {
         .into_iter()
         .filter(|(_, mid, _, _, _, _, _, _)| !running.contains(mid))
         .collect();
+
+    // 对账成员执行轨迹：进程重启或异常退出后仍在 running 的轮次标记为 interrupted，保留已记录的过程。
+    let running_turns: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, member_id FROM member_turns WHERE status = 'running'")
+            .fetch_all(state.db())
+            .await?;
+    let ts = now();
+    for (turn_id, member_id) in running_turns {
+        if running.contains(&member_id) {
+            continue;
+        }
+        let updated = sqlx::query(
+            "UPDATE member_turns SET status = 'interrupted', ended_at = ?, updated_at = ?, \
+             error = CASE WHEN error = '' THEN '服务重启或轮次异常退出，执行轨迹已中断' ELSE error END \
+             WHERE id = ? AND status = 'running'",
+        )
+        .bind(&ts)
+        .bind(&ts)
+        .bind(&turn_id)
+        .execute(state.db())
+        .await?;
+        if updated.rows_affected() > 0 {
+            if let Ok(Some(turn)) =
+                sqlx::query_as::<_, MemberTurn>("SELECT * FROM member_turns WHERE id = ?")
+                    .bind(&turn_id)
+                    .fetch_optional(state.db())
+                    .await
+            {
+                state.broadcast(
+                    Some(&turn.project_id),
+                    "trace",
+                    json!({
+                        "member_id": turn.member_id,
+                        "turn_id": turn.id,
+                        "turn": turn,
+                    }),
+                );
+            }
+        }
+    }
+
     if stale_members.is_empty() && orphan_inbox.is_empty() {
         return Ok(());
     }

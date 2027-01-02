@@ -166,6 +166,13 @@ fn process_codex_line(line: &str, spec: &TurnSpec, state: &mut CodexState) {
                                     state.output.push_str("\n\n");
                                     state.output.push_str(text);
                                 }
+                                emit_codex_update(
+                                    spec,
+                                    &sid,
+                                    SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                        ContentBlock::Text(TextContent::new(text.to_string())),
+                                    )),
+                                );
                             }
                         }
                     }
@@ -452,7 +459,7 @@ pub(super) async fn probe_codex(profile: &AgentProfile, cwd: PathBuf) -> Value {
             return json!({
                 "status": "error",
                 "status_message": format!("无法运行 Codex CLI: {error:#}"),
-                "capabilities": {"protocol": "codex_exec"}
+                "models": []
             })
         }
     };
@@ -470,24 +477,13 @@ pub(super) async fn probe_codex(profile: &AgentProfile, cwd: PathBuf) -> Value {
         return json!({
             "status": "error",
             "status_message": format!("检测到 Codex CLI（{version}），但未登录：请在终端运行 codex login{}", if login_text.is_empty() { String::new() } else { format!("（{login_text}）") }),
-            "capabilities": {
-                "protocol": "codex_exec",
-                "agent_info": {"name": "Codex CLI", "version": version},
-                "mcp_stdio": true,
-                "models": models
-            }
+            "models": models
         });
     }
     json!({
         "status": "ok",
         "status_message": format!("Codex CLI 就绪（{version}）：通过内置 codex exec 适配器接入，已自动注入 domo_collab MCP 工具"),
-        "capabilities": {
-            "protocol": "codex_exec",
-            "agent_info": {"name": "Codex CLI", "version": version},
-            "login": login_text,
-            "mcp_stdio": true,
-            "models": models
-        }
+        "models": models
     })
 }
 

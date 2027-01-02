@@ -25,7 +25,7 @@ export type DecisionStatus = (typeof DECISIONSTATUS)[number];
 export const TRIGGERTYPE = ['project_created', 'user_message', 'channel_message', 'thread_message', 'mention', 'assigned', 'reply', 'dm', 'decision', 'approval', 'decision_resolved', 'report_posted', 'blocked', 'member_stopped', 'member_error', 'scheduled', 'stall_check'] as const;
 export type TriggerType = (typeof TRIGGERTYPE)[number];
 
-export const EVENTTYPE = ['agent.probed', 'artifact.shared', 'assistant.reply_deduped', 'assistant.reply_suppressed', 'assistant.reply_trimmed', 'budget.extended', 'budget.paused', 'budget.resumed', 'chain.stop', 'chain.limit', 'decision.created', 'decision.resolved', 'delivery.submitted', 'file_change', 'member.cancelled', 'member.error', 'member.paused', 'member.reply_trimmed', 'member.resumed', 'member.scheduled_output_suppressed', 'member.stopped', 'member.turn_done', 'member.turn_failed', 'member.turn_recovered', 'memory.updated', 'project.archived', 'project.created', 'project.no_progress', 'project.paused', 'project.resumed', 'report.posted', 'schedule.created', 'schedule.deleted', 'schedule.triggered', 'schedule.updated', 'team.updated', 'work_item.updated'] as const;
+export const EVENTTYPE = ['agent.probed', 'artifact.shared', 'assistant.reply_deduped', 'assistant.reply_suppressed', 'assistant.reply_trimmed', 'budget.extended', 'budget.paused', 'budget.resumed', 'chain.stop', 'chain.limit', 'decision.created', 'decision.resolved', 'delivery.submitted', 'file_change', 'member.cancelled', 'member.error', 'member.paused', 'member.quota_limited', 'member.quota_resumed', 'member.quota_retry_requested', 'member.reply_trimmed', 'member.resumed', 'member.scheduled_output_suppressed', 'member.stopped', 'member.turn_anomaly', 'member.turn_done', 'member.turn_failed', 'member.turn_recovered', 'memory.updated', 'project.archived', 'project.created', 'project.no_progress', 'project.paused', 'project.resumed', 'report.posted', 'schedule.created', 'schedule.deleted', 'schedule.triggered', 'schedule.updated', 'team.updated', 'work_item.updated'] as const;
 export type EventType = (typeof EVENTTYPE)[number];
 
 export const MEMORYSCOPE = ['project', 'team', 'user', 'domo'] as const;
@@ -49,5 +49,5 @@ export type UsageSource = (typeof USAGESOURCE)[number];
 export const COLLAB_TOOLS = ['domo_list_state', 'domo_send_message', 'domo_start_thread', 'domo_reply', 'domo_dm', 'domo_share_artifact', 'domo_update_work_item', 'domo_schedule_wake', 'domo_request_decision', 'domo_request_approval', 'domo_post_report', 'domo_update_memory'] as const;
 export type CollabToolName = (typeof COLLAB_TOOLS)[number];
 
-export const SSE_KINDS = ['agent', 'artifact', 'conversation', 'decision', 'event', 'inbox', 'live', 'member', 'memory', 'project', 'resync', 'schedule', 'team', 'usage', 'work_item'] as const;
+export const SSE_KINDS = ['agent', 'artifact', 'conversation', 'decision', 'event', 'inbox', 'live', 'member', 'memory', 'project', 'resync', 'schedule', 'team', 'usage', 'work_item', 'trace'] as const;
 export type SseKind = (typeof SSE_KINDS)[number];

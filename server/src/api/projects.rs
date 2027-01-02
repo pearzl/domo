@@ -599,6 +599,8 @@ pub async fn archive_project(State(state): State<AppState>, Path(id): Path<Strin
         .bind(&id)
         .execute(state.db())
         .await?;
+    state.clear_project_quota_waits(&id);
+    state.clear_project_recovery_waits(&id);
     collab::emit_event(&state, Some(&id), None, "project.archived", "项目已归档", json!({})).await;
     state.broadcast(Some(&id), "project", json!({ "project_id": id, "status": "archived" }));
     state.notify_scheduler();
@@ -638,6 +640,8 @@ pub async fn accept_project(State(state): State<AppState>, Path(id): Path<String
     .bind(&id)
     .execute(state.db())
     .await?;
+    state.clear_project_quota_waits(&id);
+    state.clear_project_recovery_waits(&id);
     state.broadcast(
         Some(&id),
         "project",

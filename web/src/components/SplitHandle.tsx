@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, PointerEvent, RefObject } from 'react';
 import {
+  WORKSPACE_DRAG_MIN_WIDTH,
+  WORKSPACE_MAX_RATIO,
+  WORKSPACE_MIN_RATIO,
   applyWorkspaceGridRight,
   clampWorkspaceRight,
   workspaceBounds,
@@ -45,8 +48,10 @@ export function SplitHandle({ gridRef, width, rightPx, onCommitRight, onNudge, o
   const bounds = workspaceBounds(width);
   const activeRight = drag ? drag.rightPx : rightPx;
   const activeRatioPct = width > 0 ? Math.round((activeRight / width) * 100) : 0;
-  const valueMinPct = width > 0 ? Math.round((bounds.minRight / width) * 100) : 28;
-  const valueMaxPct = width > 0 ? Math.round((bounds.maxRight / width) * 100) : 58;
+  const valueMinPct =
+    width > 0 ? Math.round((bounds.minRight / width) * 100) : Math.round(WORKSPACE_MIN_RATIO * 100);
+  const valueMaxPct =
+    width > 0 ? Math.round((bounds.maxRight / width) * 100) : Math.round(WORKSPACE_MAX_RATIO * 100);
 
   const clearRaf = useCallback(() => {
     if (rafRef.current !== null) {
@@ -144,7 +149,7 @@ export function SplitHandle({ gridRef, width, rightPx, onCommitRight, onNudge, o
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
-    if (dragRef.current || width < 920) return;
+    if (dragRef.current || width < WORKSPACE_DRAG_MIN_WIDTH) return;
     const el = event.currentTarget;
     try {
       el.setPointerCapture(event.pointerId);
@@ -225,9 +230,9 @@ export function SplitHandle({ gridRef, width, rightPx, onCommitRight, onNudge, o
 
   const overlayText = drag
     ? drag.boundary === 'min'
-      ? '已到最窄'
+      ? '右栏已到最窄'
       : drag.boundary === 'max'
-        ? '已到最宽'
+        ? '右栏已到最宽'
         : `右栏 ${activeRatioPct}% · ${Math.round(activeRight)}px`
     : '';
 

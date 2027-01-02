@@ -161,6 +161,10 @@ pub async fn stop_member(
         .execute(state.db())
         .await?;
     cancel_member_token(&state, &mid);
+    state.clear_quota_wait(&mid);
+    state.clear_quota_resume_hint(&mid);
+    state.clear_recovery_wait(&mid);
+    state.clear_recovery_resume_hint(&mid);
     sqlx::query("UPDATE inbox SET status = 'cancelled' WHERE member_id = ? AND status = 'pending'")
         .bind(&mid)
         .execute(state.db())
@@ -199,6 +203,62 @@ pub async fn stop_member(
     state.broadcast(Some(&id), "project", json!({ "project_id": id }));
     state.notify_scheduler();
     ok(json!({ "member": collab::get_member(&state, &mid).await? }))
+}
+
+/// 手动立即重试：清除该成员的额度等待状态（若存在），让排队中的事项立刻运行一轮。
+pub async fn retry_quota_member(
+    State(state): State<AppState>,
+    Path((id, mid)): Path<(String, String)>,
+) -> ApiResult {
+    let project = collab::get_project(&state, &id).await?;
+    if project.status == "archived" {
+        return Err(ApiError::bad("项目已归档，无法重试"));
+    }
+    if project.status != "active" {
+        return Err(ApiError::bad("项目当前已暂停，请先恢复项目后再重试"));
+    }
+    if project.delivery_submitted || project.accepted_at.is_some() {
+        return Err(ApiError::bad("项目已提交交付，无法重试"));
+    }
+    let member = member_in_project(&state, &id, &mid).await?;
+    if member.status == "paused" || member.status == "stopped" {
+        return Err(ApiError::bad("成员当前已暂停或停止，无法立即重试"));
+    }
+    let Some(wait) = state.clear_quota_wait(&mid) else {
+        return Err(ApiError::bad("该成员当前没有额度等待"));
+    };
+    state.clear_quota_resume_hint(&mid);
+    let pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM inbox WHERE member_id = ? AND status = 'pending'")
+            .bind(&mid)
+            .fetch_one(state.db())
+            .await
+            .unwrap_or(0);
+    if pending > 0 {
+        state.set_quota_resume_hint(&mid, crate::state::QuotaResumeHint);
+    }
+    collab::emit_event(
+        &state,
+        Some(&id),
+        Some(&mid),
+        "member.quota_retry_requested",
+        &format!("用户要求 {} 立即重试", member.name),
+        json!({
+            "member_id": mid,
+            "member_name": member.name,
+            "reset_at": wait.reset_at,
+            "pending": pending,
+        }),
+    )
+    .await;
+    state.broadcast(
+        Some(&id),
+        "member",
+        json!({ "member_id": mid, "status": member.status }),
+    );
+    state.broadcast(Some(&id), "project", json!({ "project_id": id }));
+    state.notify_scheduler();
+    ok(json!({ "retried": true, "member": collab::get_member(&state, &mid).await?, "pending": pending }))
 }
 
 pub async fn upsert_work_item(

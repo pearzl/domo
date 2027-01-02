@@ -301,7 +301,7 @@ impl std::fmt::Display for TriggerType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum EventType { AgentProbed, ArtifactShared, AssistantReplyDeduped, AssistantReplySuppressed, AssistantReplyTrimmed, BudgetExtended, BudgetPaused, BudgetResumed, ChainStop, ChainLimit, DecisionCreated, DecisionResolved, DeliverySubmitted, FileChange, MemberCancelled, MemberError, MemberPaused, MemberReplyTrimmed, MemberResumed, MemberScheduledOutputSuppressed, MemberStopped, MemberTurnDone, MemberTurnFailed, MemberTurnRecovered, MemoryUpdated, ProjectArchived, ProjectCreated, ProjectNoProgress, ProjectPaused, ProjectResumed, ReportPosted, ScheduleCreated, ScheduleDeleted, ScheduleTriggered, ScheduleUpdated, TeamUpdated, WorkItemUpdated }
+pub enum EventType { AgentProbed, ArtifactShared, AssistantReplyDeduped, AssistantReplySuppressed, AssistantReplyTrimmed, BudgetExtended, BudgetPaused, BudgetResumed, ChainStop, ChainLimit, DecisionCreated, DecisionResolved, DeliverySubmitted, FileChange, MemberCancelled, MemberError, MemberPaused, MemberQuotaLimited, MemberQuotaResumed, MemberQuotaRetryRequested, MemberReplyTrimmed, MemberResumed, MemberScheduledOutputSuppressed, MemberStopped, MemberTurnAnomaly, MemberTurnDone, MemberTurnFailed, MemberTurnRecovered, MemoryUpdated, ProjectArchived, ProjectCreated, ProjectNoProgress, ProjectPaused, ProjectResumed, ReportPosted, ScheduleCreated, ScheduleDeleted, ScheduleTriggered, ScheduleUpdated, TeamUpdated, WorkItemUpdated }
 impl EventType {
     pub const ALL: &'static [Self] = &[
         Self::AgentProbed,
@@ -321,10 +321,14 @@ impl EventType {
         Self::MemberCancelled,
         Self::MemberError,
         Self::MemberPaused,
+        Self::MemberQuotaLimited,
+        Self::MemberQuotaResumed,
+        Self::MemberQuotaRetryRequested,
         Self::MemberReplyTrimmed,
         Self::MemberResumed,
         Self::MemberScheduledOutputSuppressed,
         Self::MemberStopped,
+        Self::MemberTurnAnomaly,
         Self::MemberTurnDone,
         Self::MemberTurnFailed,
         Self::MemberTurnRecovered,
@@ -361,10 +365,14 @@ impl EventType {
             Self::MemberCancelled => "member.cancelled",
             Self::MemberError => "member.error",
             Self::MemberPaused => "member.paused",
+            Self::MemberQuotaLimited => "member.quota_limited",
+            Self::MemberQuotaResumed => "member.quota_resumed",
+            Self::MemberQuotaRetryRequested => "member.quota_retry_requested",
             Self::MemberReplyTrimmed => "member.reply_trimmed",
             Self::MemberResumed => "member.resumed",
             Self::MemberScheduledOutputSuppressed => "member.scheduled_output_suppressed",
             Self::MemberStopped => "member.stopped",
+            Self::MemberTurnAnomaly => "member.turn_anomaly",
             Self::MemberTurnDone => "member.turn_done",
             Self::MemberTurnFailed => "member.turn_failed",
             Self::MemberTurnRecovered => "member.turn_recovered",
@@ -402,10 +410,14 @@ impl EventType {
             "member.cancelled" => Some(Self::MemberCancelled),
             "member.error" => Some(Self::MemberError),
             "member.paused" => Some(Self::MemberPaused),
+            "member.quota_limited" => Some(Self::MemberQuotaLimited),
+            "member.quota_resumed" => Some(Self::MemberQuotaResumed),
+            "member.quota_retry_requested" => Some(Self::MemberQuotaRetryRequested),
             "member.reply_trimmed" => Some(Self::MemberReplyTrimmed),
             "member.resumed" => Some(Self::MemberResumed),
             "member.scheduled_output_suppressed" => Some(Self::MemberScheduledOutputSuppressed),
             "member.stopped" => Some(Self::MemberStopped),
+            "member.turn_anomaly" => Some(Self::MemberTurnAnomaly),
             "member.turn_done" => Some(Self::MemberTurnDone),
             "member.turn_failed" => Some(Self::MemberTurnFailed),
             "member.turn_recovered" => Some(Self::MemberTurnRecovered),
@@ -622,9 +634,9 @@ impl std::fmt::Display for UsageSource {
 pub fn is_known_event_type(value: &str) -> bool {
     matches!(
         value,
-        "agent.probed" | "artifact.shared" | "assistant.reply_deduped" | "assistant.reply_suppressed" | "assistant.reply_trimmed" | "budget.extended" | "budget.paused" | "budget.resumed" | "chain.stop" | "chain.limit" | "decision.created" | "decision.resolved" | "delivery.submitted" | "file_change" | "member.cancelled" | "member.error" | "member.paused" | "member.reply_trimmed" | "member.resumed" | "member.scheduled_output_suppressed" | "member.stopped" | "member.turn_done" | "member.turn_failed" | "member.turn_recovered" | "memory.updated" | "project.archived" | "project.created" | "project.no_progress" | "project.paused" | "project.resumed" | "report.posted" | "schedule.created" | "schedule.deleted" | "schedule.triggered" | "schedule.updated" | "team.updated" | "work_item.updated"
+        "agent.probed" | "artifact.shared" | "assistant.reply_deduped" | "assistant.reply_suppressed" | "assistant.reply_trimmed" | "budget.extended" | "budget.paused" | "budget.resumed" | "chain.stop" | "chain.limit" | "decision.created" | "decision.resolved" | "delivery.submitted" | "file_change" | "member.cancelled" | "member.error" | "member.paused" | "member.quota_limited" | "member.quota_resumed" | "member.quota_retry_requested" | "member.reply_trimmed" | "member.resumed" | "member.scheduled_output_suppressed" | "member.stopped" | "member.turn_anomaly" | "member.turn_done" | "member.turn_failed" | "member.turn_recovered" | "memory.updated" | "project.archived" | "project.created" | "project.no_progress" | "project.paused" | "project.resumed" | "report.posted" | "schedule.created" | "schedule.deleted" | "schedule.triggered" | "schedule.updated" | "team.updated" | "work_item.updated"
     )
 }
 
 pub const COLLAB_TOOLS: &[&str] = &["domo_list_state", "domo_send_message", "domo_start_thread", "domo_reply", "domo_dm", "domo_share_artifact", "domo_update_work_item", "domo_schedule_wake", "domo_request_decision", "domo_request_approval", "domo_post_report", "domo_update_memory"];
-pub const SSE_KINDS: &[&str] = &["agent", "artifact", "conversation", "decision", "event", "inbox", "live", "member", "memory", "project", "resync", "schedule", "team", "usage", "work_item"];
+pub const SSE_KINDS: &[&str] = &["agent", "artifact", "conversation", "decision", "event", "inbox", "live", "member", "memory", "project", "resync", "schedule", "team", "usage", "work_item", "trace"];

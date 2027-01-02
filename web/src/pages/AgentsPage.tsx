@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { AgentProfile, DiscoveredAgent } from '../types';
+import {
+  agentDetectedModels,
+  agentDisabledModels,
+  agentEnabledModels,
+} from '../agentModels';
 import { api, errorMessage } from '../api';
 import { useToast } from '../components/Toast';
 import { Modal } from '../components/Modal';
@@ -24,29 +29,6 @@ import {
   relativeTime,
 } from '../util';
 
-function capabilityChips(caps: unknown): string[] {
-  if (!caps) return [];
-  if (typeof caps === 'string') return [caps];
-  if (Array.isArray(caps)) {
-    return caps
-      .slice(0, 10)
-      .map((c) => (typeof c === 'string' ? c : c && typeof c === 'object' ? JSON.stringify(c).slice(0, 40) : String(c)));
-  }
-  if (typeof caps === 'object') {
-    const out: string[] = [];
-    for (const [k, v] of Object.entries(caps as Record<string, unknown>)) {
-      if (v === true) out.push(k);
-      else if (v === false || v == null) continue;
-      else if (Array.isArray(v)) out.push(`${k} ×${v.length}`);
-      else if (typeof v === 'object') out.push(k);
-      else out.push(`${k}: ${String(v).slice(0, 28)}`);
-      if (out.length >= 12) break;
-    }
-    return out;
-  }
-  return [String(caps)];
-}
-
 function formatCommand(agent: AgentProfile): string {
   const args = Array.isArray(agent.args) ? agent.args : [];
   const parts = [agent.command || '', ...args.map((a) => (/\s/.test(a) ? `"${a}"` : a))].filter(Boolean);
@@ -59,6 +41,7 @@ export function AgentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [modal, setModal] = useState<{ mode: 'create' } | { mode: 'edit'; agent: AgentProfile } | null>(null);
+  const [modelAgent, setModelAgent] = useState<AgentProfile | null>(null);
   const [probing, setProbing] = useState<Record<string, boolean>>({});
   const [deleteTarget, setDeleteTarget] = useState<AgentProfile | null>(null);
   const [discovered, setDiscovered] = useState<DiscoveredAgent[]>([]);
@@ -236,7 +219,7 @@ export function AgentsPage() {
       <PageHeader
         eyebrow="执行引擎"
         title="Agent 接入"
-        subtitle="自动检测本机已安装的真实编程 Agent（OpenCode、Codex、Pi/Pai、CodeBuddy 等），或手动登记 ACP Agent。检测可用后，团队中的每个角色都可以选择自己的 Agent 与模型。"
+        subtitle="自动检测本机已安装的真实编程 Agent（OpenCode、Codex、Google Antigravity、Pi/Pai、CodeBuddy 等），或手动登记 ACP Agent。检测可用后，团队中的每个角色都可以选择自己的 Agent 与模型。"
         actions={
           <>
             <button type="button" className="btn btn-secondary" onClick={() => void load()} title="刷新 Agent 列表">
@@ -333,8 +316,9 @@ export function AgentsPage() {
         <div className="agent-grid">
           {agents.map((agent) => {
             const st = agentStatusMeta(agent.status);
-            const caps = capabilityChips(agent.capabilities);
-            const models = Array.isArray(agent.models) ? agent.models : [];
+            const detectedModels = agentDetectedModels(agent);
+            const enabledModels = agentEnabledModels(agent);
+            const disabledCount = detectedModels.length - enabledModels.length;
             const envKeys = agent.env && typeof agent.env === 'object' ? Object.keys(agent.env) : [];
             const isProbing = !!probing[agent.id];
             return (
@@ -390,36 +374,48 @@ export function AgentsPage() {
                   </div>
                 </div>
 
-                {models.length > 0 ? (
+                {detectedModels.length > 0 ? (
                   <div className="agent-field">
-                    <div className="agent-field-label">可用模型（{models.length}）</div>
-                    <div className="chip-row">
-                      {models.slice(0, 8).map((m) => (
-                        <button
-                          key={m}
-                          type="button"
-                          className={cx('model-chip-btn', m === agent.default_model && 'is-active')}
-                          onClick={() => void setDefaultModel(agent, m)}
-                          title={m === agent.default_model ? '当前默认模型' : '点击设为默认模型'}
-                        >
-                          <Chip tone={m === agent.default_model ? 'primary' : 'neutral'}>{m}</Chip>
-                        </button>
-                      ))}
-                      {models.length > 8 ? <span className="muted small">+{models.length - 8}</span> : null}
+                    <div className="agent-field-head">
+                      <div className="agent-field-label">
+                        可用模型（{enabledModels.length}
+                        {disabledCount > 0 ? ` / ${detectedModels.length}` : ''}）
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm agent-model-manage-btn"
+                        onClick={() => setModelAgent(agent)}
+                        disabled={isProbing}
+                        title="管理检测到的模型：选择启用或禁用哪些模型"
+                      >
+                        <Icon name="settings" size={13} /> 管理模型
+                      </button>
                     </div>
-                  </div>
-                ) : null}
-
-                {caps.length > 0 ? (
-                  <div className="agent-field">
-                    <div className="agent-field-label">探测到的能力</div>
-                    <div className="chip-row">
-                      {caps.map((c, i) => (
-                        <Chip key={`${c}-${i}`} tone="teal">
-                          {c}
-                        </Chip>
-                      ))}
-                    </div>
+                    {enabledModels.length > 0 ? (
+                      <div className="chip-row">
+                        {enabledModels.slice(0, 8).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={cx('model-chip-btn', m === agent.default_model && 'is-active')}
+                            onClick={() => void setDefaultModel(agent, m)}
+                            title={m === agent.default_model ? '当前默认模型' : '点击设为默认模型'}
+                          >
+                            <Chip tone={m === agent.default_model ? 'primary' : 'neutral'}>{m}</Chip>
+                          </button>
+                        ))}
+                        {enabledModels.length > 8 ? (
+                          <span className="muted small">+{enabledModels.length - 8}</span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <div className="muted small">当前未启用任何模型</div>
+                    )}
+                    {disabledCount > 0 ? (
+                      <div className="muted small agent-model-disabled-note">
+                        已禁用 {disabledCount} 个模型，可在「管理模型」中重新启用。
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -474,6 +470,17 @@ export function AgentsPage() {
         />
       ) : null}
 
+      {modelAgent ? (
+        <AgentModelsModal
+          agent={modelAgent}
+          onClose={() => setModelAgent(null)}
+          onSaved={async () => {
+            setModelAgent(null);
+            await load(true);
+          }}
+        />
+      ) : null}
+
       {deleteTarget ? (
         <ConfirmDialog
           title={`删除 Agent「${deleteTarget.name}」？`}
@@ -517,9 +524,7 @@ function AgentFormModal({
   const [protocol, setProtocol] = useState(agent?.protocol || 'acp');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const detectedModels = Array.isArray(agent?.models)
-    ? agent.models.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
-    : [];
+  const detectedModels = agentEnabledModels(agent);
   const modelOptions =
     defaultModel && !detectedModels.includes(defaultModel)
       ? [defaultModel, ...detectedModels]
@@ -618,8 +623,8 @@ function AgentFormModal({
           </select>
           <div className="hint">
             {modelOptions.length > 0
-              ? '从检测到的可用模型中选择；保存后新会话生效'
-              : '尚未检测到可用模型，保存后点击「检测」即可获得可选模型列表'}
+              ? '仅显示已启用的模型；可在 Agent 卡片的「管理模型」中启用或禁用模型'
+              : '尚未检测到已启用的模型，保存后点击「检测」即可获得可选模型列表'}
           </div>
         </div>
         <div className="field">
@@ -681,6 +686,204 @@ function AgentFormModal({
           <div className="hint">以 # 开头的行会被忽略；值可以留空（KEY=）。环境变量只保存在本机。</div>
         </div>
       </form>
+      {error ? <ErrorBanner message={error} /> : null}
+    </Modal>
+  );
+}
+
+/* ------------------------------- 管理 Agent 可用模型 ------------------------------- */
+
+function AgentModelsModal({
+  agent,
+  onClose,
+  onSaved,
+}: {
+  agent: AgentProfile;
+  onClose: () => void;
+  onSaved: () => void | Promise<void>;
+}) {
+  const toast = useToast();
+  const detectedModels = agentDetectedModels(agent);
+  const initialDisabled = agentDisabledModels(agent).filter((m) => detectedModels.includes(m));
+  const initialDisabledSet = new Set(initialDisabled);
+  const initialDefault = (agent.default_model || '').trim();
+  const [disabled, setDisabled] = useState<Set<string>>(() => new Set(initialDisabledSet));
+  const [defaultModel, setDefaultModel] = useState(() => {
+    if (initialDefault && !initialDisabledSet.has(initialDefault)) return initialDefault;
+    if (!initialDefault) return '';
+    return detectedModels.find((m) => !initialDisabledSet.has(m)) || '';
+  });
+  const [query, setQuery] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const enabledModels = detectedModels.filter((m) => !disabled.has(m));
+  const normalizedQuery = query.trim().toLowerCase();
+  const filteredModels = normalizedQuery
+    ? detectedModels.filter((m) => m.toLowerCase().includes(normalizedQuery))
+    : detectedModels;
+  const dirtyDisabled =
+    initialDisabled.length !== disabled.size || initialDisabled.some((m) => !disabled.has(m));
+  const dirty = dirtyDisabled || defaultModel !== initialDefault;
+
+  const toggleModel = (model: string) => {
+    if (pending) return;
+    const currentlyDisabled = disabled.has(model);
+    if (currentlyDisabled) {
+      const next = new Set(disabled);
+      next.delete(model);
+      setDisabled(next);
+      setError(null);
+      return;
+    }
+    const remaining = detectedModels.filter((m) => m !== model && !disabled.has(m));
+    if (remaining.length === 0) {
+      toast('至少保留一个启用的模型', 'error');
+      return;
+    }
+    const next = new Set(disabled);
+    next.add(model);
+    setDisabled(next);
+    if (defaultModel === model) {
+      setDefaultModel(remaining[0] || '');
+    }
+    setError(null);
+  };
+
+  const enableAll = () => {
+    if (pending) return;
+    setDisabled(new Set());
+    setError(null);
+  };
+
+  const save = async () => {
+    if (pending) return;
+    setPending(true);
+    setError(null);
+    try {
+      const disabledModels = detectedModels.filter((m) => disabled.has(m));
+      const enabledCount = detectedModels.length - disabledModels.length;
+      await api.patch(`/agents/${encodeURIComponent(agent.id)}`, {
+        disabled_models: disabledModels,
+        default_model: defaultModel.trim(),
+      });
+      toast(`已更新「${agent.name}」可用模型：启用 ${enabledCount} 个，禁用 ${disabledModels.length} 个`);
+      await onSaved();
+    } catch (err) {
+      setError(errorMessage(err));
+      setPending(false);
+    }
+  };
+
+  const fallbackOption =
+    defaultModel && !enabledModels.includes(defaultModel) ? defaultModel : '';
+
+  return (
+    <Modal
+      title={`管理「${agent.name}」可用模型`}
+      subtitle="选择启用或禁用检测到的模型；被禁用的模型不会出现在团队角色与 Domo 的模型选择中，也不会用于执行。"
+      size="lg"
+      onClose={() => {
+        if (!pending) onClose();
+      }}
+      closeDisabled={pending}
+      footer={
+        <>
+          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={pending}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void save()}
+            disabled={pending || !dirty}
+          >
+            {pending ? <Spinner size={14} /> : <Icon name="check" size={15} />}
+            保存
+          </button>
+        </>
+      }
+    >
+      <div className="model-manager-toolbar">
+        <div className="field model-manager-default">
+          <label htmlFor="agent-manage-default-model">默认模型</label>
+          <select
+            id="agent-manage-default-model"
+            className="input"
+            value={defaultModel}
+            onChange={(e) => setDefaultModel(e.target.value)}
+            disabled={pending}
+          >
+            <option value="">不指定（跟随 Agent 自身默认）</option>
+            {enabledModels.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+            {fallbackOption ? (
+              <option value={fallbackOption}>{fallbackOption}（当前不可用）</option>
+            ) : null}
+          </select>
+          <div className="hint">角色与 Domo 留空选择时使用此默认模型。</div>
+        </div>
+        <div className="model-manager-summary">
+          <span className="model-manager-count">
+            已启用 <strong>{enabledModels.length}</strong> / {detectedModels.length}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={enableAll}
+            disabled={pending || disabled.size === 0}
+          >
+            全部启用
+          </button>
+        </div>
+      </div>
+
+      <div className="model-manager-search">
+        <input
+          className="input"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="搜索模型…"
+          aria-label="搜索模型"
+          disabled={pending}
+        />
+      </div>
+
+      {filteredModels.length === 0 ? (
+        <div className="model-manager-empty muted small">没有匹配的模型</div>
+      ) : (
+        <div className="model-toggle-list">
+          {filteredModels.map((m) => {
+            const on = !disabled.has(m);
+            return (
+              <div key={m} className={cx('model-toggle-row', !on && 'is-disabled')}>
+                <div className="model-toggle-name">
+                  <code className="inline-code">{m}</code>
+                  {m === defaultModel ? <Chip tone="primary">默认</Chip> : null}
+                  {!on ? <Chip tone="neutral">已禁用</Chip> : null}
+                </div>
+                <label
+                  className="model-toggle-switch"
+                  title={on ? '点击禁用该模型' : '点击启用该模型'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={on}
+                    disabled={pending}
+                    onChange={() => toggleModel(m)}
+                    aria-label={`${on ? '禁用' : '启用'}模型 ${m}`}
+                  />
+                  <span className="model-toggle-track" aria-hidden="true" />
+                  <span className="model-toggle-text">{on ? '启用' : '禁用'}</span>
+                </label>
+              </div>
+            );
+          })}
+        </div>
+      )}
       {error ? <ErrorBanner message={error} /> : null}
     </Modal>
   );

@@ -26,6 +26,7 @@ fn is_progress_event(event_type: &str, data: &Value) -> bool {
             | "schedule.deleted"
             | "schedule.triggered"
             | "member.scheduled_output_suppressed"
+            | "member.turn_anomaly"
     ) {
         return false;
     }
@@ -196,6 +197,30 @@ pub async fn member_views_with_work(
                 "status": w.status
             }))
             .collect::<Vec<_>>());
+        if let Some(wait) = state.quota_wait(&m.id) {
+            v["quota_wait"] = json!(wait);
+        }
+        if let Some(wait) = state.recovery_wait(&m.id) {
+            v["recovery_wait"] = json!(wait);
+        }
+        let latest_trace: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT turn_id, kind, summary, ts FROM member_turn_events \
+             WHERE project_id = ? AND member_id = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(project_id)
+        .bind(&m.id)
+        .fetch_optional(state.db())
+        .await?;
+        if let Some((turn_id, kind, summary, ts)) = latest_trace {
+            v["latest_trace"] = json!({
+                "turn_id": turn_id,
+                "kind": kind,
+                "summary": summary,
+                "ts": ts,
+            });
+        } else {
+            v["latest_trace"] = Value::Null;
+        }
         out.push(v);
     }
     Ok(out)
@@ -647,6 +672,66 @@ pub async fn user_send_message(state: &AppState, project_id: &str, content: &str
         return Err(anyhow!("项目已归档，无法发送消息"));
     }
     let assistant_conv = ensure_conversation(state, project_id, "assistant").await?;
+    // 助理正在处理上一轮时，用户新发的消息先进入 inbox 队列暂存，等当前轮回复交付后、
+    // 下一轮启动前再写入对话，避免用户消息插到上一轮回复前面、打断视觉上的来回顺序。
+    if let Ok(assistant) = assistant_member(state, project_id).await {
+        let running = state
+            .inner
+            .running_members
+            .lock()
+            .contains_key(&assistant.id);
+        if running {
+            let message_id = new_id("msg");
+            let ts = now();
+            let payload = json!({
+                "message_id": message_id,
+                "conversation_id": assistant_conv.id,
+                "conversation_kind": assistant_conv.kind,
+                "conversation_title": assistant_conv.title,
+                "sender_name": "我",
+                "sender_type": "user",
+                "content": content,
+                "title": null,
+                "refs": {},
+            });
+            if enqueue_inbox(
+                state,
+                project_id,
+                &assistant.id,
+                "user_message",
+                None,
+                Some(&assistant_conv.id),
+                payload,
+                0,
+            )
+            .await?
+            {
+                state.broadcast(
+                    Some(project_id),
+                    "message",
+                    json!({
+                        "message_id": message_id,
+                        "conversation_id": assistant_conv.id,
+                        "queued": true,
+                    }),
+                );
+                return Ok(Message {
+                    id: message_id,
+                    project_id: project_id.to_string(),
+                    conversation_id: assistant_conv.id,
+                    sender_type: "user".to_string(),
+                    sender_member_id: None,
+                    sender_name: "我".to_string(),
+                    kind: "chat".to_string(),
+                    title: None,
+                    content: content.to_string(),
+                    refs: json!({}),
+                    mentions: json!([]),
+                    created_at: ts,
+                });
+            }
+        }
+    }
     post_message(
         state,
         NewMessage {
@@ -664,6 +749,91 @@ pub async fn user_send_message(state: &AppState, project_id: &str, content: &str
         },
     )
     .await
+}
+
+/// 把助理上一轮处理期间暂存的用户消息写入对话。调用方应在下一轮助理构建状态快照前调用，
+/// 保证这批消息按顺序出现在上一轮助理回复之后，并被下一轮一起看见。
+pub async fn release_queued_user_messages(
+    state: &AppState,
+    project_id: &str,
+    assistant_id: &str,
+) -> Result<usize> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, payload, conversation_id FROM inbox \
+         WHERE project_id = ? AND member_id = ? AND trigger_type = 'user_message' \
+           AND source_message_id IS NULL AND status IN ('pending', 'processing') \
+         ORDER BY created_at ASC, rowid ASC",
+    )
+    .bind(project_id)
+    .bind(assistant_id)
+    .fetch_all(state.db())
+    .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let base = chrono::Utc::now();
+    let mut released = 0usize;
+    for (idx, (inbox_id, payload_raw, conv_id)) in rows.into_iter().enumerate() {
+        let mut payload: Value = serde_json::from_str(&payload_raw).unwrap_or_else(|_| json!({}));
+        let Some(content) = payload
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let message_id = payload
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| new_id("msg"));
+        let conversation_id = payload
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(conv_id)
+            .unwrap_or_default();
+        if conversation_id.is_empty() {
+            continue;
+        }
+        let created_at = (base + chrono::Duration::milliseconds(idx as i64))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO messages (id, project_id, conversation_id, sender_type, sender_member_id, sender_name, kind, title, content, refs, mentions, created_at) \
+             VALUES (?, ?, ?, 'user', NULL, '我', 'chat', NULL, ?, '{}', '[]', ?)",
+        )
+        .bind(&message_id)
+        .bind(project_id)
+        .bind(&conversation_id)
+        .bind(&content)
+        .bind(&created_at)
+        .execute(state.db())
+        .await?;
+        if inserted.rows_affected() > 0 {
+            let _ = sqlx::query("UPDATE conversations SET updated_at = ? WHERE id = ?")
+                .bind(&created_at)
+                .bind(&conversation_id)
+                .execute(state.db())
+                .await;
+            touch_project(state, project_id).await;
+            state.broadcast(
+                Some(project_id),
+                "message",
+                json!({ "message_id": message_id, "conversation_id": conversation_id }),
+            );
+        }
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("message_id".to_string(), json!(message_id));
+        }
+        let _ = sqlx::query("UPDATE inbox SET source_message_id = ?, payload = ? WHERE id = ?")
+            .bind(&message_id)
+            .bind(payload.to_string())
+            .bind(&inbox_id)
+            .execute(state.db())
+            .await;
+        released += 1;
+    }
+    Ok(released)
 }
 
 pub async fn user_post_to_conversation(
@@ -1680,6 +1850,9 @@ pub async fn freeze_project_for_delivery(state: &AppState, project_id: &str) -> 
     .bind(project_id)
     .execute(state.db())
     .await?;
+    // 交付冻结后取消等待中的额度/异常自动续跑（排队事项已按冻结规则处理）。
+    state.clear_project_quota_waits(project_id);
+    state.clear_project_recovery_waits(project_id);
     let scheduled_members: Vec<(String,)> = sqlx::query_as(
         "SELECT member_id FROM inbox
          WHERE project_id = ? AND status = 'processing'

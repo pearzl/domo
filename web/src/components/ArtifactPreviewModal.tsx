@@ -5,8 +5,10 @@ import { Modal } from './Modal';
 import { Icon } from './Icon';
 import { Chip, ErrorBanner, Spinner } from './ui';
 import { Markdown } from './Markdown';
+import { useToast } from './Toast';
 import { artifactKindMeta, copyText, cx, formatDateTime, formatSize } from '../util';
-import { artifactPreviewKind, artifactRawUrl } from '../artifactPreview';
+import { artifactOpenUrl, artifactPreviewKind, artifactRawUrl } from '../artifactPreview';
+import type { ArtifactOpenAction } from '../artifactPreview';
 import './artifactPreview.css';
 
 export interface ArtifactPreviewModalProps {
@@ -17,6 +19,7 @@ export interface ArtifactPreviewModalProps {
 }
 
 export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose }: ArtifactPreviewModalProps) {
+  const toast = useToast();
   const [data, setData] = useState<ArtifactContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -25,6 +28,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
   const [mediaLoading, setMediaLoading] = useState(false);
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [mediaAttempt, setMediaAttempt] = useState(0);
+  const [opening, setOpening] = useState<ArtifactOpenAction | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -39,7 +43,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
       const nextKind = (res?.kind || fallback?.kind || 'file').toLowerCase();
       const nextPath = res?.path ?? fallback?.path ?? '';
       const preview = artifactPreviewKind(nextKind, nextPath);
-      setMediaLoading(preview === 'image' || preview === 'video');
+      setMediaLoading(preview === 'image' || preview === 'video' || preview === 'audio');
       setMode('preview');
     } catch (e) {
       setError(errorMessage(e));
@@ -65,6 +69,8 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
   const markdown = previewKind === 'markdown';
   const image = previewKind === 'image';
   const video = previewKind === 'video';
+  const audio = previewKind === 'audio';
+  const pdf = previewKind === 'pdf';
   const kindMeta = artifactKindMeta(kind);
   const updateTime = fallback?.updated_at;
   const rawUrl = artifactRawUrl(projectId, artifactId) + (mediaAttempt > 0 ? `?retry=${mediaAttempt}` : '');
@@ -104,6 +110,34 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
     setMediaAttempt((n) => n + 1);
   };
 
+  const handleOpen = async (action: ArtifactOpenAction) => {
+    if (opening) return;
+    setOpening(action);
+    try {
+      await api.post(artifactOpenUrl(projectId, artifactId), { action });
+      toast(
+        action === 'reveal'
+          ? '已在文件浏览器中打开'
+          : action === 'folder'
+            ? '已打开所在文件夹'
+            : action === 'workspace'
+              ? '已打开项目工作区'
+              : '已用默认应用打开文件',
+      );
+    } catch (e) {
+      toast(errorMessage(e), 'error');
+    } finally {
+      setOpening(null);
+    }
+  };
+
+  const openButtonLabel = (action: ArtifactOpenAction, text: string) => (
+    <>
+      {opening === action ? <Spinner size={13} /> : <Icon name="folder" size={13} />}
+      {text}
+    </>
+  );
+
   return (
     <Modal
       title={
@@ -123,17 +157,58 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
           {path ? (
             <>
               <Icon name="file" size={15} />
-              <span className="artifact-path-label">在工作区打开路径：</span>
+              <span className="artifact-path-label">工作区文件：</span>
               <code className="artifact-path">{path}</code>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void handleOpen('reveal')}
+                disabled={Boolean(opening)}
+                title="在系统文件浏览器中打开并选中该文件"
+              >
+                {openButtonLabel('reveal', '在文件浏览器打开')}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void handleOpen('open')}
+                disabled={Boolean(opening)}
+                title="使用系统默认应用直接打开该文件"
+              >
+                {opening === 'open' ? <Spinner size={13} /> : <Icon name="external" size={13} />}
+                打开文件
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void handleOpen('folder')}
+                disabled={Boolean(opening)}
+                title="打开该文件所在的文件夹"
+              >
+                {opening === 'folder' ? <Spinner size={13} /> : <Icon name="folder" size={13} />}
+                打开所在文件夹
+              </button>
               <button type="button" className="btn btn-sm btn-secondary" onClick={handleCopyPath}>
                 <Icon name={copied ? 'check' : 'copy'} size={13} />
                 {copied ? '已复制' : '复制路径'}
               </button>
             </>
           ) : (
-            <span className="artifact-path-none">
-              <Icon name="info" size={14} /> 该产物未关联工作区文件
-            </span>
+            <>
+              <span className="artifact-path-none">
+                <Icon name="info" size={14} /> 该产物未关联工作区文件
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                onClick={() => void handleOpen('workspace')}
+                disabled={Boolean(opening)}
+                title="在系统文件浏览器中打开项目工作区文件夹"
+              >
+                {opening === 'workspace' ? <Spinner size={13} /> : <Icon name="folder" size={13} />}
+                打开项目工作区
+              </button>
+            </>
           )}
         </div>
         <div className="artifact-toolbar-right">
@@ -172,7 +247,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
         <div className="artifact-stage artifact-stage-center">
           <ErrorBanner message={error} onRetry={() => void load()} />
         </div>
-      ) : image && path ? (
+      ) : image ? (
         <div className="artifact-stage artifact-stage-media">
           {mediaError ? (
             <div className="artifact-media-failure" role="alert">
@@ -197,7 +272,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
                 onError={() => {
                   setMediaLoading(false);
                   setMediaError(
-                    '无法加载图片预览：文件可能不存在、过大或格式不受支持。请确认文件仍在项目工作区内，或复制路径在工作区中查看。',
+                    '无法加载图片预览：文件可能不存在、过大或格式不受支持。请确认文件仍在项目工作区内，或使用「在文件浏览器打开」查看。',
                   );
                 }}
               />
@@ -209,7 +284,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
             </>
           )}
         </div>
-      ) : video && path ? (
+      ) : video ? (
         <div className="artifact-stage artifact-stage-media">
           {mediaError ? (
             <div className="artifact-media-failure" role="alert">
@@ -238,7 +313,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
                 onError={() => {
                   setMediaLoading(false);
                   setMediaError(
-                    '无法加载视频预览：文件可能不存在、过大、格式不受支持或浏览器不支持该编码。请确认文件仍在项目工作区内，或复制路径在工作区中查看。',
+                    '无法加载视频预览：文件可能不存在、过大、格式不受支持或浏览器不支持该编码。请确认文件仍在项目工作区内，或使用「在文件浏览器打开」查看。',
                   );
                 }}
               >
@@ -252,6 +327,57 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
             </>
           )}
         </div>
+      ) : audio ? (
+        <div className="artifact-stage artifact-stage-media artifact-stage-audio">
+          {mediaError ? (
+            <div className="artifact-media-failure" role="alert">
+              <div className="artifact-media-failure-icon">
+                <Icon name="alert" size={20} />
+              </div>
+              <div>{mediaError}</div>
+              <div className="artifact-preview-hint">
+                文件路径：<code>{path}</code>
+              </div>
+              <button type="button" className="btn btn-sm btn-secondary" onClick={retryMedia}>
+                <Icon name="refresh" size={13} /> 重试加载
+              </button>
+            </div>
+          ) : (
+            <>
+              <div className="artifact-audio-head">
+                <span className="artifact-audio-icon">
+                  <Icon name="file" size={22} />
+                </span>
+                <div className="artifact-audio-title">{title}</div>
+              </div>
+              <audio
+                className="artifact-audio"
+                src={rawUrl}
+                controls
+                preload="metadata"
+                onLoadedMetadata={() => setMediaLoading(false)}
+                onCanPlay={() => setMediaLoading(false)}
+                onError={() => {
+                  setMediaLoading(false);
+                  setMediaError(
+                    '无法加载音频预览：文件可能不存在、过大、格式不受支持或浏览器不支持该编码。请确认文件仍在项目工作区内，或使用「在文件浏览器打开」查看。',
+                  );
+                }}
+              >
+                当前浏览器不支持音频播放。
+              </audio>
+              {mediaLoading ? (
+                <div className="artifact-preview-hint" role="status">
+                  正在加载音频预览…
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : pdf ? (
+        <div className="artifact-stage artifact-stage-pdf">
+          <iframe className="artifact-pdf" title={title} src={rawUrl} />
+        </div>
       ) : tooLarge ? (
         <div className="artifact-stage artifact-stage-center">
           <div className="artifact-empty">
@@ -260,11 +386,22 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
             </div>
             <div className="artifact-empty-title">文件较大，暂不支持在线预览</div>
             <div className="artifact-empty-hint">
-              文件较大，请在本地工作区打开：<code>{path || '（未关联工作区文件）'}</code>
+              文件较大，请使用「在文件浏览器打开」在本地工作区查看：
+              <code>{path || '（未关联工作区文件）'}</code>
             </div>
             {sizeBytes !== null ? (
               <div className="muted small">
                 文件大小约 {formatByteSize(sizeBytes)}（{sizeBytes.toLocaleString('en-US')} 字节）
+              </div>
+            ) : null}
+            {path ? (
+              <div className="artifact-empty-actions">
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleOpen('reveal')}>
+                  <Icon name="folder" size={13} /> 在文件浏览器打开
+                </button>
+                <button type="button" className="btn btn-sm btn-secondary" onClick={() => void handleOpen('open')}>
+                  <Icon name="external" size={13} /> 打开文件
+                </button>
               </div>
             ) : null}
           </div>
@@ -281,7 +418,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
           </div>
         ) : (
           <div className="artifact-stage artifact-stage-markdown">
-            <Markdown text={content} />
+            <Markdown text={content} projectId={projectId} basePath={path} />
           </div>
         )
       ) : hasContent && !unsupportedContent ? (
@@ -295,7 +432,7 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
               <Icon name="file" size={24} />
             </div>
             <div className="artifact-empty-title">
-              {unsupportedContent ? '该文件暂不支持在线预览' : image || video ? '该产物未关联可预览文件' : '没有可预览的文本内容'}
+              {unsupportedContent ? '该文件暂不支持在线预览' : image || video || audio ? '该产物未关联可预览文件' : '没有可预览的文本内容'}
             </div>
             <div className="artifact-empty-hint">
               {url ? (
@@ -305,14 +442,24 @@ export function ArtifactPreviewModal({ projectId, artifactId, fallback, onClose 
               ) : path ? (
                 <>
                   {unsupportedContent
-                    ? '当前支持 Markdown、HTML、图片与视频在线预览；其他格式请复制工作区路径后在本地打开。'
+                    ? '当前支持 Markdown、HTML、图片、视频、音频与 PDF 在线预览；其他格式请使用「在文件浏览器打开」查看。'
                     : '文件位于项目工作区：'}
                   <code>{path}</code>
                 </>
               ) : (
-                '该产物可能是二进制文件或外部资源，请在工作区中查看。'
+                '该产物可能是二进制文件或外部资源，请在项目工作区中查看。'
               )}
             </div>
+            {path && unsupportedContent ? (
+              <div className="artifact-empty-actions">
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleOpen('reveal')}>
+                  <Icon name="folder" size={13} /> 在文件浏览器打开
+                </button>
+                <button type="button" className="btn btn-sm btn-secondary" onClick={() => void handleOpen('open')}>
+                  <Icon name="external" size={13} /> 打开文件
+                </button>
+              </div>
+            ) : null}
             {!tooLarge && typeof content === 'string' && content.length > 0 ? (
               <div className="muted small">内容大小约 {formatSize(content.length)}</div>
             ) : null}

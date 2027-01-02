@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ContentBlock, ContentChunk, InitializeRequest, LoadSessionRequest,
-    McpServer, McpServerStdio, NewSessionRequest, PermissionOptionKind, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    AgentCapabilities, AuthMethod, AuthMethodId, AuthenticateRequest, ContentBlock, ContentChunk,
+    InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio, NewSessionRequest,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
     SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::{Agent, ByteStreams, Client};
+use agent_client_protocol::{Agent, ByteStreams, Client, ErrorCode};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
@@ -28,6 +28,145 @@ use codex::{probe_codex, run_codex_turn};
 
 fn proto_err(msg: String) -> agent_client_protocol::Error {
     agent_client_protocol::Error::internal_error().data(serde_json::json!(msg))
+}
+
+fn is_auth_error(error: &agent_client_protocol::Error) -> bool {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        return true;
+    }
+    let text = format!(
+        "{} {}",
+        error.message,
+        error
+            .data
+            .as_ref()
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    )
+    .to_lowercase();
+    [
+        "authentication required",
+        "authorization required",
+        "provider authorization",
+        "unauthenticated",
+        "unauthorized",
+        "not logged in",
+        "not logged into",
+        "需要登录",
+        "需要授权",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+fn is_antigravity_program(program: &str) -> bool {
+    let name = Path::new(program)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    name == "agy" || name.contains("antigravity")
+}
+
+fn auth_method_ids(methods: &[AuthMethod]) -> Vec<String> {
+    methods
+        .iter()
+        .filter_map(|method| match method {
+            AuthMethod::Agent(agent) => Some(agent.id.0.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn preferred_auth_method(methods: &[String], program: &str) -> Option<String> {
+    if is_antigravity_program(program) {
+        if let Some(method) = methods.iter().find(|m| m.as_str() == "oauth-personal") {
+            return Some(method.clone());
+        }
+    }
+    if std::env::var("GEMINI_API_KEY")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+    {
+        if let Some(method) = methods.iter().find(|m| m.as_str() == "gemini-api-key") {
+            return Some(method.clone());
+        }
+    }
+    methods
+        .iter()
+        .find(|m| matches!(m.as_str(), "oauth-personal" | "oauth" | "google"))
+        .or_else(|| methods.first())
+        .cloned()
+}
+
+fn auth_error_hint(program: &str) -> &'static str {
+    if is_antigravity_program(program) {
+        "（请在终端运行 agy login 或 agy acp --login 完成登录，并确认与 DOMO 使用同一系统用户后重试）"
+    } else {
+        ""
+    }
+}
+
+async fn authenticate_agent(
+    connection: &ConnectionTo<Agent>,
+    method: &str,
+) -> Result<(), String> {
+    let request = AuthenticateRequest::new(AuthMethodId::new(method.to_string()));
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        connection.send_request(request).block_task(),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            tracing::info!(auth_method = method, "ACP authenticate 成功");
+            Ok(())
+        }
+        Ok(Err(error)) => Err(format!("{error}")),
+        Err(_) => Err("超时".to_string()),
+    }
+}
+
+async fn create_acp_session(
+    connection: &ConnectionTo<Agent>,
+    cwd: &Path,
+    mcp_servers: &[McpServer],
+    auth_methods: &[String],
+    program: &str,
+    auth_attempted: &mut bool,
+) -> Result<String, agent_client_protocol::Error> {
+    let new_session = || {
+        NewSessionRequest::new(cwd).mcp_servers(mcp_servers.to_vec())
+    };
+    match connection
+        .send_request(new_session())
+        .block_task()
+        .await
+    {
+        Ok(response) => Ok(response.session_id.to_string()),
+        Err(error) if !*auth_attempted && is_auth_error(&error) => {
+            *auth_attempted = true;
+            let Some(method) = preferred_auth_method(auth_methods, program) else {
+                return Err(error);
+            };
+            match authenticate_agent(connection, &method).await {
+                Ok(()) => connection
+                    .send_request(new_session())
+                    .block_task()
+                    .await
+                    .map(|response| response.session_id.to_string()),
+                Err(auth_error) => {
+                    tracing::warn!(
+                        auth_method = method.as_str(),
+                        error = %auth_error,
+                        "ACP authenticate 失败，保留原始会话错误"
+                    );
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Clone)]
@@ -301,13 +440,16 @@ async fn run_turn_inner(spec: TurnSpec, cancel: CancellationToken) -> Result<Tur
                     let mut c = collector.lock().unwrap();
                     c.thoughts.push_str("");
                 }
+                let can_load_session = init.agent_capabilities.load_session;
+                let auth_methods = auth_method_ids(&init.auth_methods);
+                let mut auth_attempted = false;
                 let mut loaded = false;
-                let session_id = if let Some(prev) = spec
+                let mut session_id = if let Some(prev) = spec
                     .session_id
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                 {
-                    if init.agent_capabilities.load_session {
+                    if can_load_session {
                         match connection
                             .send_request(
                                 LoadSessionRequest::new(prev.to_string(), &spec.cwd)
@@ -332,40 +474,68 @@ async fn run_turn_inner(spec: TurnSpec, cancel: CancellationToken) -> Result<Tur
                                     error = %error,
                                     "ACP load_session 恢复失败，回退新建会话并重新注入 mcp_servers"
                                 );
-                                connection
-                                    .send_request(
-                                        NewSessionRequest::new(&spec.cwd)
-                                            .mcp_servers(mcp_servers.clone()),
-                                    )
-                                    .block_task()
-                                    .await
-                                    .map_err(|e| proto_err(format!("ACP 创建会话失败: {e}")))?
-                                    .session_id
-                                    .to_string()
+                                create_acp_session(
+                                    &connection,
+                                    &spec.cwd,
+                                    &mcp_servers,
+                                    &auth_methods,
+                                    &spec.program,
+                                    &mut auth_attempted,
+                                )
+                                .await
+                                .map_err(|e| {
+                                    proto_err(format!(
+                                        "ACP 创建会话失败: {e}{}",
+                                        if is_auth_error(&e) {
+                                            auth_error_hint(&spec.program)
+                                        } else {
+                                            ""
+                                        }
+                                    ))
+                                })?
                             }
                         }
                     } else {
-                        connection
-                            .send_request(
-                                NewSessionRequest::new(&spec.cwd)
-                                    .mcp_servers(mcp_servers.clone()),
-                            )
-                            .block_task()
-                            .await
-                            .map_err(|e| proto_err(format!("ACP 创建会话失败: {e}")))?
-                            .session_id
-                            .to_string()
+                        create_acp_session(
+                            &connection,
+                            &spec.cwd,
+                            &mcp_servers,
+                            &auth_methods,
+                            &spec.program,
+                            &mut auth_attempted,
+                        )
+                        .await
+                        .map_err(|e| {
+                            proto_err(format!(
+                                "ACP 创建会话失败: {e}{}",
+                                if is_auth_error(&e) {
+                                    auth_error_hint(&spec.program)
+                                } else {
+                                    ""
+                                }
+                            ))
+                        })?
                     }
                 } else {
-                    connection
-                        .send_request(
-                            NewSessionRequest::new(&spec.cwd).mcp_servers(mcp_servers.clone()),
-                        )
-                        .block_task()
-                        .await
-                        .map_err(|e| proto_err(format!("ACP 创建会话失败: {e}")))?
-                        .session_id
-                        .to_string()
+                    create_acp_session(
+                        &connection,
+                        &spec.cwd,
+                        &mcp_servers,
+                        &auth_methods,
+                        &spec.program,
+                        &mut auth_attempted,
+                    )
+                    .await
+                    .map_err(|e| {
+                        proto_err(format!(
+                            "ACP 创建会话失败: {e}{}",
+                            if is_auth_error(&e) {
+                                auth_error_hint(&spec.program)
+                            } else {
+                                ""
+                            }
+                        ))
+                    })?
                 };
                 {
                     let mut c = collector.lock().unwrap();
@@ -373,13 +543,12 @@ async fn run_turn_inner(spec: TurnSpec, cancel: CancellationToken) -> Result<Tur
                 }
                 // 将 DOMO 中配置的模型应用到支持 session/set_config_option 的 ACP Agent（如 OpenCode）。
                 let model = spec.model.trim();
+                let apply_model = |session: &str| {
+                    SetSessionConfigOptionRequest::new(session.to_string(), "model", model)
+                };
                 if !model.is_empty() && model != "domo-mock" && model != "default" {
                     let _ = connection
-                        .send_request(SetSessionConfigOptionRequest::new(
-                            session_id.clone(),
-                            "model",
-                            model,
-                        ))
+                        .send_request(apply_model(&session_id))
                         .block_task()
                         .await;
                 }
@@ -393,18 +562,83 @@ async fn run_turn_inner(spec: TurnSpec, cancel: CancellationToken) -> Result<Tur
                 }
                 prompt_started.store(true, Ordering::SeqCst);
                 let prompt_text = spec.prompt.clone();
-                let prompt_result = connection
-                    .send_request(PromptRequest::new(
-                        session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new(prompt_text))],
+                let send_prompt = |session: &str| {
+                    connection.send_request(PromptRequest::new(
+                        session.to_string(),
+                        vec![ContentBlock::Text(TextContent::new(prompt_text.clone()))],
                     ))
-                    .block_task()
-                    .await;
+                };
+                let mut prompt_result = send_prompt(&session_id).block_task().await;
+                if let Err(error) = &prompt_result {
+                    if is_auth_error(error) && !auth_attempted {
+                        auth_attempted = true;
+                        if let Some(method) =
+                            preferred_auth_method(&auth_methods, &spec.program)
+                        {
+                            match authenticate_agent(&connection, &method).await {
+                                Ok(()) => {
+                                    // 鉴权成功后在新会话上重试，避免沿用鉴权前创建的会话状态。
+                                    match create_acp_session(
+                                        &connection,
+                                        &spec.cwd,
+                                        &mcp_servers,
+                                        &auth_methods,
+                                        &spec.program,
+                                        &mut auth_attempted,
+                                    )
+                                    .await
+                                    {
+                                        Ok(new_session) => {
+                                            session_id = new_session;
+                                            collector.lock().unwrap().session_id =
+                                                Some(session_id.clone());
+                                            if !model.is_empty()
+                                                && model != "domo-mock"
+                                                && model != "default"
+                                            {
+                                                let _ = connection
+                                                    .send_request(apply_model(&session_id))
+                                                    .block_task()
+                                                    .await;
+                                            }
+                                            {
+                                                let mut c = collector.lock().unwrap();
+                                                c.output.clear();
+                                                c.thoughts.clear();
+                                                c.tool_calls.clear();
+                                            }
+                                            prompt_result =
+                                                send_prompt(&session_id).block_task().await;
+                                        }
+                                        Err(create_error) => {
+                                            tracing::warn!(
+                                                error = %create_error,
+                                                "ACP 鉴权后重建会话失败，尝试原会话重试"
+                                            );
+                                            prompt_result =
+                                                send_prompt(&session_id).block_task().await;
+                                        }
+                                    }
+                                }
+                                Err(auth_error) => {
+                                    tracing::warn!(
+                                        auth_method = method.as_str(),
+                                        error = %auth_error,
+                                        "ACP prompt 鉴权失败后 authenticate 未成功"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Err(error) = prompt_result {
-                    collector
-                        .lock()
-                        .unwrap()
-                        .reported_error = Some(format!("ACP prompt 失败: {error}"));
+                    let hint = if is_auth_error(&error) {
+                        auth_error_hint(&spec.program)
+                    } else {
+                        ""
+                    };
+                    collector.lock().unwrap().reported_error =
+                        Some(format!("ACP prompt 失败: {error}{hint}"));
                 }
                 let _ = loaded;
                 Ok::<(), agent_client_protocol::Error>(())
@@ -471,7 +705,7 @@ pub async fn probe_profile(profile: &AgentProfile, cwd: PathBuf) -> Value {
             Err(_) => json!({
                 "status": "error",
                 "status_message": "探测超时",
-                "capabilities": {}
+                "models": []
             }),
         };
     }
@@ -481,12 +715,12 @@ pub async fn probe_profile(profile: &AgentProfile, cwd: PathBuf) -> Value {
         Ok(Err(error)) => json!({
             "status": "error",
             "status_message": format!("{error:#}"),
-            "capabilities": {}
+            "models": []
         }),
         Err(_) => json!({
             "status": "error",
             "status_message": "探测超时",
-            "capabilities": {}
+            "models": []
         }),
     }
 }
@@ -562,35 +796,10 @@ async fn probe_inner(profile: &AgentProfile, cwd: PathBuf) -> Result<Value> {
     match result {
         Ok(raw) => {
             let models = extract_models(&raw);
-            let agent_info = raw
-                .get("agentInfo")
-                .cloned()
-                .or_else(|| raw.get("agent_info").cloned())
-                .unwrap_or(Value::Null);
-            let caps = raw
-                .get("agentCapabilities")
-                .cloned()
-                .or_else(|| raw.get("agent_capabilities").cloned())
-                .unwrap_or(Value::Null);
-            let mcp_stdio = raw
-                .pointer("/agentCapabilities/mcpCapabilities/stdio")
-                .and_then(|v| v.as_bool())
-                .or_else(|| {
-                    raw.pointer("/agent_capabilities/mcp_capabilities/stdio")
-                        .and_then(|v| v.as_bool())
-                });
             Ok(json!({
                 "status": "ok",
                 "status_message": "握手成功，Agent 可用",
-                "capabilities": {
-                    "agent_info": agent_info,
-                    "capabilities": caps,
-                    "protocol_version": raw.get("protocolVersion").cloned().or_else(|| raw.get("protocol_version").cloned()),
-                    "session_probe": raw.get("session_probe").cloned().unwrap_or(Value::Null),
-                    "mcp_stdio": mcp_stdio.unwrap_or(true),
-                    "models": models,
-                    "raw": raw,
-                }
+                "models": models,
             }))
         }
         Err(error) => {

@@ -1,12 +1,39 @@
 import type { ReactNode } from 'react';
 import { cx } from '../util';
+import {
+  isImageFilePath,
+  resolveWorkspacePath,
+  workspaceFileUrl,
+} from '../artifactPreview';
 
 // 轻量 Markdown 渲染（无第三方依赖、不注入 HTML）：
-// 支持标题、段落、粗体/斜体/行内代码、围栏代码块、列表、引用、分割线、链接与简单表格。
+// 支持标题、段落、粗体/斜体/行内代码、围栏代码块、列表、引用、分割线、链接、图片与简单表格。
+// 传入 projectId 时，相对链接与图片会解析到项目工作区文件接口，可直接在网页内查看。
+const INLINE_RE =
+  /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|!\[[^\]\n]*\]\([^)\n]+\)|\[[^\]\n]+\]\([^)\n]+\))/g;
 
-const INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\*[^*\n]+\*|\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))/g;
+interface MarkdownContext {
+  projectId?: string;
+  basePath?: string;
+}
 
-function renderInline(text: string, keyPrefix: string): ReactNode[] {
+const EXTERNAL_URL_RE = /^(https?:\/\/|mailto:)/i;
+
+function resolveTargetUrl(
+  target: string,
+  ctx: MarkdownContext,
+): { url: string; workspacePath?: string; external?: boolean } | null {
+  const raw = target.trim();
+  if (!raw) return null;
+  if (EXTERNAL_URL_RE.test(raw)) return { url: raw, external: true };
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return null; // 拒绝 javascript:/data: 等协议
+  if (!ctx.projectId) return null;
+  const resolved = resolveWorkspacePath(ctx.basePath, raw);
+  if (!resolved) return null;
+  return { url: workspaceFileUrl(ctx.projectId, resolved), workspacePath: resolved };
+}
+
+function renderInline(text: string, keyPrefix: string, ctx: MarkdownContext): ReactNode[] {
   const nodes: ReactNode[] = [];
   let last = 0;
   let match: RegExpExecArray | null;
@@ -26,14 +53,71 @@ function renderInline(text: string, keyPrefix: string): ReactNode[] {
       nodes.push(<strong key={key}>{token.slice(2, -2)}</strong>);
     } else if (token.startsWith('*')) {
       nodes.push(<em key={key}>{token.slice(1, -1)}</em>);
+    } else if (token.startsWith('![')) {
+      const m = /^!\[([^\]]*)\]\(([^)\n]+)\)$/.exec(token);
+      if (!m) {
+        nodes.push(token);
+      } else {
+        const alt = m[1].trim();
+        const resolved = resolveTargetUrl(m[2], ctx);
+        const isImage = resolved
+          ? resolved.external
+            ? /^https?:\/\//i.test(resolved.url)
+            : isImageFilePath(resolved.workspacePath || resolved.url)
+          : false;
+        if (resolved && isImage) {
+          nodes.push(
+            <a
+              key={key}
+              className="md-image-link"
+              href={resolved.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              title={resolved.workspacePath ? `在工作区中打开 ${resolved.workspacePath}` : undefined}
+            >
+              <img
+                className="md-image"
+                src={resolved.url}
+                alt={alt || resolved.workspacePath || '图片'}
+                loading="lazy"
+              />
+            </a>,
+          );
+        } else if (resolved) {
+          nodes.push(
+            <a key={key} href={resolved.url} target="_blank" rel="noreferrer noopener">
+              {alt || m[2].trim()}
+            </a>,
+          );
+        } else {
+          nodes.push(token);
+        }
+      }
     } else if (token.startsWith('[')) {
-      const m = /^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(token);
+      const m = /^\[([^\]]+)\]\(([^)\n]+)\)$/.exec(token);
       if (m) {
-        nodes.push(
-          <a key={key} href={m[2]} target="_blank" rel="noreferrer noopener">
-            {m[1]}
-          </a>,
-        );
+        const resolved = resolveTargetUrl(m[2], ctx);
+        if (resolved) {
+          nodes.push(
+            <a
+              key={key}
+              href={resolved.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              title={resolved.workspacePath ? `在工作区中打开 ${resolved.workspacePath}` : undefined}
+            >
+              {m[1]}
+            </a>,
+          );
+        } else if (m[2].trim().startsWith('#')) {
+          nodes.push(
+            <a key={key} href={m[2].trim()}>
+              {m[1]}
+            </a>,
+          );
+        } else {
+          nodes.push(token);
+        }
       } else {
         nodes.push(token);
       }
@@ -70,7 +154,18 @@ function renderCode(code: string, lang: string | undefined, key: string): ReactN
   );
 }
 
-export function Markdown({ text, className }: { text?: string | null; className?: string }) {
+export function Markdown({
+  text,
+  className,
+  projectId,
+  basePath,
+}: {
+  text?: string | null;
+  className?: string;
+  projectId?: string;
+  basePath?: string;
+}) {
+  const ctx: MarkdownContext = { projectId, basePath };
   const source = String(text ?? '').replace(/\r\n?/g, '\n');
   if (!source.trim()) return null;
 
@@ -108,7 +203,11 @@ export function Markdown({ text, className }: { text?: string | null; className?
     const heading = /^(#{1,4})\s+(.*)$/.exec(line);
     if (heading) {
       const level = Math.min(heading[1].length + 2, 5); // # -> h3 ... #### -> h5
-      const content = renderInline(heading[2].replace(/\s+#+\s*$/, ''), nextKey('h'));
+      const content = renderInline(
+        heading[2].replace(/\s+#+\s*$/, ''),
+        nextKey('h'),
+        ctx,
+      );
       blocks.push(
         level === 3 ? (
           <h3 key={nextKey('he')}>{content}</h3>
@@ -137,7 +236,9 @@ export function Markdown({ text, className }: { text?: string | null; className?
         i++;
       }
       blocks.push(
-        <blockquote key={nextKey('q')}>{renderInline(buf.join('\n'), nextKey('qi'))}</blockquote>,
+        <blockquote key={nextKey('q')}>
+          {renderInline(buf.join('\n'), nextKey('qi'), ctx)}
+        </blockquote>,
       );
       continue;
     }
@@ -158,7 +259,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
             <thead>
               <tr>
                 {header.map((cell, ci) => (
-                  <th key={ci}>{renderInline(cell, `${tk}-h-${ci}`)}</th>
+                  <th key={ci}>{renderInline(cell, `${tk}-h-${ci}`, ctx)}</th>
                 ))}
               </tr>
             </thead>
@@ -166,7 +267,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
               {rows.map((row, ri) => (
                 <tr key={ri}>
                   {header.map((_, ci) => (
-                    <td key={ci}>{renderInline(row[ci] ?? '', `${tk}-${ri}-${ci}`)}</td>
+                    <td key={ci}>{renderInline(row[ci] ?? '', `${tk}-${ri}-${ci}`, ctx)}</td>
                   ))}
                 </tr>
               ))}
@@ -183,7 +284,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
       while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
         items.push(lines[i].replace(/^\s*[-*+]\s+/, ''));
         i++;
-        // 列表项的续行（非空且不是新列表/其他块）
+        // 列表项的续行（非空且不是新列表或其他块）
         while (
           i < lines.length &&
           /^\s{2,}\S/.test(lines[i]) &&
@@ -198,7 +299,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
       blocks.push(
         <ul key={lk}>
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it, `${lk}-${ii}`)}</li>
+            <li key={ii}>{renderInline(it, `${lk}-${ii}`, ctx)}</li>
           ))}
         </ul>,
       );
@@ -225,7 +326,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
       blocks.push(
         <ol key={lk}>
           {items.map((it, ii) => (
-            <li key={ii}>{renderInline(it, `${lk}-${ii}`)}</li>
+            <li key={ii}>{renderInline(it, `${lk}-${ii}`, ctx)}</li>
           ))}
         </ol>,
       );
@@ -245,7 +346,7 @@ export function Markdown({ text, className }: { text?: string | null; className?
       buf.push(cur);
       i++;
     }
-    blocks.push(<p key={nextKey('p')}>{renderInline(buf.join('\n'), nextKey('pi'))}</p>);
+    blocks.push(<p key={nextKey('p')}>{renderInline(buf.join('\n'), nextKey('pi'), ctx)}</p>);
   }
 
   return <div className={cx('md', className)}>{blocks}</div>;

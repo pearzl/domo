@@ -1,13 +1,42 @@
 {
   "version": 1,
   "enums": {
-    "ProjectStatus": ["active", "paused", "archived"],
-    "MemberStatus": ["idle", "working", "paused", "stopped"],
-    "RoleKind": ["assistant", "role"],
-    "WorkItemStatus": ["todo", "in_progress", "blocked", "done", "cancelled"],
-    "WorkItemPriority": ["low", "normal", "high", "urgent"],
-    "DecisionKind": ["decision", "approval"],
-    "DecisionStatus": ["open", "resolved"],
+    "ProjectStatus": [
+      "active",
+      "paused",
+      "archived"
+    ],
+    "MemberStatus": [
+      "idle",
+      "working",
+      "paused",
+      "stopped"
+    ],
+    "RoleKind": [
+      "assistant",
+      "role"
+    ],
+    "WorkItemStatus": [
+      "todo",
+      "in_progress",
+      "blocked",
+      "done",
+      "cancelled"
+    ],
+    "WorkItemPriority": [
+      "low",
+      "normal",
+      "high",
+      "urgent"
+    ],
+    "DecisionKind": [
+      "decision",
+      "approval"
+    ],
+    "DecisionStatus": [
+      "open",
+      "resolved"
+    ],
     "TriggerType": [
       "project_created",
       "user_message",
@@ -45,10 +74,14 @@
       "member.cancelled",
       "member.error",
       "member.paused",
+      "member.quota_limited",
+      "member.quota_resumed",
+      "member.quota_retry_requested",
       "member.reply_trimmed",
       "member.resumed",
       "member.scheduled_output_suppressed",
       "member.stopped",
+      "member.turn_anomaly",
       "member.turn_done",
       "member.turn_failed",
       "member.turn_recovered",
@@ -66,12 +99,36 @@
       "team.updated",
       "work_item.updated"
     ],
-    "MemoryScope": ["project", "team", "user", "domo"],
-    "MemoryStatus": ["active", "superseded", "archived"],
-    "ConversationKind": ["assistant", "channel", "thread", "dm"],
-    "ScheduleType": ["interval", "daily", "once"],
-    "AgentProtocol": ["acp", "codex_exec"],
-    "UsageSource": ["project", "global_domo"]
+    "MemoryScope": [
+      "project",
+      "team",
+      "user",
+      "domo"
+    ],
+    "MemoryStatus": [
+      "active",
+      "superseded",
+      "archived"
+    ],
+    "ConversationKind": [
+      "assistant",
+      "channel",
+      "thread",
+      "dm"
+    ],
+    "ScheduleType": [
+      "interval",
+      "daily",
+      "once"
+    ],
+    "AgentProtocol": [
+      "acp",
+      "codex_exec"
+    ],
+    "UsageSource": [
+      "project",
+      "global_domo"
+    ]
   },
   "collabTools": [
     "domo_list_state",
@@ -102,6 +159,7 @@
     "schedule",
     "team",
     "usage",
-    "work_item"
+    "work_item",
+    "trace"
   ]
 }

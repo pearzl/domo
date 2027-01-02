@@ -570,7 +570,7 @@ export function DomoConfigModal({ onClose, onSaved, returnFocusTo }: DomoConfigM
                     {chosenModels.map((model) => (
                       <option key={model} value={model}>
                         {model}
-                        {model === (chosenAgent.default_model || '').trim() ? '（Agent 默认）' : ''}
+                        {model === agentDefaultModel(chosenAgent) ? '（Agent 默认）' : ''}
                       </option>
                     ))}
                   </optgroup>
